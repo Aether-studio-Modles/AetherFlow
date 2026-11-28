@@ -1,16 +1,24 @@
 [build-system]
-requires = ["setuptools>=61"]
+# 77 是 PEP 639 的分界点：``license = "Apache-2.0"`` 这种 SPDX 表达式与
+# ``license-files`` 从这一版起才被接受。旧写法（license 表）已被弃用。
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "aetherflow"
+# 分发名与导入名故意不同：PyPI 上的 ``aetherflow`` 已被另一个无关项目占用
+# （aicodedao/aetherflow，0.0.14），而导入名已经写进了所有文档与示例。
+# 改导入名会让几十处 ``import aetherflow`` 失效，改分发名只影响 ``pip install``。
+# 代价是 ``pip install aetherflow`` 会装到那个无关项目，所以 README 与文档里
+# 一律写全 ``aetherflow-ai``。
+name = "aetherflow-ai"
 # 版本只有一处事实来源：aetherflow/__init__.py 的 __version__。
 # 两处各写一遍迟早漂移，而 wheel 的版本号恰恰是安装侧唯一可见的那一个。
 dynamic = ["version"]
 description = "统一深度学习基础设施：统一前端 IR + 可插拔后端插件"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

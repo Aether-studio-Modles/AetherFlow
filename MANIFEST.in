@@ -1,0 +1,21 @@
+# sdist 的内容清单。wheel 只由 ``tool.setuptools.packages.find`` 决定（只收
+# aetherflow*），这里列的测试、示例与设计文档都不会进 wheel。
+#
+# 为什么 sdist 要带测试和文档：源码分发意味着"拿到源码就能自己验证"。
+# 只发一个 .py 包，别人无法确认发布出来的东西和仓库里的是同一份。
+
+include LICENSE
+include pyproject.toml
+include README.md
+include DESIGN.md
+include REMIND.md
+
+# 测试与基准：pip download --no-binary aetherflow 之后可以直接跑验收
+recursive-include tests *.py
+recursive-include benchmarks *.py *.json
+
+# 示例是文档的一部分（从零预训练 / SFT / LoRA / 自定义后端插件）
+recursive-include examples *.py *.json *.zip
+
+# 解释器缓存从来不属于源码
+global-exclude *.py[cod]
