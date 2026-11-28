@@ -60,7 +60,7 @@ from .parallel import (
 from .params import ParameterStore, default_init, init_array
 from .pipeline import PipelineStage, PipelineTrainer
 from .sharded import ShardedOptimizer, reduce_scatter_grads, shard_params
-from .shard_io import ShardedCheckpoint, merge_shards, split_checkpoint
+from .shard_io import ShardedCheckpoint, merge_shards, resume_shard, split_checkpoint
 from .tensor_parallel import (
     TensorParallelBlock,
     build_tensor_parallel_attention,
@@ -85,6 +85,7 @@ __all__ = [
     "ShardedOptimizer",
     "ShardedCheckpoint",
     "merge_shards",
+    "resume_shard",
     "split_checkpoint",
     "shard_params",
     "reduce_scatter_grads",

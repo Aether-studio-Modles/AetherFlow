@@ -406,7 +406,9 @@ class NcclDeviceCollectiveFromEnvTest(unittest.TestCase):
             2, host="127.0.0.1", port=29500, timeout=60.0
         )
         server.serve.assert_called_once_with(payload)
-        init.assert_called_once_with(uid, 0, 2, device=0)
+        init.assert_called_once_with(
+            uid, 0, 2, device=0, retries=0, on_retry=None
+        )
         self.assertEqual(collective.device, 0)
 
     def test_worker_fetches_uid_over_master_endpoint(self):

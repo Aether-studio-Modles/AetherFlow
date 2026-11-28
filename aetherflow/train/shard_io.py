@@ -9,7 +9,9 @@ ZeRO-1/2/3 的 ``save_shard`` 都只写"本 rank 那一份"：单卡数续训够
 
 本模块补这两件。它**不碰通信**：全是文件读写的纯函数，任何进程都能调，也不
 需要六个 rank 同时在线。换 world_size 靠的是"先拼回完整状态、再按新布局重新
-切"——而不是让两个不同规模的 world 直接对话。
+切"——而不是让两个不同规模的 world 直接对话。想不落盘直接把旧分片交给新
+world 的某个 rank 时用 :func:`resume_shard`：它等价于 merge + split 后取那
+一片，结果可直接喂给 ``ZeroRank.load_state()`` / ``Zero3Rank.load_state()``。
 
 **两种布局。**
 
@@ -40,7 +42,7 @@ from .checkpoint import _HYPER, _PARAM, _SLOT, _STEP, _atomic_savez, _payload_fr
 from .sharded import shard_params
 from .zero3 import plan_chunks
 
-__all__ = ["ShardedCheckpoint", "merge_shards", "split_checkpoint"]
+__all__ = ["ShardedCheckpoint", "merge_shards", "split_checkpoint", "resume_shard"]
 
 _META_KEY = "__meta__"
 
@@ -646,3 +648,38 @@ def split_checkpoint(
         plan=None,
     )
     return checkpoint.write_shards(pattern, world_size, layout=layout)
+
+
+def resume_shard(
+    paths: Sequence[Any],
+    *,
+    rank: int,
+    world_size: int,
+    params: Optional[Mapping[str, np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """把旧 world 的一组分片重组到新 world，返回 ``rank`` 那一片的状态。
+
+    与 :func:`split_checkpoint` 的分工：那个从"一份完整 checkpoint"出发，这个
+    从"N 个分片文件"出发，且**不落盘**——结果直接交给 ``ZeroRank`` /
+    ``Zero2Rank`` / ``Zero3Rank`` 的 ``load_state()``。于是"8 卡训到一半换
+    4 卡"不必先写出一份 8 卡的完整 checkpoint：少一次全量读写，也省一半磁盘
+    峰值。
+
+    ``paths`` 必须是**旧** world 的全部分片（顺序随意，按存档里的 rank 认）。
+    ZeRO-1/2 的分片只存槽位，换 world_size 重新按名分片需要完整参数表，此时
+    必须给 ``params=``；ZeRO-3 的分片自带参数，不需要。
+
+    **代价。** 每个 rank 各自把所有分片读进内存再切，峰值是"整份优化器状态
+    + 自己那片"。适合数百 MB 到数 GB 的模型；整份状态放不下时，应当先用
+    ``ShardedCheckpoint.write_shards()`` 落盘一次，之后各 rank 只读自己那份。
+    """
+    if isinstance(world_size, bool) or not isinstance(world_size, int):
+        raise TypeError(f"world_size 必须是 int，收到 {world_size!r}")
+    if world_size < 1:
+        raise ValueError(f"world_size 必须 >= 1，收到 {world_size}")
+    if isinstance(rank, bool) or not isinstance(rank, int):
+        raise TypeError(f"rank 必须是 int，收到 {rank!r}")
+    if not 0 <= rank < world_size:
+        raise ValueError(f"rank {rank} 越界：world_size={world_size}")
+    merged = merge_shards(paths, params=params)
+    return dict(merged.split(world_size)[rank])

@@ -39,7 +39,7 @@ import numpy as np
 
 from .optim import Optimizer
 from .sharded import shard_params
-from .zero import _load_shard, _same_array, _save_shard
+from .zero import _apply_shard_state, _load_shard, _same_array, _save_shard
 
 __all__ = ["Zero2Rank", "plan_segments"]
 
@@ -385,6 +385,22 @@ class Zero2Rank:
             world_size=self._world_size,
             owners=self.assignments,
             optimizer=self._optimizer,
+        )
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """装回 :meth:`shard_state` 的内容，也是跨 world_size 续训的入口。
+
+        与 :meth:`load_shard` 的唯一差别是不经过文件：状态通常来自
+        ``train.shard_io.resume_shard()`` 的返回值（旧 world 的分片重组到
+        当前 world_size 之后的那一片）。
+        """
+        _apply_shard_state(
+            state,
+            rank=self._rank,
+            world_size=self._world_size,
+            owners=self.assignments,
+            optimizer=self._optimizer,
+            source="这份分片状态",
         )
 
     def __repr__(self) -> str:

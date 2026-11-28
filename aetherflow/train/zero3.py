@@ -407,35 +407,6 @@ class Zero3Rank:
             if _META_KEY not in data.files:
                 raise ValueError(f"{target} 不是分片存档：缺少 {_META_KEY}")
             meta = json.loads(str(data[_META_KEY]))
-            saved_rank = int(meta.get("rank", -1))
-            if saved_rank != self._rank:
-                raise ValueError(
-                    f"{target} 属于 rank {saved_rank}，不能装进 rank {self._rank}"
-                )
-            saved_world = int(meta.get("world_size", 0))
-            if saved_world != self._world_size:
-                raise ValueError(
-                    f"存档的分片数 {saved_world} 与当前 world_size "
-                    f"{self._world_size} 不一致；块布局变了必须先合并再重新分片"
-                )
-            saved_plan = {
-                name: (tuple(int(dim) for dim in shape), int(chunk))
-                for name, (shape, chunk) in dict(meta["plan"]).items()
-            }
-            current_plan = {
-                name: (self._plan[name][0], self._plan[name][2])
-                for name in self._order
-            }
-            if saved_plan != current_plan:
-                diff = sorted(
-                    name
-                    for name in set(saved_plan) | set(current_plan)
-                    if saved_plan.get(name) != current_plan.get(name)
-                )
-                raise ValueError(
-                    f"这些参数的形状或块长与存档不同: {diff}；"
-                    "块布局变了，装进去会错位"
-                )
             params: Dict[str, np.ndarray] = {}
             slots: Dict[str, Dict[str, np.ndarray]] = {}
             for key in data.files:
@@ -448,31 +419,104 @@ class Zero3Rank:
                     params[name] = np.array(data[key], copy=True)
                 else:
                     slots.setdefault(kind, {})[name] = np.array(data[key], copy=True)
-            if set(params) != set(self._order):
-                raise ValueError(
-                    f"{target} 里的参数分片与本 rank 不一致："
-                    f"多 {sorted(set(params) - set(self._order))}，"
-                    f"少 {sorted(set(self._order) - set(params))}"
-                )
-            for name, array in params.items():
-                expected = self._plan[name][2]
-                if array.shape != (expected,):
-                    raise ValueError(
-                        f"{target} 里 {name} 的分片形状 {array.shape} "
-                        f"与块长 ({expected},) 不一致"
-                    )
-                if array.dtype != self._dtype:
-                    raise TypeError(
-                        f"{target} 里 {name} 的分片 dtype {array.dtype} "
-                        f"与当前的 {self._dtype} 不一致"
-                    )
             state = {
                 "step": int(meta["step"]),
                 "hyper": meta["hyper"],
                 "slots": slots,
+                "rank": int(meta.get("rank", -1)),
+                "world_size": int(meta.get("world_size", 0)),
+                "layout": "elements",
+                "plan": dict(meta["plan"]),
+                "params": params,
             }
+        self._apply_state(state, target)
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """装回 :meth:`shard_state` 的内容，也是跨 world_size 续训的入口。
+
+        典型来源是 ``train.shard_io.resume_shard()``：旧 world 的分片先拼回
+        完整参数与槽位，再按当前 world_size 重新切块。这里只做校验与装载。
+        """
+        self._apply_state(state, "这份分片状态")
+
+    def _apply_state(self, state: Mapping[str, Any], source: str) -> None:
+        """校验并装载一份分片状态；先在副本上校验完再提交。"""
+        layout = state.get("layout")
+        if layout is None:
+            # ``shard_state()`` 的输出不带 layout；按它的键反推，别让按名
+            # 分片的存档直接塞进按元素切块的 ZeRO-3。
+            if "assignments" in state:
+                layout = "names"
+            elif "plan" in state:
+                layout = "elements"
+            else:
+                raise ValueError(
+                    f"{source} 既没有 assignments 也没有 plan，不是分片状态"
+                )
+        if layout != "elements":
+            raise ValueError(
+                f"{source} 是 {layout!r} 布局，不能装进按元素切块的 ZeRO-3"
+            )
+        saved_rank = int(state.get("rank", -1))
+        if saved_rank != self._rank:
+            raise ValueError(
+                f"{source} 属于 rank {saved_rank}，不能装进 rank {self._rank}"
+            )
+        saved_world = int(state.get("world_size", 0))
+        if saved_world != self._world_size:
+            raise ValueError(
+                f"{source} 的分片数 {saved_world} 与当前 world_size "
+                f"{self._world_size} 不一致；块布局变了，跨 world_size 续训请先"
+                "用 train.shard_io.resume_shard() 重分片"
+            )
+        saved_plan = {
+            name: (tuple(int(dim) for dim in shape), int(chunk))
+            for name, (shape, chunk) in dict(state["plan"]).items()
+        }
+        current_plan = {
+            name: (self._plan[name][0], self._plan[name][2])
+            for name in self._order
+        }
+        if saved_plan != current_plan:
+            diff = sorted(
+                name
+                for name in set(saved_plan) | set(current_plan)
+                if saved_plan.get(name) != current_plan.get(name)
+            )
+            raise ValueError(
+                f"这些参数的形状或块长与存档不同: {diff}；"
+                "块布局变了，装进去会错位"
+            )
+        params: Dict[str, np.ndarray] = {
+            name: np.array(array, copy=True)
+            for name, array in dict(state["params"]).items()
+        }
+        if set(params) != set(self._order):
+            raise ValueError(
+                f"{source} 里的参数分片与本 rank 不一致："
+                f"多 {sorted(set(params) - set(self._order))}，"
+                f"少 {sorted(set(self._order) - set(params))}"
+            )
+        for name, array in params.items():
+            expected = self._plan[name][2]
+            if array.shape != (expected,):
+                raise ValueError(
+                    f"{source} 里 {name} 的分片形状 {array.shape} "
+                    f"与块长 ({expected},) 不一致"
+                )
+            if array.dtype != self._dtype:
+                raise TypeError(
+                    f"{source} 里 {name} 的分片 dtype {array.dtype} "
+                    f"与当前的 {self._dtype} 不一致"
+                )
         # 先全部校验完再提交：槽位装到一半失败，参数与步数就会互相矛盾。
-        self._optimizer.load_state_dict(state)
+        self._optimizer.load_state_dict(
+            {
+                "step": int(state["step"]),
+                "hyper": state["hyper"],
+                "slots": state["slots"],
+            }
+        )
         for name, array in params.items():
             self._shards[name][...] = array
         self._cache.clear()

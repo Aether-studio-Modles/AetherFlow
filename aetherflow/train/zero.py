@@ -78,6 +78,56 @@ def _save_shard(state: Mapping[str, Any], path: Any) -> str:
     return target
 
 
+def _apply_shard_state(
+    state: Mapping[str, Any],
+    *,
+    rank: int,
+    world_size: int,
+    owners: Mapping[str, int],
+    optimizer: Optimizer,
+    source: str,
+) -> None:
+    """把一份分片状态装进优化器；片号 / 分片数 / 归属表不符都是显式错误。
+
+    "分片数不一致"这条错误刻意点名 ``resume_shard()``：它已经能把旧 world 的
+    一组分片重组到新 world，失败的原因通常是调用方跳过了那一步。
+    """
+    layout = state.get("layout")
+    if layout is None:
+        # ``shard_state()`` 的输出不带 layout；按它的键反推，别让调用方
+        # 拿 ZeRO-3 的状态塞进按名分片的优化器。
+        if "assignments" in state:
+            layout = "names"
+        elif "plan" in state:
+            layout = "elements"
+        else:
+            raise ValueError(
+                f"{source} 既没有 assignments 也没有 plan，不是分片状态"
+            )
+    if layout != "names":
+        raise ValueError(
+            f"{source} 是 {layout!r} 布局，不能装进按参数名分片的优化器"
+        )
+    saved_rank = int(state.get("rank", -1))
+    if saved_rank != rank:
+        raise ValueError(f"{source} 属于 rank {saved_rank}，不能装进 rank {rank}")
+    saved_world = int(state.get("world_size", 0))
+    if saved_world != world_size:
+        raise ValueError(
+            f"{source} 的分片数 {saved_world} 与当前 world_size {world_size} 不一致；"
+            "跨 world_size 续训请先用 train.shard_io.resume_shard() 重分片"
+        )
+    saved = {name: int(owner) for name, owner in dict(state["assignments"]).items()}
+    current = {name: owner for name, owner in owners.items() if owner == rank}
+    if saved != current:
+        raise ValueError(
+            f"rank {rank} 的参数归属与存档不同：存档 {saved}，当前 {current}"
+        )
+    optimizer.load_state_dict(
+        {"step": int(state["step"]), "hyper": state["hyper"], "slots": state["slots"]}
+    )
+
+
 def _load_shard(
     path: Any,
     *,
@@ -86,7 +136,7 @@ def _load_shard(
     owners: Mapping[str, int],
     optimizer: Optimizer,
 ) -> None:
-    """装回一份分片状态；片号 / 分片数 / 归属表不符都是显式错误。"""
+    """读一份分片文件并装进优化器。"""
     target = str(path)
     if not target.endswith(".npz"):
         target += ".npz"
@@ -94,22 +144,6 @@ def _load_shard(
         if _META_KEY not in data.files:
             raise ValueError(f"{target} 不是分片存档：缺少 {_META_KEY}")
         meta = json.loads(str(data[_META_KEY]))
-        saved_rank = int(meta.get("rank", -1))
-        if saved_rank != rank:
-            raise ValueError(f"{target} 属于 rank {saved_rank}，不能装进 rank {rank}")
-        saved_world = int(meta.get("world_size", 0))
-        if saved_world != world_size:
-            raise ValueError(
-                f"存档的分片数 {saved_world} 与当前 world_size {world_size} 不一致"
-            )
-        saved = {
-            name: int(owner) for name, owner in dict(meta["assignments"]).items()
-        }
-        current = {name: owner for name, owner in owners.items() if owner == rank}
-        if saved != current:
-            raise ValueError(
-                f"rank {rank} 的参数归属与存档不同：存档 {saved}，当前 {current}"
-            )
         slots: Dict[str, Dict[str, np.ndarray]] = {}
         for key in data.files:
             if key == _META_KEY:
@@ -122,8 +156,18 @@ def _load_shard(
             "step": int(meta["step"]),
             "hyper": meta["hyper"],
             "slots": slots,
+            "rank": int(meta.get("rank", -1)),
+            "world_size": int(meta.get("world_size", 0)),
+            "assignments": dict(meta["assignments"]),
         }
-    optimizer.load_state_dict(state)
+    _apply_shard_state(
+        state,
+        rank=rank,
+        world_size=world_size,
+        owners=owners,
+        optimizer=optimizer,
+        source=target,
+    )
 
 
 def _same_array(left: Any, right: Any) -> bool:
@@ -419,6 +463,22 @@ class ZeroRank:
             optimizer=self._optimizer,
         )
 
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """装回 :meth:`shard_state` 的内容，也是跨 world_size 续训的入口。
+
+        典型用法是 ``train.shard_io.resume_shard()``：它把旧 world 的一组分片
+        重组到当前 world_size，再取出本 rank 那一片。片号 / 分片数 / 归属表
+        任何一处不符都会当场报错，不做"猜测对齐"。
+        """
+        _apply_shard_state(
+            state,
+            rank=self._rank,
+            world_size=self._world_size,
+            owners=self._owners,
+            optimizer=self._optimizer,
+            source="这份分片状态",
+        )
+
     def __repr__(self) -> str:
         return (
             f"ZeroRank(rank={self._rank}/{self._world_size}, "
@@ -708,6 +768,8 @@ class NcclDeviceCollective:
         world_size: Optional[int] = None,
         device: Optional[int] = None,
         timeout: float = 60.0,
+        retries: int = 0,
+        on_retry: Optional[Callable[[str, int, BaseException], None]] = None,
     ) -> "NcclDeviceCollective":
         """按 ``AF_*`` 环境变量自建 communicator，不需要调用方先建好 ``comm``。
 
@@ -723,6 +785,10 @@ class NcclDeviceCollective:
         ``device`` 缺省取 ``rank``（一进程一卡），切卡与初始化由
         :func:`train.nccl.init_rank` 一起完成。库缺失时抛
         :class:`train.nccl.NcclUnavailable`，不静默退回主机中转。
+
+        ``retries`` / ``on_retry`` 原样交给 communicator：开启后集合调用遇到
+        对端掉线 / 超时会重建通信子并重放（代价与前提见 ``train/nccl.py``）。
+        ``timeout`` 只管 unique id 的 TCP 分发，与集合超时是两件事。
         """
         from . import distributed, nccl
 
@@ -747,7 +813,10 @@ class NcclDeviceCollective:
                                                 timeout=timeout)
             server.serve(uid.to_bytes())
             try:
-                comm = nccl.init_rank(uid, rank, world, device=device)
+                comm = nccl.init_rank(
+                    uid, rank, world, device=device,
+                    retries=retries, on_retry=on_retry,
+                )
             except BaseException:
                 server.close()
                 raise
@@ -756,7 +825,8 @@ class NcclDeviceCollective:
         else:
             payload = distributed.fetch_unique_id(host, port, rank, timeout=timeout)
             comm = nccl.init_rank(
-                nccl.NcclUniqueId.from_bytes(payload), rank, world, device=device
+                nccl.NcclUniqueId.from_bytes(payload), rank, world, device=device,
+                retries=retries, on_retry=on_retry,
             )
         return cls(comm, device=device)
 

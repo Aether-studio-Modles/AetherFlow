@@ -34,19 +34,39 @@ CUDA。两者的差异只在两处——库的 soname（NCCL 是 ``libnccl.so.2`
 bf16 在 NCCL 里有自己的枚举，但 numpy 没有 bf16，跨进程的"主机侧期望值"
 算不出来，不放开。归约只登记 sum / max / min / prod——``ncclAvg`` 需要
 2.10 以上，且它只是 sum 再除，调用方自己除更可控。
+
+**超时不是可以无条件重放的事件。** NCCL 没有公开的超时结果码：对端掉线 /
+传输卡住最终以 ``ncclRemoteError``（6）或 ``ncclSystemError``（2）返回，或者
+干脆不返回（此时只有进程级看门狗能救）。前两类错误意味着这个 communicator
+已经不可用，必须销毁重建；而**在途的集合调用可能已经把部分结果写进了本端的
+接收缓冲**，直接重放会把同一份贡献算两次。因此重试被实现为
+"快照 → 重建通信子 → 还原快照 → 重放"，并且：
+
+- **默认关闭**（``retries=0``）。开启后每次集合调用都要在设备上多留一份整
+  缓冲的副本，这是一笔真实的显存与带宽开销，只有调用方知道值不值得付。
+- **只在显式给 ``on_retry`` 时重试**。静默重试会让"网络在抖"变成没人知道的
+  事实，违背本项目的"不静默降级"。
+- 为什么是 abort + 重建，而不是原地再调一次：``ncclCommDestroy`` 会等所有
+  在途集合调用结束，超时场景下等不到；``ncclCommAbort`` 才是为这条路径准备的。
+- 正确性依赖 NCCL 的异步错误处理（``NCCL_ASYNC_ERROR_HANDLING``）把对端的
+  失败传播成本端的错误。若一端成功返回、另一端报错，重建会卡在
+  ``ncclCommInitRank`` 上——那种故障已经超出"重试一次集合调用"的能力，
+  应当由外层用进程级看门狗重启并从 checkpoint 续训（见 ``train/shard_io.py``
+  的跨 world_size 续训）。
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 
 __all__ = [
     "NcclUnavailable",
     "NcclUnsupported",
+    "NcclRecoverableError",
     "available",
     "vendor",
     "version",
@@ -64,6 +84,11 @@ _DATA_TYPES = {
 # ncclRedOp_t
 _RED_OPS = {"sum": 0, "prod": 1, "max": 2, "min": 3}
 _NCCL_SUCCESS = 0
+# ncclResult_t：对端掉线 / 传输失败。只有这两个值意味着"重建通信子后重放"
+# 是可能的；其余（参数错、非法用法、CUDA 错误）重试只会把同一个错误再抛一次。
+_NCCL_SYSTEM_ERROR = 2
+_NCCL_REMOTE_ERROR = 6
+_RECOVERABLE = frozenset({_NCCL_SYSTEM_ERROR, _NCCL_REMOTE_ERROR})
 
 _CANDIDATES = (
     "libnccl.so.2", "libnccl.so", "nccl.dll",
@@ -80,6 +105,20 @@ class NcclUnavailable(RuntimeError):
 
 class NcclUnsupported(ValueError):
     """NCCL 在，但这个 dtype / 归约 / 缓冲长度不在本模块的覆盖范围内。"""
+
+
+class NcclRecoverableError(RuntimeError):
+    """集合调用失败，但通信子可以重建后重放（对端掉线 / 传输超时）。
+
+    ``status`` 保留原始 ``ncclResult_t``，方便调用方按错误类型做更细的决策。
+    调用方若不走 ``retries``，拿到这个异常时**不要**直接重放同一个调用：
+    接收缓冲可能已被部分写入，正确做法是 ``comm.restart()`` 之后从
+    checkpoint 续训，或者自己先保存输入快照再重放。
+    """
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = int(status)
 
 
 class NcclUniqueId(ctypes.Structure):
@@ -205,6 +244,10 @@ def _bind(lib: Any) -> None:
         lib.ncclCommInitAll.restype = ctypes.c_int
     lib.ncclCommDestroy.argtypes = [vp]
     lib.ncclCommDestroy.restype = ctypes.c_int
+    if hasattr(lib, "ncclCommAbort"):
+        # 超时恢复路径：Destroy 会等在途集合调用结束，Abort 不会。
+        lib.ncclCommAbort.argtypes = [vp]
+        lib.ncclCommAbort.restype = ctypes.c_int
     if hasattr(lib, "ncclCommCount"):
         lib.ncclCommCount.argtypes = [vp, ctypes.POINTER(ctypes.c_int)]
         lib.ncclCommCount.restype = ctypes.c_int
@@ -284,6 +327,8 @@ def init_rank(
     world_size: int,
     *,
     device: Optional[int] = None,
+    retries: int = 0,
+    on_retry: Optional[Callable[[str, int, BaseException], None]] = None,
 ) -> NcclComm:
     """单进程单卡的 communicator：``ncclCommInitRank``。
 
@@ -304,7 +349,9 @@ def init_rank(
             "init_rank 需要 cupy 来切卡；没有 cupy 无法确定 communicator 绑在哪张卡上"
         ) from exc
     with cp.cuda.Device(target):
-        return NcclComm(rank, world_size, uid)
+        return NcclComm(
+            rank, world_size, uid, retries=retries, on_retry=on_retry
+        )
 
 
 def init_all(devices: Any) -> list:
@@ -349,8 +396,12 @@ def _message(status: int) -> str:
 
 
 def _check(status: int, what: str) -> None:
-    if status != _NCCL_SUCCESS:
-        raise RuntimeError(f"{_label()} {what} 失败（{status}）：{_message(status)}")
+    if status == _NCCL_SUCCESS:
+        return
+    message = f"{_label()} {what} 失败（{status}）：{_message(status)}"
+    if status in _RECOVERABLE:
+        raise NcclRecoverableError(message, status)
+    raise RuntimeError(message)
 
 
 def _pointer(array: Any, label: str) -> ctypes.c_void_p:
@@ -383,6 +434,11 @@ class NcclComm:
     ``stream`` 为 ``None`` 表示 CUDA 默认流（0）。所有集合调用都是**异步**的：
     结果要在流同步之后才可读，``synchronize()`` 给出的就是这条语义（依赖
     cupy；没有 cupy 时请调用方自己同步）。
+
+    ``retries`` 是"可重建错误"的重放次数（默认 0 = 不重试）。它要求同时给
+    ``on_retry(what, attempt, exc)``：每次重放前先回调一次，调用方据此记日志
+    / 计数。开启后每次集合调用都会在设备上多留一份接收缓冲的副本，用显存与
+    带宽换"网络抖一下不丢训练进度"。语义边界见模块说明。
     """
 
     def __init__(
@@ -392,6 +448,8 @@ class NcclComm:
         uid: Any,
         *,
         stream: Optional[int] = None,
+        retries: int = 0,
+        on_retry: Optional[Callable[[str, int, BaseException], None]] = None,
     ) -> None:
         if isinstance(world_size, bool) or not isinstance(world_size, int):
             raise TypeError(f"world_size 必须是 int，收到 {world_size!r}")
@@ -401,6 +459,19 @@ class NcclComm:
             raise TypeError(f"rank 必须是 int，收到 {rank!r}")
         if not 0 <= rank < world_size:
             raise ValueError(f"rank {rank} 越界：world_size={world_size}")
+        if isinstance(retries, bool) or not isinstance(retries, int):
+            raise TypeError(f"retries 必须是 int，收到 {retries!r}")
+        if retries < 0:
+            raise ValueError(f"retries 必须 >= 0，收到 {retries}")
+        if retries > 0 and not callable(on_retry):
+            raise TypeError(
+                "retries > 0 时必须给 on_retry：静默重试会让调用方以为网络"
+                "从未出过问题"
+            )
+        if on_retry is not None and not callable(on_retry):
+            raise TypeError(
+                f"on_retry 必须可调用，收到 {type(on_retry).__name__}"
+            )
 
         lib, self.name, self.vendor = _load()
         required = (
@@ -424,6 +495,9 @@ class NcclComm:
         self.rank = rank
         self.world_size = world_size
         self._stream = None if stream is None else int(stream)
+        self._uid = value
+        self.retries = retries
+        self.on_retry = on_retry
         self.handle = ctypes.c_void_p()
         self._destroyed = False
         _check(
@@ -446,6 +520,9 @@ class NcclComm:
         comm.rank = rank
         comm.world_size = world_size
         comm._stream = None
+        comm._uid = None  # 没有 uid，无法单独重建（见 restart()）
+        comm.retries = 0
+        comm.on_retry = None
         comm.handle = handle
         comm._destroyed = False
         return comm
@@ -460,6 +537,48 @@ class NcclComm:
         self._destroyed = True
         self.handle = ctypes.c_void_p()
 
+    def abort(self) -> None:
+        """立即放弃通信子，不等在途集合调用结束。
+
+        超时后用 ``destroy()`` 会卡在"等那些永远不会完成的调用"上；NCCL 的
+        ``ncclCommAbort`` 就是为这条路径准备的。库太旧没有这个接口时退回
+        ``ncclCommDestroy``，并在异常里带出原始错误——不假装已经放弃成功。
+        重复调用是幂等的。
+        """
+        if self._destroyed:
+            return
+        self._destroyed = True
+        handle, self.handle = self.handle, ctypes.c_void_p()
+        abort_fn = getattr(self.lib, "ncclCommAbort", None)
+        if abort_fn is not None:
+            _check(abort_fn(handle), "ncclCommAbort")
+        else:
+            _check(self.lib.ncclCommDestroy(handle), "ncclCommDestroy")
+
+    def restart(self) -> None:
+        """放弃当前 handle，用同一份 unique id 重建 communicator。
+
+        只重建通信子，**不重放**失败的集合调用：重放需要先把接收缓冲还原成
+        调用前的样子，那是 ``retries`` 路径（``_attempt``）负责的事。所有
+        rank 都必须走到这里，``ncclCommInitRank`` 会阻塞到全员到齐。
+
+        ``ncclCommInitAll`` 建出来的通信子没有保存 unique id，无法单独重建；
+        这种情形显式报错，让调用方销毁整组后重新 init。
+        """
+        if self._uid is None:
+            raise RuntimeError(
+                "这个 communicator 由 ncclCommInitAll 建立，没有保存 unique id，"
+                "不能单独重建；请销毁整组后重新 init_all()"
+            )
+        self.abort()
+        _check(
+            self.lib.ncclCommInitRank(
+                ctypes.byref(self.handle), self.world_size, self._uid, self.rank
+            ),
+            "ncclCommInitRank（重建）",
+        )
+        self._destroyed = False
+
     def __enter__(self) -> "NcclComm":
         return self
 
@@ -471,6 +590,51 @@ class NcclComm:
             f"NcclComm(rank={self.rank}, world_size={self.world_size}, "
             f"lib={self.name!r})"
         )
+
+    # -- 超时恢复 -----------------------------------------------------
+
+    def _snapshot(self, target: Any, label: str) -> Optional[Callable[[], None]]:
+        """重试开启时，为"会被写入"的缓冲做一份同设备副本。"""
+        if self.retries <= 0:
+            return None
+        copier = getattr(target, "copy", None)
+        if not callable(copier):
+            raise TypeError(
+                f"{label} 需要支持 copy() 才能开启重试，"
+                f"得到 {type(target).__name__}"
+            )
+        saved = copier()
+
+        def restore() -> None:
+            target[...] = saved
+
+        return restore
+
+    def _attempt(
+        self,
+        what: str,
+        invoke: Callable[[], None],
+        restore: Optional[Callable[[], None]],
+    ) -> None:
+        """执行一次集合调用；遇到可重建错误时重建 + 还原 + 重放。
+
+        还原顺序不能反：先 ``restart()`` 再 ``restore()``，否则还原的设备写
+        可能落在一个即将被 aborted 的上下文里排队，随后被重建的通信子读走。
+        """
+        attempt = 0
+        while True:
+            try:
+                invoke()
+                return
+            except NcclRecoverableError as exc:
+                attempt += 1
+                if attempt > self.retries:
+                    raise
+                if self.on_retry is not None:
+                    self.on_retry(what, attempt, exc)
+                self.restart()
+                if restore is not None:
+                    restore()
 
     # -- 语义检查 -----------------------------------------------------
 
@@ -510,12 +674,16 @@ class NcclComm:
             )
         if out_dtype != dtype:
             raise ValueError("all_reduce 的输入与输出 dtype 不一致")
-        _check(
-            self.lib.ncclAllReduce(
-                send, recv, count, dtype, red_op(op), self.handle,
-                self._stream_ptr(stream),
-            ),
+        self._attempt(
             "ncclAllReduce",
+            lambda: _check(
+                self.lib.ncclAllReduce(
+                    send, recv, count, dtype, red_op(op), self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclAllReduce",
+            ),
+            self._snapshot(target, "all_reduce 的输出"),
         )
         return target
 
@@ -538,12 +706,16 @@ class NcclComm:
             )
         if recv_dtype != dtype:
             raise ValueError("all_gather 的发送与接收 dtype 不一致")
-        _check(
-            self.lib.ncclAllGather(
-                send_ptr, recv_ptr, count, dtype, self.handle,
-                self._stream_ptr(stream),
-            ),
+        self._attempt(
             "ncclAllGather",
+            lambda: _check(
+                self.lib.ncclAllGather(
+                    send_ptr, recv_ptr, count, dtype, self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclAllGather",
+            ),
+            self._snapshot(recv, "all_gather 的接收缓冲"),
         )
         return recv
 
@@ -571,12 +743,16 @@ class NcclComm:
             )
         if recv_dtype != dtype:
             raise ValueError("reduce_scatter 的发送与接收 dtype 不一致")
-        _check(
-            self.lib.ncclReduceScatter(
-                send_ptr, recv_ptr, count, dtype, red_op(op), self.handle,
-                self._stream_ptr(stream),
-            ),
+        self._attempt(
             "ncclReduceScatter",
+            lambda: _check(
+                self.lib.ncclReduceScatter(
+                    send_ptr, recv_ptr, count, dtype, red_op(op), self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclReduceScatter",
+            ),
+            self._snapshot(recv, "reduce_scatter 的接收缓冲"),
         )
         return recv
 
@@ -596,12 +772,16 @@ class NcclComm:
                 f"root {root} 越界：world_size={self.world_size}"
             )
         ptr, count, dtype = self._sizes(array, "broadcast 的缓冲")
-        _check(
-            self.lib.ncclBroadcast(
-                ptr, ptr, count, dtype, root, self.handle,
-                self._stream_ptr(stream),
-            ),
+        self._attempt(
             "ncclBroadcast",
+            lambda: _check(
+                self.lib.ncclBroadcast(
+                    ptr, ptr, count, dtype, root, self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclBroadcast",
+            ),
+            self._snapshot(array, "broadcast 的缓冲"),
         )
         return array
 

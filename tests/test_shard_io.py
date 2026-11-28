@@ -33,6 +33,7 @@ from aetherflow.train import (
     ZeroRank,
     load_checkpoint,
     merge_shards,
+    resume_shard,
     save_checkpoint,
     shard_params,
     split_checkpoint,
@@ -553,6 +554,166 @@ class SplitFullCheckpointTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             split_checkpoint(target, 2, os.path.join(self._tmp.name, "same.npz"))
         self.assertIn("{rank}", str(caught.exception))
+
+
+class ResumeAcrossWorldSizeTest(unittest.TestCase):
+    """旧 world 的分片直接重组进新 world：不先写出一份完整 checkpoint。
+
+    判据与文件路径相同：续训本身不改权重；续训后的下一步与"合并成单份状态
+    再走一步"逐位相等。差别只在入口——``resume_shard()`` 返回的那个字典直接
+    交给新 world 各 rank 的 ``load_state()``，全程不落盘。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _reference(self, merged, step, world_size):
+        store = ParameterStore(copy.deepcopy(merged.params))
+        optimizer = SGD(store.arrays(), lr=0.1, momentum=0.9)
+        optimizer.load_state_dict(
+            {"step": merged.step, "hyper": merged.hyper, "slots": merged.slots}
+        )
+        optimizer.step(_mean_grads(world_size, step))
+        return store
+
+    def test_zero1_resume_two_to_four_continues_identically(self):
+        old, _ = _build("zero1", 2)
+        _train(old, 0)
+        _train(old, 1)
+        paths = _save_all(old, self._tmp.name, prefix="old")
+        params = _params()
+        merged = merge_shards(paths, params=params)
+
+        world = LoopbackWorld(4)
+        fresh = [
+            ZeroRank(
+                copy.deepcopy(params),
+                _factory,
+                rank=rank,
+                world_size=4,
+                collective=world.collective(rank),
+            )
+            for rank in range(4)
+        ]
+        buckets = shard_params(params, 4)
+        for rank in range(4):
+            fresh[rank].load_state(
+                resume_shard(paths, rank=rank, world_size=4, params=params)
+            )
+            self.assertEqual(set(fresh[rank].my_names), set(buckets[rank]))
+            np.testing.assert_array_equal(fresh[rank].params["w1"], params["w1"])
+
+        expected = self._reference(merged, 2, 4)
+        _train(fresh, 2)
+        for rank in range(4):
+            for name in _SHAPES:
+                np.testing.assert_array_equal(fresh[rank].params[name], expected[name])
+
+    def test_zero2_resume_two_to_four_continues_identically(self):
+        old, _ = _build("zero2", 2)
+        _train(old, 0)
+        paths = _save_all(old, self._tmp.name)
+        params = _params()
+        merged = merge_shards(paths, params=params)
+
+        world = LoopbackWorld(4)
+        fresh = [
+            Zero2Rank(
+                copy.deepcopy(params),
+                _factory,
+                rank=rank,
+                world_size=4,
+                collective=world.collective(rank),
+            )
+            for rank in range(4)
+        ]
+        for rank in range(4):
+            fresh[rank].load_state(
+                resume_shard(paths, rank=rank, world_size=4, params=params)
+            )
+
+        expected = self._reference(merged, 1, 4)
+        _train(fresh, 1)
+        for rank in range(4):
+            for name in _SHAPES:
+                np.testing.assert_array_equal(fresh[rank].params[name], expected[name])
+
+    def test_zero3_resume_two_to_three_continues_identically(self):
+        old, _ = _build("zero3", 2)
+        _train(old, 0)
+        paths = _save_all(old, self._tmp.name)
+        merged = merge_shards(paths)  # 元素布局自带参数，不需要 params=
+
+        params = _params()
+        world = LoopbackWorld(3)
+        fresh = [
+            Zero3Rank(
+                copy.deepcopy(params),
+                _factory,
+                rank=rank,
+                world_size=3,
+                collective=world.collective(rank),
+            )
+            for rank in range(3)
+        ]
+        for rank in range(3):
+            fresh[rank].load_state(resume_shard(paths, rank=rank, world_size=3))
+
+        expected = self._reference(merged, 1, 3)
+        _train(fresh, 1)
+        for materialized in _materialize_all(fresh):
+            for name in _SHAPES:
+                np.testing.assert_array_equal(materialized[name], expected[name])
+
+    def test_resume_shard_rejects_bad_destination(self):
+        old, _ = _build("zero1", 2)
+        paths = _save_all(old, self._tmp.name)
+        for rank, world_size, error in (
+            (2, 2, ValueError),
+            (0, 0, ValueError),
+            (True, 2, TypeError),
+            (0, 2.0, TypeError),
+        ):
+            with self.assertRaises(error):
+                resume_shard(paths, rank=rank, world_size=world_size, params=_params())
+
+    def test_new_world_with_names_layout_needs_the_model_weights(self):
+        old, _ = _build("zero1", 2)
+        _train(old, 0)
+        paths = _save_all(old, self._tmp.name)
+        with self.assertRaises(ValueError) as caught:
+            resume_shard(paths, rank=0, world_size=4)
+        self.assertIn("params=", str(caught.exception))
+
+    def test_load_state_refuses_old_world_without_resharding(self):
+        old, params_list = _build("zero1", 2)
+        _train(old, 0)
+        world = LoopbackWorld(4)
+        fresh = ZeroRank(
+            copy.deepcopy(params_list[0]),
+            _factory,
+            rank=0,
+            world_size=4,
+            collective=world.collective(0),
+        )
+        with self.assertRaises(ValueError) as caught:
+            fresh.load_state(old[0].shard_state())
+        self.assertIn("resume_shard", str(caught.exception))
+
+    def test_zero3_load_state_refuses_names_layout(self):
+        old, params_list = _build("zero1", 2)
+        world = LoopbackWorld(1)
+        rank = Zero3Rank(
+            copy.deepcopy(params_list[0]),
+            _factory,
+            rank=0,
+            world_size=1,
+            collective=world.collective(0),
+        )
+        with self.assertRaises(ValueError) as caught:
+            rank.load_state(old[0].shard_state())
+        self.assertIn("names", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -124,7 +124,9 @@ class TestInitRank(unittest.TestCase):
             comm = nccl.init_rank(b"u" * 128, 1, 2, device=3)
         self.assertIs(comm, comm_cls.return_value)
         self.assertEqual(used, [3])
-        comm_cls.assert_called_once_with(1, 2, b"u" * 128)
+        comm_cls.assert_called_once_with(
+            1, 2, b"u" * 128, retries=0, on_retry=None
+        )
 
     def test_defaults_device_to_rank(self):
         used = []
@@ -421,6 +423,224 @@ class TestRcclOnDevice(_CollectiveWorkerCheck, unittest.TestCase):
 
     WORKER = "tests._rccl_worker"
     WORLD = 1
+
+
+class _Snapshot:
+    """``copy()`` 的返回值：只需要能被 ``target[...] = snapshot`` 写回。"""
+
+    def __init__(self, values):
+        self.values = values
+
+
+class _RetryBuffer:
+    """可读写的假设备缓冲：登记到假库，并记录 ``copy()`` 次数。"""
+
+    class _Data:
+        def __init__(self, ptr):
+            self.ptr = ptr
+
+    def __init__(self, lib, values, dtype="float32", register=True):
+        self.values = np.array(values, dtype=dtype)
+        self.size = int(self.values.size)
+        self.dtype = self.values.dtype
+        self.data = self._Data(lib.next_ptr())
+        self.flags = SimpleNamespace(c_contiguous=True)
+        self.copies = 0
+        if register:
+            lib.buffers[self.data.ptr] = self
+
+    def copy(self):
+        self.copies += 1
+        return _Snapshot(self.values.copy())
+
+    def __setitem__(self, key, value):
+        self.values[key] = value.values if isinstance(value, _Snapshot) else value
+
+
+class _FakeNcclLib:
+    """只实现被调用到的接口；集合调用的返回值由脚本（``statuses``）驱动。
+
+    失败时**先往接收缓冲里写 -1 再报错**，模拟"在途调用已经改了本端缓冲"。
+    没有这一步，"重试要还原快照"就测不出来。
+    """
+
+    def __init__(self, statuses=(), init_statuses=()):
+        self.buffers = {}
+        self._next_ptr = 4096
+        self.statuses = list(statuses)
+        self.init_statuses = list(init_statuses)
+        self.init_calls = 0
+        self.allreduce_calls = 0
+        self.abort_calls = 0
+        self.destroy_calls = 0
+
+    def next_ptr(self):
+        self._next_ptr += 64
+        return self._next_ptr
+
+    def ncclGetErrorString(self, status):
+        return f"fake status {status}".encode()
+
+    def ncclCommInitRank(self, handle, world_size, uid, rank):
+        self.init_calls += 1
+        return self.init_statuses.pop(0) if self.init_statuses else 0
+
+    def ncclCommDestroy(self, handle):
+        self.destroy_calls += 1
+        return 0
+
+    def ncclCommAbort(self, handle):
+        self.abort_calls += 1
+        return 0
+
+    def ncclAllReduce(self, send, recv, count, dtype, op, comm, stream):
+        self.allreduce_calls += 1
+        status = self.statuses.pop(0) if self.statuses else 0
+        if status:
+            self.buffers[recv.value].values[...] = -1
+            return status
+        self.buffers[recv.value].values[...] = self.buffers[send.value].values + 1
+        return 0
+
+    def ncclAllGather(self, send, recv, count, dtype, comm, stream):
+        return 0
+
+    def ncclReduceScatter(self, send, recv, count, dtype, op, comm, stream):
+        return 0
+
+    def ncclBroadcast(self, pointer, out, count, dtype, root, comm, stream):
+        return 0
+
+    def ncclGroupStart(self):
+        return 0
+
+    def ncclGroupEnd(self):
+        return 0
+
+
+class TestCollectiveRetry(unittest.TestCase):
+    """超时重试：只有"可重建"错误才重放，且必须先还原接收缓冲。"""
+
+    def _patched(self, lib):
+        return mock.patch.object(nccl, "_loaded", (lib, "libnccl.so.2", "cuda"))
+
+    def _comm(self, lib, **kwargs):
+        return nccl.NcclComm(0, 2, b"u" * 128, **kwargs)
+
+    def test_recoverable_error_rebuilds_restores_and_replays(self):
+        lib = _FakeNcclLib(statuses=[nccl._NCCL_REMOTE_ERROR])
+        events = []
+        with self._patched(lib):
+            comm = self._comm(
+                lib,
+                retries=1,
+                on_retry=lambda what, attempt, exc: events.append(
+                    (what, attempt, exc.status)
+                ),
+            )
+            buffer = _RetryBuffer(lib, [1.0, 2.0, 3.0])
+            result = comm.all_reduce(buffer)
+        # 假库第一次把结果写成 -1；没有还原快照，第二次会得到 0。
+        np.testing.assert_array_equal(buffer.values, [2.0, 3.0, 4.0])
+        self.assertIs(result, buffer)
+        self.assertEqual(events, [("ncclAllReduce", 1, 6)])
+        self.assertEqual(lib.allreduce_calls, 2)
+        self.assertEqual(lib.init_calls, 2)  # 初次 + 重建
+        self.assertEqual(lib.abort_calls, 1)
+        self.assertEqual(buffer.copies, 1)
+
+    def test_retries_off_raises_without_copy_or_replay(self):
+        lib = _FakeNcclLib(statuses=[nccl._NCCL_REMOTE_ERROR])
+        with self._patched(lib):
+            comm = self._comm(lib)
+            buffer = _RetryBuffer(lib, [1.0, 2.0, 3.0])
+            with self.assertRaises(nccl.NcclRecoverableError) as caught:
+                comm.all_reduce(buffer)
+        self.assertEqual(caught.exception.status, 6)
+        self.assertEqual(lib.allreduce_calls, 1)
+        self.assertEqual(lib.init_calls, 1)
+        self.assertEqual(buffer.copies, 0)
+        # 缓冲里留着失败调用写进去的垃圾：这正是"不得直接重放"的证据。
+        np.testing.assert_array_equal(buffer.values, [-1.0, -1.0, -1.0])
+
+    def test_permanent_error_is_not_retried(self):
+        lib = _FakeNcclLib(statuses=[4])  # 4 = ncclInvalidArgument，重放没有意义
+        events = []
+        with self._patched(lib):
+            comm = self._comm(lib, retries=2, on_retry=lambda *a: events.append(a))
+            buffer = _RetryBuffer(lib, [1.0])
+            with self.assertRaises(RuntimeError) as caught:
+                comm.all_reduce(buffer)
+        self.assertNotIsInstance(caught.exception, nccl.NcclRecoverableError)
+        self.assertEqual(lib.allreduce_calls, 1)
+        self.assertEqual(lib.init_calls, 1)
+        self.assertEqual(events, [])
+
+    def test_exhausted_retries_surface_the_last_error(self):
+        lib = _FakeNcclLib(
+            statuses=[nccl._NCCL_REMOTE_ERROR, nccl._NCCL_SYSTEM_ERROR]
+        )
+        with self._patched(lib):
+            comm = self._comm(lib, retries=1, on_retry=lambda *a: None)
+            buffer = _RetryBuffer(lib, [1.0])
+            with self.assertRaises(nccl.NcclRecoverableError) as caught:
+                comm.all_reduce(buffer)
+        self.assertEqual(caught.exception.status, 2)
+        self.assertEqual(lib.allreduce_calls, 2)
+        self.assertEqual(lib.init_calls, 2)
+
+    def test_retries_require_a_visible_callback(self):
+        with self.assertRaises(TypeError) as caught:
+            self._comm(object(), retries=1)
+        self.assertIn("on_retry", str(caught.exception))
+
+    def test_retries_must_be_a_non_negative_int(self):
+        for bad in (True, -1, 1.5):
+            with self.assertRaises((TypeError, ValueError)):
+                self._comm(object(), retries=bad, on_retry=lambda *a: None)
+
+    def test_abort_is_idempotent_and_prefers_ncclCommAbort(self):
+        lib = _FakeNcclLib()
+        with self._patched(lib):
+            comm = self._comm(lib)
+            comm.abort()
+            comm.abort()
+        self.assertEqual(lib.abort_calls, 1)
+        self.assertEqual(lib.destroy_calls, 0)
+
+    def test_abort_falls_back_to_destroy_without_the_symbol(self):
+        class _NoAbortLib(_FakeNcclLib):
+            ncclCommAbort = None
+
+        lib = _NoAbortLib()
+        with self._patched(lib):
+            comm = self._comm(lib)
+            comm.abort()
+        self.assertEqual(lib.destroy_calls, 1)
+
+    def test_restart_without_uid_is_refused(self):
+        import ctypes
+
+        lib = _FakeNcclLib()
+        comm = nccl.NcclComm._from_handle(
+            lib, "libnccl.so.2", "cuda", ctypes.c_void_p(1), 0, 2
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            comm.restart()
+        self.assertIn("ncclCommInitAll", str(caught.exception))
+
+    def test_recoverable_classification(self):
+        lib = _FakeNcclLib()
+        with self._patched(lib):
+            for status in (nccl._NCCL_SYSTEM_ERROR, nccl._NCCL_REMOTE_ERROR):
+                with self.assertRaises(nccl.NcclRecoverableError):
+                    nccl._check(status, "fake")
+            for status in (1, 3, 4, 5, 7):
+                with self.assertRaises(RuntimeError) as caught:
+                    nccl._check(status, "fake")
+                self.assertNotIsInstance(
+                    caught.exception, nccl.NcclRecoverableError
+                )
 
 
 if __name__ == "__main__":
