@@ -24,6 +24,7 @@ from ...runtime.executor import _HostCopy
 from ..base import BackendCapabilityError
 from ..contracts import DeviceInfo
 from ..device_backend import DeviceBackend, GPU_OPS
+from ..kernel_cache import KernelCache, kernel_cache_key
 from . import codegen
 from .cublas import Cublas
 from .cudnn import CudnnConv, CudnnUnavailable
@@ -104,6 +105,9 @@ class CudaBackend(DeviceBackend):
         import cupy as cp  # 延迟导入：没有 CUDA 的机器上仍可 import 本模块
 
         self.cp = cp
+        # 编译产物按「源码 + 架构 + NVRTC 版本」落盘：同一台机器第二次启动
+        # 不再调 NVRTC。缓存只加速，损坏或不可写时自动退回编译。
+        self._kernel_cache = KernelCache()
         # 方言由实例持有：HIP 插件复用同一批模板，只把 f16 的存取换成
         # clang 的 `_Float16`。放在实例上而不是模块全局，两个后端才能同时
         # 存在而不互相污染。
@@ -631,11 +635,36 @@ class CudaBackend(DeviceBackend):
         fn = self._functions.get(key)
         if fn is None:
             text = source() if callable(source) else source
-            module = self.cp.RawModule(code=text, options=("-std=c++11",))
+            module = self._load_module(text)
             fn = module.get_function(func)
             self._modules[key] = module
             self._functions[key] = fn
         return fn
+
+    def _load_module(self, text: str):
+        """编译并装载一个源码模块，命中磁盘缓存时不再调 NVRTC。
+
+        产物是 cubin（SASS），与设备架构、NVRTC 版本强绑定——两者都进缓存
+        键；换卡或升级 CUDA 后旧条目自然失效，不会装出非法指令。架构按
+        "当前设备"取，和原先 ``RawModule`` 的默认行为一致。
+        """
+        arch = str(self.cp.cuda.Device().compute_capability)
+        cache_key = kernel_cache_key(
+            "cuda", text, "-std=c++11", arch, self._nvrtc_version()
+        )
+        blob = self._kernel_cache.lookup(cache_key)
+        if blob is None:
+            blob = self.cp.cuda.compiler.compile_using_nvrtc(
+                text, options=("-std=c++11",), arch=arch
+            )[0]
+            self._kernel_cache.store(cache_key, blob)
+        module = self.cp.cuda.function.Module()
+        module.load(blob)
+        return module
+
+    def _nvrtc_version(self) -> str:
+        major, minor = self.cp.cuda.nvrtc.getVersion()
+        return f"{int(major)}.{int(minor)}"
 
     def current_stream_ptr(self) -> int:
         """当前流的地址，供 cuBLAS 绑定。"""

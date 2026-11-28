@@ -26,6 +26,7 @@ import hashlib
 import numpy as np
 
 from . import rtc
+from ..kernel_cache import KernelCache, kernel_cache_key
 
 _LIB_CANDIDATES = (
     "libamdhip64.so.7",
@@ -683,6 +684,8 @@ class _Runtime:
         lib.hipGraphDestroy.restype = ctypes.c_int
         self._lib = lib
         self._rc = rtc.Rtc()
+        # 编译产物按「源码 + 架构 + 运行时版本」落盘：换进程不再重编。
+        self._kernel_cache = KernelCache()
 
         rc = lib.hipInit(0)
         if rc != 0:
@@ -1088,15 +1091,33 @@ class _Runtime:
     # ------------------------------------------------------------------
 
     def compile(self, source: str, name: str) -> bytes:
-        """编译源码。code object 按源码内容的摘要缓存，避免重复编译。"""
+        """编译源码。先查进程内缓存，再查磁盘缓存。
+
+        磁盘缓存的键包含源码、内核名、目标架构与 HIP 运行时版本：换卡、换
+        ROCm 版本都会落到不同条目，不会把别处的 code object 装进来。
+        """
         digest = hashlib.sha1(source.encode()).hexdigest()
         key = (name, digest)
         cached = self._modules.get(key)
         if cached is not None:
             return cached
-        code = self._rc.compile(source, name, arch=self.arch)
+        arch = self.arch
+        cache_key = kernel_cache_key(
+            "hip", source, name, arch or "", str(self._toolchain_version())
+        )
+        code, _hit = self._kernel_cache.get_or_compile(
+            cache_key, lambda: self._rc.compile(source, name, arch=arch)
+        )
         self._modules[key] = code
         return code
+
+    def _toolchain_version(self) -> int:
+        """HIP 运行时版本整数；驱动查不到时返回 0，键退化为不含版本。"""
+        version = ctypes.c_int()
+        rc = self._lib.hipRuntimeGetVersion(ctypes.byref(version))
+        if rc != 0:
+            return 0
+        return int(version.value)
 
     def function(self, key, source: str, name: str, func: str) -> "HipFunction":
         # 缓存键里带上源码摘要：调用方给的 key（算子名 + dtype）在重构期间
