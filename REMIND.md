@@ -83,8 +83,19 @@
   `longrope` 需要逐维短/长因子表，显式拒绝。`save_pretrained` 会写回
   `rope_scaling` 与 `max_position_embeddings`，否则外部加载按原窗口建表、
   长上下文静默失效。
-- **测试基线**：本地 3781 / 464 跳过 OK（新增 10 个 RoPE 用例）；RoPE 缩放在
-  V100 + transformers 4.46.3 上对拍通过；V100 3683 / 81 跳过是 P0-7 那轮的
+- **fp8 QAT（5.371）**：`fake_quantize_fp8` / `fake_quantize_fp8_lsq` 只做
+  QDQ 模拟——前向逐位等于 `dequantize_fp8(quantize_fp8(x, scale, kind), scale)`，
+  GEMM 仍跑 f32，**不是** fp8 tensor core。`kind` 为 `e4m3`（±448）/ `e5m2`
+  （±57344），IR 里的 f8 张量是 f32 载体（下游算术要显式 `cast` 回 f32）。
+  反向：STE 版 `dx=g`（饱和区也直通），LSQ 版 `dx = g * [未饱和]`、
+  `ds = sum(g*(v̂-v))`，`v̂` 用 `cast→f8→f32` 求（fp8 格点不是整数，不能用
+  `round`）。设备端不新增内核：`div → clamp → cast → mul` 组合，与图上显式
+  串联逐位相同。`build_fp8_qdq_linear(..., learn_scale=, kind=)` 是构图入口。
+  conformance 新增 3 条用例，V100 上 `err=0`（全量 193 executed / 3 refused /
+  0 failed，用例 196）；`learn_scale=True` 的 4→3 小图前向差 3.6e-7、梯度
+  worst 9.5e-7（GEMM 累加顺序，QDQ 逐位一致）。
+- **测试基线**：本地 3796 / 464 跳过 OK（新增 15 个 fp8 QAT 用例）；RoPE 缩放与
+  fp8 QAT 的 conformance 在 V100 上跑过；V100 3683 / 81 跳过是 P0-7 那轮的
   数字，WSL HIP 3659 / 468 跳过更早，其余改动未在真机上复跑；ruff 通过。
 
 ### 已知限制
@@ -97,6 +108,9 @@
   入口）；`longrope` 显式拒绝，长上下文的另一条路（context parallel）未做。
 - 导出的权重是 f32（1.88 GB）；numpy 没有 bf16 / fp8 标量类型，写侧显式拒绝
   这两种，不做静默截断。
+- fp8 训练只是 QDQ 模拟：GEMM 在 f32 里跑，没有 fp8 tensor core、没有
+  `e8m0` 块缩放（MXFP8）与 Hopper 转置格式；`fake_quantize_fp8` 的 f8 张量
+  是 f32 载体，参与其它算术前必须显式 `cast` 回 f32。
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。

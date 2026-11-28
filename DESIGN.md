@@ -23591,4 +23591,81 @@ transformers 4.46.3 上对拍 linear / dynamic（窗口内外）/ yarn（dim 64 
 （f32 舍入级），yarn 温度两处完全一致。全量 **3781 / 464 跳过 OK**
 （较上一基线 +10），ruff 通过。
 
+### 5.371　fp8 训练是同一套 QDQ 模拟：格点、STE / LSQ 与饱和边界
+
+`runtime/fp8.py` 早就有了写侧语义（`quantize_fp8` / `dequantize_fp8`）。
+但要让 fp8 进入**训练**，还需要三件事：图上能表达的假量化节点、与格点一致的
+反向规则、以及一条"两端都量化之后再 GEMM"的构图入口。这一步补的就是这三件，
+**没有**新增设备内核，也**不是** fp8 tensor core 支持。
+
+**为什么只做模拟。** 真正的 fp8 训练（H100 + TransformerEngine 那一套）依赖
+硬件把 8 位乘加、缩放因子与转置格式一起交给 tensor core。我们的 CUDA 后端
+是标量/共享内存内核，没有这条指令路径；硬写一个"fp8 GEMM"只能做到"8 位读、
+f32 算"，收益只剩带宽，却会让"fp8 训练"这个名字显得比实际能力强。所以这里
+的口径写死：前向是 **QDQ 模拟**（quantize → dequantize，GEMM 仍 f32），
+反向是按模拟函数推出来的 STE / LSQ。想要硬件 fp8，需要新增的是后端能力，
+不是 IR 语义。
+
+**节点语义。** `fake_quantize_fp8(x, scale)` 前向逐位等于
+`dequantize_fp8(quantize_fp8(x, scale, kind), scale)`：先把 `x/scale` 夹到
+`[-FP8_MAX, FP8_MAX]`、舍到 fp8 格点，再乘回 `scale`。`kind` 是属性
+（`e4m3` / `e5m2`），决定格点与端点（448 / 57344）；IR 里的输出类型是 f32
+——`DType.F8E4M3` 的载体本来就是 float32，f8 只是"这块值落在格点上"的标签。
+这一点必须在文档里说清楚：图上的 f8 张量不是 1 字节，下游要算别的（`sub` /
+`mul`）仍然要显式 `cast` 回 f32，不然会在节点边界被量化。
+
+`scale` 的形状沿用 int8 的口径：逐 token `(B, 1)` 或逐输出通道 `(N,)`，
+由 `_check_scale_broadcast` 校验；执行期要求有限且严格为正，否则报
+`fake_quantize_fp8 的 scale 必须是有限且严格为正的数`。
+
+**STE：为什么饱和区也直通。** `fake_quantize_fp8` 的导数按"量化是恒等映射"
+处理，`dx = g`、`dscale = None`。饱和区（|x/scale| > FP8_MAX）在数学上导数
+确实是 0，但 STE 的目的就是给量化器一个可用的代理梯度；在饱和区截断梯度
+会让"已经压到端点"的权重彻底停止更新，训练反而更难收敛。这条与 int8 的
+`fake_quantize_i8` 完全一致，不是 fp8 特有的放宽。
+
+**LSQ：`v̂` 不能用 round。** `fake_quantize_fp8_lsq` 要额外给 `scale` 梯度。
+公式是 `ds = sum(g * (v̂ - v))`，其中 `v = x / s`、`v̂` 是**落在 fp8 格点上的
+v**。int8 的 LSQ 用 `round` 得到 `v̂`，但 fp8 的格点不是整数——用 `round`
+会得到整数，`v̂ - v` 整片算错。这里的做法是图上显式
+`cast(v_c, dtype=f8) → cast(→ f32)`：`cast` 到 fp8 走的就是 `quantize` 的
+落格点逻辑，与 `quantize_fp8` 的载体逐位相同，所以 `ds` 与参考公式一致。
+`dx` 则按"是否在饱和区内"打掩码：`mask = cast(eq(v, v_clamped), f32)`，
+`dx = g * mask`——LSQ 与 STE 的差别正在这里，饱和区的激活不再有梯度。
+
+**设备端为什么不写内核。** `_op_fake_quantize_fp8` 是
+`div → clamp → cast → mul` 的组合；`cast` 到 fp8 时后端本来就会调
+`quantize` 钩子落格点。组合出来的结果与"图上显式串四个节点"逐位相同，
+因为舍入与格式边界只有 `cast` / `quantize` 这一份实现。多写一个专用内核
+反而会引入第二份舍入逻辑，日后两份不一致时很难查。`_lsq` 的前向直接转调
+STE 版——两者的前向本来就该是同一个函数，差别只在反向。
+
+**构图入口。** `build_fp8_qdq_linear(g, in_features, out_features, bias=True,
+learn_scale=False, kind="e4m3")` 接受 `x` / `x_scale` / `w` / `w_scale`
+（可选 `bias`），两端各一个假量化节点，然后 `matmul`。`learn_scale=True`
+把两个节点换成 `_lsq`，其余不变；`kind` 原样写进节点属性。
+权重布局仍是 `(in, out)`，与 `models/mlp.py` 一致。
+
+**已知边界。**
+- 这不是 fp8 算力：GEMM 在 f32 里跑，收益只有"两端量化带来的正则化"和
+  "为将来导出 fp8 权重做准备"；
+- 没有 `e8m0` 的块缩放格式（MXFP8 那套），scale 仍是逐 token / 逐通道的
+  f32 张量；
+- 没有 Hopper 的转置 / 缩放融合格式；`linear_fp8*` 那族推理算子只做
+  "1 字节读入、f32 累加"，与这里的训练模拟是两条路。
+
+**验收。** `tests/test_quantize.py` 新增 15 项：前向与
+`dequantize_fp8(quantize_fp8(...))` 逐位相等（两种 kind）、饱和边界
+（`±500 / ±460 / 448` 与 `±70000`）、STE 梯度恒等（含饱和区）、scale 无梯度、
+四类拒绝（未知 kind / f16 输入 / 单输入 / 非正 scale）、JSON 往返；LSQ 的
+前向逐位相同、`dx` 饱和置零、`ds` 手算、一步降误差、反向图只用 `GPU_OPS`；
+builder 的前向等于手算 QDQ + GEMM + bias、`learn_scale` 选算子名、`kind`
+流入 attrs、非法 kind / 非正 in-out 拒绝。conformance 新增 3 个用例
+（`fake_quantize_fp8_channel` / `_e5m2_channel` / `_lsq_channel`），V100 上
+三条 `err=0.0e+00`；全量 193 executed / 3 refused / 0 failed（用例总数
+193 → 196，refused 仍是 sort 与 f64 relu）。另外用 `build_fp8_qdq_linear`
+（`learn_scale=True`）在 V100 上跑了一张 4→3 的 QAT 图：前向与参考后端
+max abs 3.6e-7、五个梯度 worst 9.5e-7——差异来自 GEMM 的累加顺序，QDQ 本身
+是逐位一致的。全量 **3796 / 464 跳过 OK**（较上一基线 +15），ruff 通过。
+
 
