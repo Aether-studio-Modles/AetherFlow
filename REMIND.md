@@ -524,9 +524,13 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   全量测试：本地 3659 / 464 跳过、V100 3636 / 81 跳过、WSL HIP 3659 / 468
   跳过，均 OK；ruff 通过。
 - 阶段 6（进行中）：对比主流训练框架的补缺，按 P0 → P1 → P2 逐项提交。
-  P0-1 真实 HF 词表（DESIGN 5.363）已完成；排队：P0-2 训练吞吐对标、
-  P0-3 融合算子（chunked cross-entropy / fused RMSNorm+residual / fused
-  RoPE / 梯度检查点）、P0-4 HF 导出（`save_pretrained` 基座 + LoRA 合并回
+  P0-1 真实 HF 词表（DESIGN 5.363）已完成；P0-2 训练吞吐对标（DESIGN 5.364）
+  已完成：V100 0.5B f32 上 AetherFlow 4.42 step/s（226.4 ms/步、565 tok/s）
+  对 torch eager 7.76 step/s（128.8 ms/步、994 tok/s），损失与参数逐位对齐；
+  差距尚未逐算子分解，先发布真实数字，不做优劣包装。P0-3 融合算子进行中：
+  chunked cross-entropy 与 fused RoPE 已提交（DESIGN 5.365）；fused
+  RMSNorm+residual 卡在 IR 的 `Value` 单输出模型上（一个节点只能有一个输出），
+  梯度检查点未做。排队：P0-4 HF 导出（`save_pretrained` 基座 + LoRA 合并回
   基座）、P0-5 数据管道与监控、P0-6 首次体验（内核 AOT 缓存 + PyPI）、
   P0-7 弹性容错；之后 P1 开源名气材料与 P2 长期项。
 - 注意：`seq` 静态（无 `arange`），换长度要重建图；图内不做权重转置。
@@ -543,10 +547,16 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   （包约 2 MB）。移动入口的 root 无法 sftp 写 `/tmp`，改上传到 `/root/`。
 - 模型：`/root/models/Qwen2.5-0.5B/`（`config.json` + `model.safetensors` 988 MB
   bf16 + `tokenizer.json`）。
-- Python 3.10 + numpy 2.2.6 + cupy-cuda12x 14.2.0 + **torch 2.13.0+cpu** +
-  transformers 4.46.3 + safetensors。**torch 必须用
-  `--index-url https://download.pytorch.org/whl/cpu`**（196 MB）；走 pypi 镜像
-  会拉 CUDA 版（数 GB）。其余包用清华镜像。
+- Python 3.10 + numpy 2.2.6 + cupy-cuda12x 14.2.0 + **torch 2.13.0+cu126**（2026-11-28
+  换成 CUDA 版，装法：`/root/tvenv/bin/pip install --ignore-installed torch==2.13.0
+  --index-url https://download.pytorch.org/whl/cu126`；换版时 pip 会先删旧目录，
+  安装期间 `torch` 目录不存在，属正常）+ transformers 4.46.3 + safetensors。
+  只跑主机侧时用 `--index-url .../whl/cpu`（196 MB）；**版本号不要越过 2.13**，
+  远端装 2.14.1 会让 137 个前端用例 error（超出仓库兼容矩阵 2.9–2.13）。
+- **新增设备算子要改三处，只改两处本地测不出来**：`GPU_OPS`（能力声明）、
+  `device_elementwise._op_xxx`（实现）、`device_backend._register_kernels` 里的
+  `r.register(...)`（注册表是手写的）。漏掉第三处时构造 `CudaBackend()` 会抛
+  "声明 ['rope'] 未注册"；本机没有 CUDA，全部相关用例 skip，只有真机能暴露。
 - 上行带宽只有 ~1 MB/s，传 1 GB 权重约 15 分钟；改用远端直接
   `wget https://modelscope.cn/models/Qwen/Qwen2.5-0.5B/resolve/master/<file>`
   下载（~1.2 MB/s）。

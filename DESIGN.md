@@ -23119,3 +23119,67 @@ eos / pad（裸字符串与 `{"content": ...}` 两种写法）和 `chat_template
 全角与阿拉伯-印度数字 / 零宽与软连字符 / NFC 组合符 / 全角空格 / `\r\n` / 制表符 /
 连续空格 / 代码缩进 / 特殊 token 相邻 / 三种引号），ChatML 渲染结果逐字节相同；
 vocab 151665、eos = pad = 151643。新增 15 条单测钉住切分、拒绝面与配置读取。
+
+### 5.364　0.5B 训练一步的同机对照：V100 上 4.42 vs 7.76 step/s
+
+`benchmarks/lm_train_compare.py` 的用途不是"跑得快"，而是把"这套 IR 能不能真的
+训一个 0.5B"变成一组可复算的数字。两侧用**同一份参数**（同一 seed 初始化，再分别
+拷进自己的容器）、**同一批 token**，跑同一条链路：前向 → 交叉熵 → 反向 → Adam
+（lr 1e-5），同步后计时，预热 2 步后测 3 轮、每轮连跑 3 步。
+
+**机器与精度**：Tesla V100-SXM2-32GB（sm_70）、torch 2.13.0+cu126、cupy 14.2.0；
+模型是 Qwen2.5-0.5B 结构（630.2M 参数、GQA、RoPE、SwiGLU、tied embedding），
+seq 128、batch 1（每步 128 token）、全程 f32。V100 没有 TF32，两侧都显式关掉了
+cuDNN/torch 的 TF32 开关，谁都没有精度捷径。
+
+**先证明两侧算的是同一件事**（否则吞吐没有意义）：
+
+| 量 | 结果 |
+|---|---|
+| 损失 | 11.941039 / 11.941039，相对差 0.00e+00 |
+| `model.norm.weight` | 最大绝对差 9.31e-10 |
+| `layers.0.input_layernorm.weight` | 最大绝对差 1.69e-9 |
+| `layers.0.self_attn.q_proj.weight` | 最大绝对差 1.31e-9 |
+
+同期这三个参数的梯度量级在 1e-3，绝对差低 6 个数量级——一步 Adam 之后仍逐位
+可见的部分只是 f32 累加顺序。tiny preset（0.6M 参数）的损失相对差为 6.74e-8。
+
+**吞吐**：
+
+| 实现 | 中位 ms/步 | step/s | tokens/s | 相对 torch |
+|---|---|---|---|---|
+| AetherFlow | 226.4 | 4.42 | 565 | 0.57× |
+| torch eager | 128.8 | 7.76 | 994 | 1.00× |
+
+三轮样本：AetherFlow 226.4 / 226.6 / 226.3，torch 129.0 / 128.1 / 128.8——抖动
+都在 0.4% 内，不是单次抖动造成的差。**这张表不把 AetherFlow 写成赢家**：0.5B 上
+它慢 1.76×，这是要如实发布的现状。
+
+**显存**（两种口径，不并列比较，理由见 5.251 与 5.288）：
+
+- torch 实测峰值 `max_memory_allocated`：12055 MiB（eager 反向把中间值全留着）；
+- AetherFlow 静态估算（参数 1 份 + 梯度 1 份 + Adam 2 份 + IR 中间值峰值）：
+  12168 MiB，其中前向中间值 148 MiB、反向 2404 MiB；
+- AetherFlow 池内**当前**占用（cupy `used_bytes`）：7212 MiB。
+
+前两项口径不同（一个实测峰值、一个由存活分析算出的上界），第三项是步末的当前值
+而不是峰值，所以只能各自看，不能拿 7212 去对 12055 说"省了 40%"。
+
+**差距在哪，目前只排除了一半**：
+
+- 同一台机器上 tiny（0.6M 参数）AetherFlow 6.5 ms、torch 7.1 ms（1.09×），说明
+  226 ms 不是"图派发 / 捕获"的固定开销造成的——小模型上这部分反而更省；
+- 差距随参数规模放大，指向 GEMM 及其反向路径的效率（cuBLAS 调用形态、tile、
+  dX / dW 两次 GEMM 的组织方式），而不是驱动侧；
+- **尚未**逐算子分解 226 ms。下一步是把一步拆成 GEMM / 逐元素 / 归约 / Adam
+  四类加和，先定位再谈优化——在此之前不给"因为某某所以慢"的结论。
+
+**复现**（两侧分开跑，避免两份 Adam 状态同时在卡上互相干扰）：
+
+```bash
+python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only aetherflow --rounds 3 --burst 3
+python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only torch --rounds 3 --burst 3
+```
+
+`--only both` 也支持（交替计时，更抗频率漂移），但两侧各约 10GiB 参数 + 优化器
+状态，32GB 卡上同时驻留更容易被同卡其它进程干扰。

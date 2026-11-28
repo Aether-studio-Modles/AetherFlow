@@ -220,6 +220,13 @@ Python 派发、接口内部复制及同步；训练暂不支持 `--compile`。�
 1.073～1.098 ms、自动图 0.509～0.536 ms，同轮 torch eager 约 0.583～0.597 ms。
 这只覆盖两层 MLP，不代表其他模型或 torch.compile（完整口径见 DESIGN 5.288）。
 
+0.5B 规模另走 `benchmarks/lm_train_compare.py`（Qwen2.5-0.5B 结构、630.2M 参数、
+seq 128 / batch 1、f32，前向 + 交叉熵 + 反向 + Adam）。V100-SXM2-32GB 上
+2026-11-28 实测：AetherFlow 226.4 ms/步（4.42 step/s、565 tok/s），torch eager
+128.8 ms/步（7.76 step/s、994 tok/s）——损失 11.941039 两侧相对差 0、抽检参数
+最大绝对差 ≤1.7e-9，算的是同一件事；吞吐这一项 AetherFlow **落后 1.76×**，
+差距尚未逐算子分解，如实列出（DESIGN 5.364）。
+
 A800-SXM4-40GB（CUDA 12.9 / cupy 14.2 / `graph_mode="off"`，单位 ms）：
 
 | 用例 | 端到端 | 设备侧 | 裸 cupy 常驻 |
