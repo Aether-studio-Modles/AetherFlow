@@ -10,17 +10,25 @@
 - ``model.type == "BPE"``，且词表覆盖 ByteLevel 的 256 个字节映射——这是 GPT-2
   谱系（GPT-2 / Qwen2 / Qwen3 的 tokenizer.json）的共同形态；
 - ``normalizer`` 为 null，或 NFC / NFD / NFKC / NFKD 及其 Sequence；
-- ``pre_tokenizer`` 为 null 或 ByteLevel 及其 Sequence，并尊重 ``use_regex``
+- ``pre_tokenizer`` 为 null、ByteLevel，或 ``Sequence`` 里先 ``Split`` 再
+  ``ByteLevel``（Qwen2 / Qwen2.5、Llama-3 的形态），并尊重 ``use_regex``
   （False 时整段不切）与 ``add_prefix_space``；
 - ``decoder`` 为 null / ByteLevel / Sequence（其中 Replace 不参与解码，ByteLevel
-  已经能还原字节）。
+  已经能还原字节）；``post_processor`` 只接受 ByteLevel（会插入 BOS / EOS 的
+  ``TemplateProcessing`` 显式拒绝，否则 encode 会安静地少一个 token）。
 
 拒绝而不是近似：WordPiece / Unigram（``model.type`` 不是 BPE）、SentencePiece
 的 ``byte_fallback`` / ``end_of_word_suffix`` / ``continuing_subword_prefix``、
-``Metaspace`` 预分词、``Split`` 预分词（它的 ``pattern`` 会改切分边界，例如
-Llama-3 把数字按 1～3 位一组切；忽略 pattern 等于换了一份分词器），以及不认识
-的组件类型。近似实现会安静地产出错 token，这类错误不会在解码时报错，只会在
-下游表现为"模型有点笨"。
+``Metaspace`` 预分词、不在已知谱系里的 ``Split.pattern``（pattern 会改切分边界，
+例如 Llama-3 把数字按 1～3 位一组切；忽略 pattern 等于换了一份分词器），以及
+不认识的组件类型。近似实现会安静地产出错 token，这类错误不会在解码时报错，
+只会在下游表现为"模型有点笨"。
+
+``Split`` 的 pattern 是正则，而 Python 的 ``re`` 不支持 ``\\p{L}`` / ``\\p{N}``
+这类 Unicode 属性类。这里不翻译正则，而是把已知谱系（GPT-2 / Qwen2 / Llama-3）
+的 pattern 映射到一份参数化的扫描器：前缀字符范围、数字最长位数、缩略语是否
+大小写不敏感、标点后是否吃换行。表外的 pattern 显式拒绝并回显原文，
+改谱系必须改这张表——这是"不读 pattern 就等于换分词器"的落点。
 
 预分词的实现用 ``unicodedata.category`` 的 L* / N* 手写扫描，而不是把 GPT-2 的
 ``\\p{L}`` 正则塞进 ``re``——Python 的 ``re`` 不支持 Unicode 属性类，用
@@ -33,7 +41,7 @@ import json
 import os
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .lm import LMSpec
 
@@ -82,55 +90,126 @@ def _is_number(ch: str) -> bool:
     return unicodedata.category(ch).startswith("N")
 
 
-def _pre_tokenize(text: str) -> List[str]:
-    """按 GPT-2 的规则切分，返回原始（未做字节映射）的片段。
+class SplitRule(NamedTuple):
+    """一条 ``Split.pattern`` 的等价参数（见模块 docstring 的白名单）。"""
 
-    规则顺序：缩略后缀 → `` ?`` + 连续字母 / 连续数字 / 连续其它非空白 →
-    连续空白。前导空格只吃一个，多出来的会落到空白分支——与 GPT-2 正则里
-    ``\\s+(?!\\S)`` / ``\\s+`` 两条分支的合并结果一致。
+    prefix: str  # "space"：字母前只允许一个空格；"any"：任意非换行非字母数字
+    digits: Optional[int]  # 数字片段最长位数；None 表示不限（``\p{N}+``）
+    contraction_ci: bool  # 缩略语是否大小写不敏感（``(?i:...)``）
+    punct_newline: bool  # 标点片段后是否吞掉 ``[\r\n]*``
+
+
+# 已知的 Split 谱系：pattern 原文 → 参数。表外一律拒绝（回显 pattern）。
+_SPLIT_PATTERNS: Dict[str, SplitRule] = {
+    # GPT-2 的 ByteLevel 内置正则，少数导出工具会把它改写成独立的 Split。
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+":
+        SplitRule("space", None, False, False),
+    # Qwen2 / Qwen2.5：字母前允许任意一个非换行非字母数字字符，数字逐个成片。
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|"
+    r"\s+": SplitRule("any", 1, True, True),
+    # Llama-3：数字按 1～3 位一组。
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|"
+    r"\s+": SplitRule("any", 3, True, True),
+}
+
+_GPT2_RULE = SplitRule("space", None, False, False)
+
+
+def _match_contraction(text: str, index: int, ignore_case: bool) -> Optional[str]:
+    for suffix in _CONTRACTIONS:
+        chunk = text[index : index + len(suffix)]
+        if chunk == suffix or (ignore_case and chunk.lower() == suffix):
+            return chunk
+    return None
+
+
+def _scan_pieces(text: str, rule: SplitRule) -> List[str]:
+    """按一条 ``Split.pattern`` 的语义扫描，返回原始（未做字节映射）的片段。
+
+    分支顺序与正则的 alternation 一致，每一段取第一条能匹配的分支：
+
+    1. 缩略语（``'s`` / ``'re`` …）；
+    2. ``[前缀]?\\p{L}+``——前缀是"一个空格"或"任意非换行非字母数字字符"；
+    3. ``\\p{N}`` / ``\\p{N}+`` / ``\\p{N}{1,n}``；
+    4. `` ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*``；
+    5. ``\\s*[\\r\\n]+``——有换行时匹配到最后一个换行（正则回溯的结果）；
+    6. ``\\s+(?!\\S)`` / ``\\s+``——空白串后还有内容时留下最后一个空白，
+       让它并入下一个片段的前缀。
     """
     pieces: List[str] = []
     i, total = 0, len(text)
     while i < total:
-        chunk = None
-        for suffix in _CONTRACTIONS:
-            if text.startswith(suffix, i):
-                chunk = suffix
-                break
-        if chunk is None:
-            start = i + 1 if text[i] == " " else i
-            if start < total and _is_letter(text[start]):
-                end = start + 1
-                while end < total and _is_letter(text[end]):
-                    end += 1
-                chunk = text[i:end]
-            elif start < total and _is_number(text[start]):
-                end = start + 1
-                while end < total and _is_number(text[end]):
-                    end += 1
-                chunk = text[i:end]
-            elif start < total and not text[start].isspace():
-                end = start + 1
-                while (
-                    end < total
-                    and not text[end].isspace()
-                    and not _is_letter(text[end])
-                    and not _is_number(text[end])
-                ):
-                    end += 1
-                chunk = text[i:end]
-        if chunk is None:
-            end = i + 1
-            while end < total and text[end].isspace():
+        char = text[i]
+
+        if char == "'":
+            hit = _match_contraction(text, i, rule.contraction_ci)
+            if hit is not None:
+                pieces.append(hit)
+                i += len(hit)
+                continue
+
+        start = i + 1 if char == " " else i
+        if rule.prefix == "any" and char not in "\r\n" \
+                and not _is_letter(char) and not _is_number(char):
+            start = i + 1
+        if start < total and _is_letter(text[start]):
+            end = start + 1
+            while end < total and _is_letter(text[end]):
                 end += 1
-            # GPT-2 的 ``\s+(?!\S)`` 在空白串后还有内容时会留下最后一个空白，
-            # 让它并入下一片段的 `` ?`` 前缀；只有单独一个空白时才整体成 token。
-            if end < total and end - i >= 2:
-                end -= 1
-            chunk = text[i:end]
-        pieces.append(chunk)
-        i += len(chunk)
+            pieces.append(text[i:end])
+            i = end
+            continue
+
+        if _is_number(char):
+            end = i + 1
+            while (
+                end < total
+                and _is_number(text[end])
+                and (rule.digits is None or end - i < rule.digits)
+            ):
+                end += 1
+            pieces.append(text[i:end])
+            i = end
+            continue
+
+        if start < total and not text[start].isspace() \
+                and not _is_letter(text[start]) and not _is_number(text[start]):
+            end = start + 1
+            while (
+                end < total
+                and not text[end].isspace()
+                and not _is_letter(text[end])
+                and not _is_number(text[end])
+            ):
+                end += 1
+            if rule.punct_newline:
+                while end < total and text[end] in "\r\n":
+                    end += 1
+            pieces.append(text[i:end])
+            i = end
+            continue
+
+        end = i + 1
+        while end < total and text[end].isspace():
+            end += 1
+        last_newline = None
+        for position in range(i, end):
+            if text[position] in "\r\n":
+                last_newline = position
+        if last_newline is not None:
+            end = last_newline + 1
+        elif end < total and end - i >= 2:
+            end -= 1
+        pieces.append(text[i:end])
+        i = end
     return pieces
+
+
+def _pre_tokenize(text: str) -> List[str]:
+    """GPT-2 的 ByteLevel 内置切分（``use_regex=True``）。"""
+    return _scan_pieces(text, _GPT2_RULE)
 
 
 def _split(text: str, use_regex: bool) -> List[str]:
@@ -157,37 +236,99 @@ def _apply_normalizer(text: str, spec: Optional[Mapping]) -> str:
     )
 
 
-def _read_pre_tokenizer(spec: Optional[Mapping]) -> Tuple[bool, bool]:
-    """读出 ``(add_prefix_space, use_regex)``；不支持的形态直接拒绝。
+def _parse_split(spec: Mapping) -> SplitRule:
+    """把 ``Split`` 组件映射成扫描器参数；表外的 pattern 显式拒绝。"""
+    if spec.get("invert"):
+        raise BpeTokenizerError(
+            "pre_tokenizer.Split.invert=true：取反会改变切分集合，本实现不支持"
+        )
+    behavior = spec.get("behavior", "Removed")
+    if behavior != "Isolated":
+        raise BpeTokenizerError(
+            f"pre_tokenizer.Split.behavior={behavior!r}：只支持 Isolated"
+            "（MergeWithNext / Contiguous 会改变片段归属）"
+        )
+    pattern = spec.get("pattern")
+    if not isinstance(pattern, Mapping) or "Regex" not in pattern:
+        raise BpeTokenizerError(
+            f"pre_tokenizer.Split.pattern 只支持 {{'Regex': ...}}，得到 {pattern!r}"
+        )
+    regex = pattern["Regex"]
+    if not isinstance(regex, str):
+        raise BpeTokenizerError(f"pre_tokenizer.Split.pattern.Regex 必须是字符串：{regex!r}")
+    rule = _SPLIT_PATTERNS.get(regex)
+    if rule is None:
+        raise BpeTokenizerError(
+            "不支持的 pre_tokenizer.Split.pattern：忽略它等于换了一份分词器。"
+            f"已知谱系是 GPT-2 / Qwen2 / Llama-3，得到 {regex!r}"
+        )
+    return rule
 
-    ``pre_tokenizer`` 为 null 表示"不预分词"，等价于整段不切。``Sequence`` 里
-    多项配置必须一致，否则说明我们没有理解这份分词器。
-    """
+
+def _flatten_pre_tokenizers(spec: Optional[Mapping], out: List[Mapping]) -> None:
     if spec is None:
-        return False, False
+        return
     if not isinstance(spec, Mapping):
         raise BpeTokenizerError("pre_tokenizer 必须是对象或 null")
-    kind = spec.get("type")
-    if kind == "Sequence":
-        result: Optional[Tuple[bool, bool]] = None
+    if spec.get("type") == "Sequence":
         for sub in spec.get("pretokenizers") or []:
-            current = _read_pre_tokenizer(sub)
-            if result is None:
-                result = current
-            elif result != current:
+            _flatten_pre_tokenizers(sub, out)
+        return
+    out.append(spec)
+
+
+def _read_pre_tokenizer(
+    spec: Optional[Mapping],
+) -> Tuple[bool, bool, Optional[SplitRule]]:
+    """读出 ``(add_prefix_space, use_regex, split)``；不支持的形态直接拒绝。
+
+    ``Sequence`` 允许 ``Split`` 后接 ``ByteLevel``（Qwen2 / Llama-3 的形态）：
+    Split 负责切边界，ByteLevel 只做字节映射，因此有 Split 时 ``use_regex``
+    必须是 False——否则等于把 GPT-2 的切分又叠了一层。
+    """
+    items: List[Mapping] = []
+    _flatten_pre_tokenizers(spec, items)
+    add_prefix_space, use_regex = False, False
+    split: Optional[SplitRule] = None
+    seen_bytelevel = False
+    for item in items:
+        kind = item.get("type")
+        if kind == "Split":
+            if split is not None:
+                raise BpeTokenizerError("pre_tokenizer 里出现了不止一个 Split")
+            if seen_bytelevel:
                 raise BpeTokenizerError(
-                    f"pre_tokenizer.Sequence 里配置不一致：{result} 与 {current}"
+                    "pre_tokenizer 的顺序是 ByteLevel → Split：Split 作用在字节映射后的"
+                    "文本上，与 HF 的语义不同；要求 Split 在前、ByteLevel 在后"
                 )
-        return result if result is not None else (False, False)
-    if kind == "ByteLevel":
-        return (
-            bool(spec.get("add_prefix_space", False)),
-            bool(spec.get("use_regex", True)),
-        )
-    raise BpeTokenizerError(
-        f"不支持的 pre_tokenizer 类型 {kind!r}：只支持 ByteLevel 及其 Sequence"
-        "（Split 的 pattern 会改切分边界，不读它就是换了一份分词器）"
-    )
+            split = _parse_split(item)
+            continue
+        if kind != "ByteLevel":
+            raise BpeTokenizerError(
+                f"不支持的 pre_tokenizer 类型 {kind!r}：只支持 ByteLevel 与"
+                " Sequence[Split, ByteLevel]"
+            )
+        current = (bool(item.get("add_prefix_space", False)),
+                   bool(item.get("use_regex", True)))
+        if seen_bytelevel and current != (add_prefix_space, use_regex):
+            raise BpeTokenizerError(
+                f"pre_tokenizer.Sequence 里 ByteLevel 配置不一致："
+                f"{(add_prefix_space, use_regex)} 与 {current}"
+            )
+        add_prefix_space, use_regex = current
+        seen_bytelevel = True
+    if split is not None:
+        if not seen_bytelevel:
+            raise BpeTokenizerError(
+                "pre_tokenizer 只有 Split、没有 ByteLevel：Split 只切边界，"
+                "字节映射必须由 ByteLevel 提供"
+            )
+        if use_regex:
+            raise BpeTokenizerError(
+                "pre_tokenizer 里 Split 与 ByteLevel(use_regex=True) 同时出现："
+                "两套切分会叠加，HF 的形态是 ByteLevel(use_regex=False)"
+            )
+    return add_prefix_space, use_regex, split
 
 
 def _check_decoder(spec: Optional[Mapping]) -> None:
@@ -203,6 +344,29 @@ def _check_decoder(spec: Optional[Mapping]) -> None:
     if kind not in ("ByteLevel", "Replace"):
         raise BpeTokenizerError(
             f"不支持的 decoder 类型 {kind!r}：本实现只按 ByteLevel 还原字节"
+        )
+
+
+def _check_post_processor(spec: Optional[Mapping]) -> None:
+    """只接受不改变 token 序列的 post_processor。
+
+    ``TemplateProcessing`` 会在首尾插入 BOS / EOS，忽略它等于 encode 少 token
+    ——这类偏差不会报错，只会让训练与推理的输入与 HF 不一致。
+    """
+    if spec is None:
+        return
+    if not isinstance(spec, Mapping):
+        raise BpeTokenizerError("post_processor 必须是对象或 null")
+    kind = spec.get("type")
+    if kind == "Sequence":
+        for sub in spec.get("post_processors") or []:
+            _check_post_processor(sub)
+        return
+    if kind != "ByteLevel":
+        raise BpeTokenizerError(
+            f"不支持的 post_processor 类型 {kind!r}：只接受 ByteLevel。"
+            "TemplateProcessing 会插入 BOS / EOS，本实现不应用它，"
+            "请显式传 eos_token 并在外部拼特殊 token"
         )
 
 
@@ -238,6 +402,8 @@ class BpeTokenizer:
     use_regex: bool = True
     pad_id: int = 0
     eos_id: int = 1
+    split: Optional[SplitRule] = None
+    chat_template: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.vocab:
@@ -333,8 +499,9 @@ class BpeTokenizer:
         ranks = {pair: index for index, pair in enumerate(_parse_merges(model.get("merges")))}
 
         _apply_normalizer("", data.get("normalizer"))  # 只做类型校验
-        add_prefix_space, use_regex = _read_pre_tokenizer(data.get("pre_tokenizer"))
+        add_prefix_space, use_regex, split = _read_pre_tokenizer(data.get("pre_tokenizer"))
         _check_decoder(data.get("decoder"))
+        _check_post_processor(data.get("post_processor"))
 
         added: Dict[str, int] = {}
         special: set = set()
@@ -352,6 +519,17 @@ class BpeTokenizer:
                     f"added token {content!r} 带 lstrip / rstrip：本实现按原文整体匹配，"
                     "不裁剪两侧空白"
                 )
+            if entry.get("single_word"):
+                raise BpeTokenizerError(
+                    f"added token {content!r} 带 single_word：整体匹配会越过词边界，"
+                    "与 HF 的语义不同"
+                )
+            if not entry.get("normalized", True) and not content.isascii():
+                raise BpeTokenizerError(
+                    f"added token {content!r} 的 normalized=false 且含非 ASCII 字符："
+                    "HF 在 normalize 之前匹配它，本实现在 normalize 之后匹配，"
+                    "两者在这类 token 上可能给出不同结果"
+                )
             added[content] = index
             if entry.get("special"):
                 special.add(index)
@@ -364,6 +542,7 @@ class BpeTokenizer:
             normalizer=data.get("normalizer"),
             add_prefix_space=add_prefix_space,
             use_regex=use_regex,
+            split=split,
             pad_id=0,
             eos_id=0,
         )
@@ -381,6 +560,81 @@ class BpeTokenizer:
             except json.JSONDecodeError as exc:
                 raise BpeTokenizerError(f"{path} 不是合法的 JSON（{exc}）") from exc
         return cls.from_dict(data, **kwargs)
+
+    @classmethod
+    def from_pretrained(cls, directory, *, eos_token: Optional[str] = None,
+                        pad_token: Optional[str] = None) -> "BpeTokenizer":
+        """读一个 HF 权重目录里的 ``tokenizer.json`` 与 ``tokenizer_config.json``。
+
+        eos / pad 从配置里取（``<|endoftext|>`` 这类 added token），
+        ``chat_template`` 原样留在实例上供 ``apply_chat_template`` 用。配置里
+        没有 ``tokenizer_config.json`` 时退回 ``from_file`` 的推断。
+        """
+        root = os.fspath(directory)
+        config_path = os.path.join(root, "tokenizer_config.json")
+        config: Mapping = {}
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as fh:
+                try:
+                    config = json.load(fh)
+                except json.JSONDecodeError as exc:
+                    raise BpeTokenizerError(
+                        f"{config_path} 不是合法的 JSON（{exc}）"
+                    ) from exc
+            if not isinstance(config, Mapping):
+                raise BpeTokenizerError(f"{config_path} 的顶层必须是对象")
+
+        def _token_name(value: object) -> Optional[str]:
+            if isinstance(value, Mapping):
+                value = value.get("content")
+            return value if isinstance(value, str) and value else None
+
+        resolved_eos = eos_token if eos_token is not None \
+            else _token_name(config.get("eos_token"))
+        resolved_pad = pad_token if pad_token is not None \
+            else _token_name(config.get("pad_token"))
+        tokenizer = cls.from_file(
+            os.path.join(root, "tokenizer.json"),
+            eos_token=resolved_eos,
+            pad_token=resolved_pad,
+        )
+        template = config.get("chat_template")
+        if template is not None and not isinstance(template, str):
+            raise BpeTokenizerError("tokenizer_config.json 的 chat_template 必须是字符串")
+        object.__setattr__(tokenizer, "chat_template", template)
+        return tokenizer
+
+    def apply_chat_template(
+        self,
+        messages: Iterable[Tuple[str, str]],
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        """按 ChatML 模板渲染 ``[(role, content), ...]``。
+
+        只解释 ChatML 形态（Qwen 系：``<|im_start|>role\\ncontent<|im_end|>\\n``）。
+        其它 Jinja 模板显式拒绝——不完整的 Jinja 解释器会安静地产出与 HF
+        不同的 prompt，而 prompt 的每个字节都会进 loss。
+        """
+        if not self.chat_template:
+            raise BpeTokenizerError(
+                "这份分词器没有 chat_template；请用 ChatTemplate 或在外部渲染"
+            )
+        if "<|im_start|>" not in self.chat_template \
+                or "<|im_end|>" not in self.chat_template:
+            raise BpeTokenizerError(
+                "chat_template 不是 ChatML 形态（<|im_start|> / <|im_end|>）："
+                "本实现不解释 Jinja"
+            )
+        chunks: List[str] = []
+        for role, content in messages:
+            role, content = str(role), str(content)
+            if not role or not content:
+                raise ValueError("ChatML 的 role 与 content 都不能为空")
+            chunks.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            chunks.append("<|im_start|>assistant\n")
+        return "".join(chunks)
 
     # -- 词表约定 -----------------------------------------------------
 
@@ -439,8 +693,12 @@ class BpeTokenizer:
         return result
 
     def _encode_plain(self, text: str) -> List[int]:
+        if self.split is not None:
+            pieces = _scan_pieces(text, self.split)
+        else:
+            pieces = _split(text, self.use_regex)
         ids: List[int] = []
-        for piece in _split(text, self.use_regex):
+        for piece in pieces:
             mapped = "".join(_BYTE_ENCODER[byte] for byte in piece.encode("utf-8"))
             for symbol in self._merge(mapped):
                 index = self.vocab.get(symbol)

@@ -159,6 +159,159 @@ class TestPreTokenization(unittest.TestCase):
         self.assertEqual(tok.encode("e\u0301"), tok.encode("\u00e9"))
 
 
+QWEN_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+LLAMA3_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
+def _split_data(pattern):
+    pre = {
+        "type": "Sequence",
+        "pretokenizers": [
+            {
+                "type": "Split",
+                "pattern": {"Regex": pattern},
+                "behavior": "Isolated",
+                "invert": False,
+            },
+            {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+        ],
+    }
+    return _data(pre_tokenizer=pre)
+
+
+class TestSplitPreTokenizer(unittest.TestCase):
+    """Split 负责切边界，ByteLevel 只做字节映射——Qwen2 / Llama-3 的形态。"""
+
+    def test_qwen_split_pieces(self):
+        from aetherflow.models.lm_bpe import _scan_pieces
+
+        tok = BpeTokenizer.from_dict(_split_data(QWEN_SPLIT))
+        rule = tok.split
+        self.assertIsNotNone(rule)
+        self.assertEqual(_scan_pieces("abc123", rule), ["abc", "1", "2", "3"])
+        self.assertEqual(_scan_pieces('"abc', rule), ['"abc'])
+        self.assertEqual(_scan_pieces("DON'T", rule), ["DON", "'T"])
+        self.assertEqual(_scan_pieces("a!!!\n\nb", rule), ["a", "!!!\n\n", "b"])
+        self.assertEqual(_scan_pieces("a  b", rule), ["a", " ", " b"])
+        self.assertEqual(_scan_pieces("\n\n  x", rule), ["\n\n", " ", " x"])
+
+    def test_llama3_caps_digits_at_three(self):
+        from aetherflow.models.lm_bpe import _scan_pieces
+
+        tok = BpeTokenizer.from_dict(_split_data(LLAMA3_SPLIT))
+        self.assertEqual(_scan_pieces("1234567", tok.split), ["123", "456", "7"])
+
+    def test_digit_split_changes_the_encoding(self):
+        # 同一条合并规则：GPT-2 把 "12" 当一个片段，Qwen 把它拆成两个数字。
+        merged = _data(merges=[("1", "2")], merged=("12",))
+        self.assertEqual(BpeTokenizer.from_dict(merged).encode("12"), [257])
+        split = dict(merged, pre_tokenizer=_split_data(QWEN_SPLIT)["pre_tokenizer"])
+        self.assertEqual(BpeTokenizer.from_dict(split).encode("12"), [49, 50])
+
+    def test_unknown_pattern_names_the_pattern(self):
+        with self.assertRaises(BpeTokenizerError) as ctx:
+            BpeTokenizer.from_dict(_split_data(r"\d+"))
+        self.assertIn(r"\d+", str(ctx.exception))
+
+    def test_split_must_come_before_bytelevel(self):
+        pre = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "ByteLevel", "use_regex": False},
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}},
+            ],
+        }
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(pre_tokenizer=pre)
+
+    def test_split_needs_bytelevel(self):
+        pre = {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}}
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(pre_tokenizer=pre)
+
+    def test_split_with_use_regex_stacks_two_splitters(self):
+        pre = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}},
+                {"type": "ByteLevel", "use_regex": True},
+            ],
+        }
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(pre_tokenizer=pre)
+
+
+class TestPostProcessorAndAddedFlags(unittest.TestCase):
+    def test_template_post_processor_is_rejected(self):
+        # 它会插 BOS / EOS；忽略等于 encode 少 token，且不会报错。
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(post_processor={"type": "TemplateProcessing", "single": []})
+
+    def test_bytelevel_post_processor_is_accepted(self):
+        tok = _tokenizer(post_processor={"type": "ByteLevel"})
+        self.assertEqual(tok.encode("a"), [97])
+
+    def test_single_word_added_token_is_rejected(self):
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(added_tokens=[{"content": "<s>", "id": 257, "single_word": True}])
+
+    def test_non_ascii_unnormalized_added_token_is_rejected(self):
+        with self.assertRaises(BpeTokenizerError):
+            _tokenizer(added_tokens=[{"content": "é", "id": 257, "normalized": False}])
+
+    def test_ascii_unnormalized_added_token_is_accepted(self):
+        tok = _tokenizer(added_tokens=[{"content": "<s>", "id": 257, "normalized": False}])
+        self.assertEqual(tok.encode("<s>"), [257])
+
+
+MISSING = object()
+
+
+class TestChatTemplate(unittest.TestCase):
+    def _folder(self, folder, eos="<|endoftext|>", template=MISSING):
+        with open(os.path.join(folder, "tokenizer.json"), "w", encoding="utf-8") as fh:
+            json.dump(_data(added_tokens=[{"content": "<|im_end|>", "id": 257,
+                                           "special": True}]), fh)
+        config = {"eos_token": eos, "pad_token": {"content": eos}}
+        if template is not MISSING:
+            config["chat_template"] = template
+        with open(os.path.join(folder, "tokenizer_config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(config, fh)
+
+    def test_from_pretrained_reads_eos_and_chat_template(self):
+        chatml = ("{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+                  "{{ m['content'] }}<|im_end|>\n{% endfor %}")
+        with tempfile.TemporaryDirectory() as folder:
+            self._folder(folder, template=chatml)
+            tok = BpeTokenizer.from_pretrained(folder)
+            self.assertEqual(tok.eos_id, EOS_ID)
+            self.assertEqual(tok.pad_id, EOS_ID)
+            text = tok.apply_chat_template([("user", "你好")])
+            self.assertEqual(text, "<|im_start|>user\n你好<|im_end|>\n"
+                                   "<|im_start|>assistant\n")
+
+    def test_missing_template_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._folder(folder)
+            tok = BpeTokenizer.from_pretrained(folder)
+            with self.assertRaises(BpeTokenizerError):
+                tok.apply_chat_template([("user", "hi")])
+
+    def test_non_chatml_template_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._folder(folder, template="{{ messages[0]['content'] }}")
+            tok = BpeTokenizer.from_pretrained(folder)
+            with self.assertRaises(BpeTokenizerError):
+                tok.apply_chat_template([("user", "hi")])
+
+
 class TestAddedTokens(unittest.TestCase):
     def setUp(self):
         self.added = [
