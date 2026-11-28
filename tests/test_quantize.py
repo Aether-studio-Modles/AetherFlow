@@ -37,6 +37,7 @@ from aetherflow.models.quantize import (
     build_int8a8_linear_dynamic,
     build_int8a8_linear_qat,
     build_int8a8_linear_zp,
+    build_fp8_qdq_linear,
     dequantize_weight,
     dequantize_weight_asymmetric,
     dequantize_weight_fp8,
@@ -50,7 +51,14 @@ from aetherflow.models.quantize import (
     quantize_weight_fp8_group,
     quantize_weight_group,
 )
-from aetherflow.runtime.fp8 import FP8_MAX, pack_fp8, quantize_fp8, round_fp8, unpack_fp8
+from aetherflow.runtime.fp8 import (
+    FP8_MAX,
+    dequantize_fp8,
+    pack_fp8,
+    quantize_fp8,
+    round_fp8,
+    unpack_fp8,
+)
 
 BACKEND = ReferenceBackend()
 
@@ -892,6 +900,277 @@ def _dequantize_zp_graph(shape):
     zp = g.input("zp", i8[(shape[-1],)])
     g.output(g.add_node("dequantize_i8_zp", [q, s, zp]), "w")
     return g
+
+
+class TestFakeQuantizeFP8(unittest.TestCase):
+    """fp8 训练的 QDQ 假量化：格点由 kind 决定，反向是 STE。
+
+    判据与 int8 版相同，多两条针对浮点格点的：前向必须逐位等于
+    ``dequantize_fp8(quantize_fp8(...))``；饱和边界是格式的最大有限值
+    （e4m3 ±448、e5m2 ±57344），不是整数端点。这里模拟的是"权重与激活
+    存成 fp8"的数值行为，GEMM 仍在 f32 里做，不测算力。
+    """
+
+    def _graph(self, shape=(4, 3), kind="e4m3"):
+        g = Graph(f"fake_quantize_fp8_{kind}")
+        x = g.input("x", f32[shape])
+        s = g.input("s", f32[(shape[-1],)])
+        g.output(g.add_node("fake_quantize_fp8", [x, s], {"kind": kind}), "y")
+        return g
+
+    def test_forward_matches_explicit_quantize_then_dequantize(self):
+        rng = np.random.default_rng(201)
+        shape = (5, 4)
+        for kind in ("e4m3", "e5m2"):
+            with self.subTest(kind=kind):
+                feed = {
+                    "x": (rng.standard_normal(shape) * 60).astype(np.float32),
+                    "s": np.array([0.1, 0.05, 0.25, 0.5], np.float32),
+                }
+                got = _run(self._graph(shape, kind), feed)["y"]
+                want = dequantize_fp8(
+                    quantize_fp8(feed["x"], feed["s"], kind), feed["s"]
+                )
+                np.testing.assert_array_equal(got, want)
+
+    def test_saturation_uses_format_max(self):
+        """scale=1 时格点就是 fp8 的值域：e4m3 夹到 ±448，e5m2 到 ±57344。"""
+        x = np.array([[500.0], [-460.0], [448.0], [1.0]], np.float32)
+        s = np.ones((1,), np.float32)
+        got = _run(self._graph((4, 1), "e4m3"), {"x": x, "s": s})["y"]
+        np.testing.assert_array_equal(
+            got.reshape(-1), np.array([448.0, -448.0, 448.0, 1.0], np.float32)
+        )
+        big = np.array([[70000.0], [-70000.0]], np.float32)
+        got = _run(self._graph((2, 1), "e5m2"), {"x": big, "s": s})["y"]
+        np.testing.assert_array_equal(
+            got.reshape(-1), np.array([57344.0, -57344.0], np.float32)
+        )
+
+    def test_ste_gradient_is_identity_even_when_saturated(self):
+        """STE 不区分饱和：dw 与"没有假量化"时逐位相同。"""
+        rng = np.random.default_rng(202)
+        g = Graph("qat_fp8")
+        x = g.input("x", f32[2, 4])
+        w = g.input("w", f32[4, 3])
+        s = g.input("s", f32[3])
+        wq = g.add_node("fake_quantize_fp8", [w, s])
+        g.output(g.matmul(x, wq), "y")
+        feed = {
+            "x": rng.standard_normal((2, 4)).astype(np.float32),
+            # 量级刻意越过 ±448 / s：STE 仍原样把梯度送给 w。
+            "w": (rng.standard_normal((4, 3)) * 200).astype(np.float32),
+            "s": np.array([0.5, 0.5, 0.5], np.float32),
+            "dy": rng.standard_normal((2, 3)).astype(np.float32),
+        }
+        out = _run(backward(g, wrt=[g.find("w")]), feed)
+        np.testing.assert_array_equal(out["dw"], feed["x"].T @ feed["dy"])
+
+    def test_scale_has_no_gradient(self):
+        g = self._graph((4, 3))
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[g.find("s")])
+
+    def test_rejections(self):
+        with self.subTest(case="unknown_kind"):
+            g = Graph("bad")
+            x = g.input("x", f32[2, 3])
+            s = g.input("s", f32[3])
+            with self.assertRaises(ValueError) as ctx:
+                g.add_node("fake_quantize_fp8", [x, s], {"kind": "e3m2"})
+            self.assertIn("kind", str(ctx.exception))
+        with self.subTest(case="non_f32_input"):
+            g = Graph("bad")
+            x = g.input("x", f16[2, 3])
+            s = g.input("s", f32[3])
+            with self.assertRaises(TypeError):
+                g.add_node("fake_quantize_fp8", [x, s])
+        with self.subTest(case="wrong_arity"):
+            g = Graph("bad")
+            x = g.input("x", f32[2, 3])
+            with self.assertRaises(ValueError):
+                g.add_node("fake_quantize_fp8", [x])
+        with self.subTest(case="non_positive_scale_at_runtime"):
+            g = self._graph((2, 3))
+            for bad in (0.0, -1.0):
+                with self.assertRaises(ValueError):
+                    _run(
+                        g,
+                        {
+                            "x": np.ones((2, 3), np.float32),
+                            "s": np.full(3, bad, np.float32),
+                        },
+                    )
+
+    def test_json_round_trip(self):
+        rng = np.random.default_rng(203)
+        g = self._graph((3, 2), "e5m2")
+        feed = {
+            "x": (rng.standard_normal((3, 2)) * 30).astype(np.float32),
+            "s": np.array([0.25, 1.0], np.float32),
+        }
+        again = loads(dumps(g))
+        np.testing.assert_array_equal(_run(g, feed)["y"], _run(again, feed)["y"])
+
+
+class TestFakeQuantizeFP8LSQ(unittest.TestCase):
+    """fp8 LSQ：前向与 STE 版逐位相同，反向承认饱和并给 scale 梯度。
+
+    与 int8 LSQ 的区别只有 ``v_hat`` 的落点（浮点格点 vs 整数格点）；
+    判据仍是三条：前向不分叉、``dx`` 在饱和处置零、``ds`` 与公式一致。
+    """
+
+    def _graph(self, shape=(4, 3), kind="e4m3"):
+        g = Graph(f"fake_quantize_fp8_lsq_{kind}")
+        x = g.input("x", f32[shape])
+        s = g.input("s", f32[(shape[-1],)])
+        g.output(g.add_node("fake_quantize_fp8_lsq", [x, s], {"kind": kind}), "y")
+        return g
+
+    def test_forward_is_bit_identical_to_ste_version(self):
+        rng = np.random.default_rng(211)
+        shape = (5, 4)
+        for kind in ("e4m3", "e5m2"):
+            with self.subTest(kind=kind):
+                feed = {
+                    # 量级跨过饱和端点：前向差异最容易在夹取处暴露。
+                    "x": (rng.standard_normal(shape) * 600).astype(np.float32),
+                    "s": np.array([0.1, 0.05, 0.25, 0.5], np.float32),
+                }
+                g_ste = Graph("fake_quantize_fp8")
+                sx = g_ste.input("x", f32[shape])
+                ss = g_ste.input("s", f32[(shape[-1],)])
+                g_ste.output(
+                    g_ste.add_node("fake_quantize_fp8", [sx, ss], {"kind": kind}), "y"
+                )
+                np.testing.assert_array_equal(
+                    _run(self._graph(shape, kind), feed)["y"],
+                    _run(g_ste, feed)["y"],
+                )
+
+    def test_dx_masks_saturated_elements(self):
+        """饱和位置的输入梯度为 0，非饱和位置与 STE 一样原样穿过。"""
+        rng = np.random.default_rng(212)
+        g = Graph("qat_fp8_lsq")
+        x = g.input("x", f32[2, 3])
+        w = g.input("w", f32[3, 2])
+        s = g.input("s", f32[2])
+        wq = g.add_node("fake_quantize_fp8_lsq", [w, s])
+        g.output(g.matmul(x, wq), "y")
+
+        feed = {
+            "x": rng.standard_normal((2, 3)).astype(np.float32),
+            # w[0, 0] = 1000 配 s=0.5 → v = 2000 > 448：该位置不接收梯度。
+            "w": np.array([[1000.0, 0.4], [0.5, 0.6], [0.7, 0.8]], np.float32),
+            "s": np.array([0.5, 0.5], np.float32),
+            "dy": np.ones((2, 2), np.float32),
+        }
+        got = _run(backward(g, wrt=[g.find("w")]), feed)["dw"]
+        want = feed["x"].T @ feed["dy"]
+        want[0, 0] = 0.0
+        np.testing.assert_array_equal(got, want)
+
+    def test_scale_gradient_matches_lsq_formula(self):
+        """``ds = sum(g * (v_hat - v))``：``v_hat`` 是 fp8 载体，不是整数。"""
+        rng = np.random.default_rng(213)
+        g = self._graph((4, 3))
+        x = np.array(
+            [
+                [0.31, 2.7, -300.0],  # -300 / 1.0 → 下饱和
+                [-0.52, 0.13, 0.9],
+                [1.05, -3.2, 0.0],
+                [0.47, 0.66, 5.5],
+            ],
+            np.float32,
+        )
+        s = np.array([0.1, 0.25, 1.0], np.float32)
+        dy = rng.standard_normal((4, 3)).astype(np.float32)
+        got = _run(backward(g, wrt=[g.find("s")]), {"x": x, "s": s, "dy": dy})["ds"]
+
+        v = (x / s).astype(np.float32)
+        # 反向里的 v_hat 由 cast 到 fp8 得到，与 quantize_fp8 的载体逐位相同。
+        vq = quantize_fp8(x, s, "e4m3")
+        want = (dy * (vq - v)).sum(axis=0)
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
+
+    def test_one_gradient_step_reduces_quantization_error(self):
+        """沿负梯度走一步，量化误差必须下降——"步长真的能学"的最小证据。"""
+        g = self._graph((4, 1))
+        x = np.array([[3000.0], [-3000.0], [2000.0], [-1500.0]], np.float32)
+        s0 = np.array([0.1], np.float32)
+        dy = np.ones((4, 1), np.float32)
+        ds = _run(backward(g, wrt=[g.find("s")]), {"x": x, "s": s0, "dy": dy})["ds"]
+        s1 = (s0 - 0.001 * ds).astype(np.float32)
+        err0 = np.abs(x - _run(g, {"x": x, "s": s0})["y"]).mean()
+        err1 = np.abs(x - _run(g, {"x": x, "s": s1})["y"]).mean()
+        self.assertLess(float(err1), float(err0))
+
+    def test_backward_graph_uses_only_device_ops(self):
+        """反向图必须整体落在设备算子面内，否则"设备上能训练"只是口号。"""
+        from aetherflow.backends.device_shared import GPU_OPS
+
+        g = Graph("qat_fp8_lsq")
+        x = g.input("x", f32[2, 4])
+        w = g.input("w", f32[4, 3])
+        s = g.input("s", f32[3])
+        wq = g.add_node("fake_quantize_fp8_lsq", [w, s])
+        g.output(g.matmul(x, wq), "y")
+        bwd = backward(g, wrt=[g.find("w"), g.find("s")])
+        used = {node.op.name for node in bwd.nodes}
+        self.assertLessEqual(used, set(GPU_OPS), used - set(GPU_OPS))
+
+
+class TestFP8QATBuilder(unittest.TestCase):
+    """``build_fp8_qdq_linear``：两端 QDQ 之后的 f32 GEMM。"""
+
+    def test_forward_is_qdq_then_f32_gemm(self):
+        rng = np.random.default_rng(221)
+        g = Graph("fp8_qat_linear")
+        inputs, out = build_fp8_qdq_linear(g, 4, 3)
+        g.output(out, "y")
+        feed = {
+            "x": (rng.standard_normal((2, 4)) * 3).astype(np.float32),
+            "x_scale": np.full((2, 1), 0.1, np.float32),
+            "w": (rng.standard_normal((4, 3)) * 2).astype(np.float32),
+            "w_scale": np.array([0.1, 0.2, 0.05], np.float32),
+            "bias": np.array([0.1, -0.2, 0.3], np.float32),
+        }
+        got = _run(g, feed)["y"]
+        xq = dequantize_fp8(quantize_fp8(feed["x"], feed["x_scale"], "e4m3"),
+                            feed["x_scale"])
+        wq = dequantize_fp8(quantize_fp8(feed["w"], feed["w_scale"], "e4m3"),
+                            feed["w_scale"])
+        want = xq @ wq + feed["bias"]
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
+
+    def test_learn_scale_selects_lsq(self):
+        for learn, name in (
+            (False, "fake_quantize_fp8"),
+            (True, "fake_quantize_fp8_lsq"),
+        ):
+            with self.subTest(learn_scale=learn):
+                g = Graph("pick")
+                build_fp8_qdq_linear(g, 4, 3, learn_scale=learn)
+                used = {node.op.name for node in g.nodes}
+                self.assertIn(name, used)
+
+    def test_kind_flows_into_attrs(self):
+        g = Graph("e5m2")
+        build_fp8_qdq_linear(g, 4, 3, kind="e5m2")
+        kinds = {
+            node.attrs["kind"]
+            for node in g.nodes
+            if node.op.name.startswith("fake_quantize_fp8")
+        }
+        self.assertEqual(kinds, {"e5m2"})
+
+    def test_rejections(self):
+        with self.assertRaises(ValueError):
+            build_fp8_qdq_linear(Graph("bad"), 4, 3, kind="e3m2")
+        with self.assertRaises(ValueError):
+            build_fp8_qdq_linear(Graph("bad"), 0, 4)
+        with self.assertRaises(ValueError):
+            build_fp8_qdq_linear(Graph("bad"), 4, -1)
 
 
 class TestAsymmetricQuantizeSemantics(unittest.TestCase):

@@ -431,6 +431,33 @@ class _LinearMixin:
         """
         return self._op_fake_quantize_i8(node, args, attrs)
 
+    def _op_fake_quantize_fp8(self, node, args, attrs):
+        """fp8 的 QDQ 模拟：不新增内核，组合既有 div / clamp / cast / mul。
+
+        与 int8 版同一个理由：落格点与格式边界只由 ``cast``（``quantize``
+        钩子里的位模式编解码）提供一份实现，假量化不另写近似。组合出的
+        结果与"图上显式串联这四个算子"逐位相同。GEMM 仍在 f32 里做，
+        这里省的是存储位宽，不是算力。
+        """
+        from ..ir.types import DType
+        from ..runtime.fp8 import FP8_MAX
+
+        kind = attrs.get("kind", "e4m3")
+        dtypes = {"e4m3": DType.F8E4M3, "e5m2": DType.F8E5M2}
+        if kind not in dtypes:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fake_quantize_fp8 只支持 e4m3 / e5m2，收到 {kind!r}"
+            )
+        limit = float(FP8_MAX[kind])
+        scaled = self._op_div(node, [args[0], args[1]], attrs)
+        clamped = self._op_clamp(node, [scaled], {"min": -limit, "max": limit})
+        on_grid = self._op_cast(node, [clamped], {"dtype": dtypes[kind].value})
+        return self._op_mul(node, [on_grid, args[1]], attrs)
+
+    def _op_fake_quantize_fp8_lsq(self, node, args, attrs):
+        """LSQ 版前向：与 STE 版逐位相同，只有反向规则不同。"""
+        return self._op_fake_quantize_fp8(node, args, attrs)
+
     def _op_linear_i8(self, node, args, attrs):
         """weight-only int8 线性层：反量化权重后走既有 f32 GEMM。
 

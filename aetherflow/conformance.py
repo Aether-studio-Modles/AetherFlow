@@ -363,6 +363,39 @@ def _fake_quantize_i8_lsq(shape: tuple = (8, 6)):
     return build
 
 
+def _fake_quantize_fp8(shape: tuple = (8, 6), kind: str = "e4m3"):
+    """fp8 的 QDQ 假量化；x 的幅度故意越过格式上限，覆盖饱和分支。
+
+    设备端不新增内核：组合 ``div → clamp → cast`` 再 ``mul``。因此这里
+    校验的其实是"组合实现"与参考的 ``quantize_fp8 / dequantize_fp8``
+    逐位相同——包括 e4m3 饱和与 e5m2 的溢出夹取两条边界。
+    """
+
+    def build(rng):
+        g = Graph(f"fake_quantize_fp8_{kind}")
+        x = g.input("x", f32[shape])
+        s = g.input("s", f32[(shape[-1],)])
+        g.output(g.add_node("fake_quantize_fp8", [x, s], {"kind": kind}), "y")
+        scale = (np.abs(_f32(rng, (shape[-1],), scale=0.2)) + 0.05).astype(np.float32)
+        return g, {"x": _f32(rng, shape, scale=80.0), "s": scale}
+
+    return build
+
+
+def _fake_quantize_fp8_lsq(shape: tuple = (8, 6)):
+    """LSQ 的前向与 STE 版逐位相同，差异只在反向（套件只跑前向）。"""
+
+    def build(rng):
+        g = Graph("fake_quantize_fp8_lsq")
+        x = g.input("x", f32[shape])
+        s = g.input("s", f32[(shape[-1],)])
+        g.output(g.add_node("fake_quantize_fp8_lsq", [x, s]), "y")
+        scale = (np.abs(_f32(rng, (shape[-1],), scale=0.2)) + 0.05).astype(np.float32)
+        return g, {"x": _f32(rng, shape, scale=80.0), "s": scale}
+
+    return build
+
+
 def _linear_i8(x_shape: tuple = (2, 4, 8), w_shape: tuple = (8, 6)):
     def build(rng):
         g = Graph("linear_i8")
@@ -2225,6 +2258,15 @@ def default_cases() -> List[Case]:
         _case("fake_quantize_i8_lsq_channel", _fake_quantize_i8_lsq(),
               note="LSQ 版前向与上一形态逐位相同；差异只在反向（dx 带非饱和掩码、"
                    "scale 接收梯度），设备端仍复用同一对内核"),
+        _case("fake_quantize_fp8_channel", _fake_quantize_fp8(),
+              note="fp8 的 QDQ 假量化（e4m3）：设备端由 div / clamp / cast / mul "
+                   "组合承接，数值必须与 quantize_fp8 + dequantize_fp8 逐位相同；"
+                   "x 的幅度越过 ±448，覆盖饱和分支"),
+        _case("fake_quantize_fp8_e5m2_channel", _fake_quantize_fp8(kind="e5m2"),
+              note="e5m2 的格点与 e4m3 不同（尾数 2 位、范围到 57344），"
+                   "同一份组合实现必须跟着 kind 换 dtype"),
+        _case("fake_quantize_fp8_lsq_channel", _fake_quantize_fp8_lsq(),
+              note="fp8 LSQ 版前向与 STE 版逐位相同；差异只在反向"),
         _case("linear_i8_bias", _linear_i8(),
               note="反量化 GEMM 的完整形态（含 bias）：数值必须等于先 dequantize "
                    "再 matmul"),

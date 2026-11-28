@@ -17,7 +17,9 @@
    ``build_int8a8_linear`` 是激活也量化的 W8A8；带 ``_zp`` 的两个 builder 是
    对应的非对称版本；``build_int8_group_linear`` 是逐组 scale 的 weight-only，
    ``build_int8a8_linear_qat`` 是训练期的假量化 STE / LSQ，
-   ``build_int8a8_linear_dynamic`` 在图内按 token 现算激活 scale。权重形状
+   ``build_int8a8_linear_dynamic`` 在图内按 token 现算激活 scale；
+   ``build_fp8_qdq_linear`` 是 fp8 的 QAT（同样只有数值模拟，没有 fp8 算力）。
+   权重形状
    约定与 ``models/mlp.py`` 一致——权重是 ``(in, out)``，不是 PyTorch 的
    ``(out, in)``。
 
@@ -72,6 +74,7 @@ __all__ = [
     "quantize_weight_int4_group",
     "build_int8_group_linear",
     "build_int8a8_linear_qat",
+    "build_fp8_qdq_linear",
     "build_int8a8_linear_dynamic",
     "quantize_weight_fp8",
     "quantize_weight_fp8_group",
@@ -544,6 +547,53 @@ def build_int8a8_linear_qat(
     }
     xq = g.add_node(fake, [inputs["x"], inputs["x_scale"]])
     wq = g.add_node(fake, [inputs["w"], inputs["w_scale"]])
+    out = g.add_node("matmul", [xq, wq])
+    if bias:
+        inputs["bias"] = g.input("bias", f32[n])
+        out = g.add_node("add", [out, inputs["bias"]])
+    return inputs, out
+
+
+def build_fp8_qdq_linear(
+    g: Graph,
+    in_features: int,
+    out_features: int,
+    batch: str = "B",
+    bias: bool = True,
+    learn_scale: bool = False,
+    kind: str = "e4m3",
+) -> Tuple[Dict[str, Value], Value]:
+    """在 ``g`` 上构一个 **fp8 QAT** 线性层（假量化 + STE / LSQ）。
+
+    输入表含 ``x`` / ``x_scale`` / ``w`` / ``w_scale``（可选 ``bias``），
+    全部 f32。前向把两端 QDQ 到 fp8 格点后做 f32 GEMM——**图里没有 1 字节
+    张量，GEMM 也不走 fp8 tensor core**：这是"权重与激活存成 fp8"的数值
+    模拟，用来让模型在训练时适应格点与饱和，不承诺硬件加速（要省算力得
+    另有一套累加语义，见 ``linear_fp8a8`` 的说明）。
+
+    ``learn_scale=True`` 时走 ``fake_quantize_fp8_lsq``，量化步长本身可学；
+    否则是标准 STE，scale 冻结。``kind`` 只影响格点：e4m3 没有 inf、饱和
+    到 ±448，训练里最常用；e5m2 保留 inf、尾数只有 2 位，精度更低但动态
+    范围大。推理期用 :func:`quantize_weight_fp8` 导出，前向格点与这里逐位
+    相同（同一份 ``quantize_fp8`` / ``dequantize_fp8``）。
+    """
+    from ..ir.types import f32
+
+    k, n = int(in_features), int(out_features)
+    if k <= 0 or n <= 0:
+        raise ValueError(f"in/out features 必须为正，得到 {k} 与 {n}")
+    if kind not in FP8_KINDS:
+        raise ValueError(f"fp8 的 kind 只支持 {FP8_KINDS}，得到 {kind!r}")
+
+    fake = "fake_quantize_fp8_lsq" if learn_scale else "fake_quantize_fp8"
+    inputs: Dict[str, Value] = {
+        "x": g.input("x", f32[batch, k]),
+        "x_scale": g.input("x_scale", f32[batch, 1]),
+        "w": g.input("w", f32[k, n]),
+        "w_scale": g.input("w_scale", f32[n]),
+    }
+    xq = g.add_node(fake, [inputs["x"], inputs["x_scale"]], {"kind": kind})
+    wq = g.add_node(fake, [inputs["w"], inputs["w_scale"]], {"kind": kind})
     out = g.add_node("matmul", [xq, wq])
     if bias:
         inputs["bias"] = g.input("bias", f32[n])

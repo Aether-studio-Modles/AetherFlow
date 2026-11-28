@@ -99,6 +99,10 @@ GPU_OPS: FrozenSet[str] = frozenset(
         "dequantize_i8_group_zp",
         "fake_quantize_i8",
         "fake_quantize_i8_lsq",
+        # fp8 的 QDQ 假量化：组合 div / clamp / cast / mul，没有专用内核
+        # （见 DESIGN 5.371）。
+        "fake_quantize_fp8",
+        "fake_quantize_fp8_lsq",
         "linear_i8",
         "linear_i8_group",
         "linear_i8_zp",

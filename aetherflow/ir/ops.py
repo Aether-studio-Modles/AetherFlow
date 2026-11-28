@@ -1471,6 +1471,11 @@ register(
 #   ``scale`` 当作可学参数给出梯度（Esser et al. 2020）。拆成两个算子而不是
 #   给一个算子加开关：STE 与 LSQ 对 ``scale`` 的语义不同（一是不接收梯度，
 #   一是必须接收），写成属性会让"这个 scale 到底更不更新"藏在 attrs 里。
+# - **fp8 训练是同一套 QDQ 模拟（``fake_quantize_fp8`` / ``..._lsq``）**：
+#   格点由 ``kind`` 决定（e4m3 / e5m2），前向等于
+#   ``dequantize_fp8(quantize_fp8(x, scale, kind), scale)``，反向同样是
+#   STE / LSQ。它模拟的是"权重与激活存成 fp8"的数值行为，**不是** fp8
+#   tensor core：GEMM 仍在 f32 里做，硬件加速要另有一套累加语义。
 
 _QUANT_MIN = -127
 _QUANT_MAX = 127
@@ -1647,6 +1652,93 @@ register(
         doc="LSQ（Esser et al. 2020）的假量化：前向与 fake_quantize_i8 逐位"
         "相同，反向按非饱和区直通、并把量化误差 v_hat - v 的归约和送给"
         "scale，使量化步长本身可学（scale 必须是图输入，不能是 constant）",
+    )
+)
+
+
+def _fp8_kind(attrs: dict, op_name: str) -> str:
+    """取 ``attrs["kind"]`` 并校验；默认 e4m3（训练里权重与激活的常见格式）。"""
+    kind = attrs.get("kind", "e4m3")
+    if kind not in _FP8_KIND_DTYPE:
+        raise ValueError(
+            f"{op_name} 的 kind 只支持 {sorted(_FP8_KIND_DTYPE)}，得到 {kind!r}"
+        )
+    return kind
+
+
+def _infer_fake_quantize_fp8_named(
+    inputs: Tuple[TensorType, ...], attrs: dict, op_name: str
+) -> TensorType:
+    if len(inputs) != 2:
+        raise ValueError(f"{op_name} 需要 (x, scale) 两个输入，得到 {len(inputs)}")
+    x, scale = inputs
+    if x.dtype != DType.F32:
+        raise TypeError(
+            f"{op_name} 只接受 f32 输入，得到 {x.dtype.value}；"
+            "fp8 张量在 IR 里是 f32 载体，语义只在 f32 上定义"
+        )
+    if scale.dtype != DType.F32:
+        raise TypeError(f"{op_name} 的 scale 必须是 f32，得到 {scale.dtype.value}")
+    if x.rank < 1:
+        raise ValueError(f"{op_name} 至少需要 1 维输入")
+    _check_scale_broadcast(x, scale, op_name)
+    _fp8_kind(attrs, op_name)
+    return TensorType(DType.F32, x.shape)
+
+
+def _infer_fake_quantize_fp8(
+    inputs: Tuple[TensorType, ...], attrs: dict
+) -> TensorType:
+    return _infer_fake_quantize_fp8_named(inputs, attrs, "fake_quantize_fp8")
+
+
+def _ref_fake_quantize_fp8(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    from ..runtime.fp8 import dequantize_fp8, quantize_fp8
+
+    x, scale = args
+    kind = _fp8_kind(attrs, "fake_quantize_fp8")
+    if not np.all(np.isfinite(scale)) or np.any(scale <= 0.0):
+        raise ValueError(
+            f"fake_quantize_fp8 的 scale 必须是有限且严格为正的数，"
+            f"得到 {np.asarray(scale).tolist()}"
+        )
+    # 量化 / 反量化共用 runtime.fp8 的同一份实现：前向与"显式串联这两个
+    # 算子"逐位同源，不另写一份"除以 scale 再乘回来"的近似。
+    return dequantize_fp8(quantize_fp8(x, scale, kind), scale)
+
+
+register(
+    Op(
+        name="fake_quantize_fp8",
+        infer=_infer_fake_quantize_fp8,
+        reference=_ref_fake_quantize_fp8,
+        attrs_schema=("kind",),
+        doc="fp8 训练（QAT）的假量化：f32 除以 scale、夹到格式的最大有限值、"
+        "舍入到 fp8 格点，再乘回 scale；前向逐位等于 "
+        "dequantize_fp8(quantize_fp8(x, scale, kind), scale)。反向是直通"
+        "估计器（STE），scale 不接收梯度。attrs.kind ∈ {'e4m3','e5m2'}，"
+        "默认 e4m3；它模拟的是数值行为，不是 fp8 tensor core",
+    )
+)
+
+
+def _infer_fake_quantize_fp8_lsq(
+    inputs: Tuple[TensorType, ...], attrs: dict
+) -> TensorType:
+    return _infer_fake_quantize_fp8_named(inputs, attrs, "fake_quantize_fp8_lsq")
+
+
+register(
+    Op(
+        name="fake_quantize_fp8_lsq",
+        infer=_infer_fake_quantize_fp8_lsq,
+        attrs_schema=("kind",),
+        # 前向与 STE 版共用同一份参考实现：LSQ 只改反向，另写一份舍入
+        # 迟早会在端点饱和与半偶舍入上和量化函数分叉。
+        reference=_ref_fake_quantize_fp8,
+        doc="fp8 训练的 LSQ 假量化：前向与 fake_quantize_fp8 逐位相同，"
+        "反向按非饱和区直通、并把量化误差 v_hat - v 的归约和送给 scale，"
+        "使量化步长可学（scale 必须是图输入）",
     )
 )
 

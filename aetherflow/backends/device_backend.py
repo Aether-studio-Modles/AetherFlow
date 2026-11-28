@@ -470,6 +470,9 @@ class DeviceBackend(
         r.register("fake_quantize_i8", self._op_fake_quantize_i8)
         # LSQ 版与 STE 版只差反向规则；设备端前向共用同一对内核。
         r.register("fake_quantize_i8_lsq", self._op_fake_quantize_i8_lsq)
+        # fp8 的 QDQ 组合 div / clamp / cast / mul，不新增设备内核（见 5.371）。
+        r.register("fake_quantize_fp8", self._op_fake_quantize_fp8)
+        r.register("fake_quantize_fp8_lsq", self._op_fake_quantize_fp8_lsq)
         r.register("linear_i8", self._op_linear_i8)
         r.register("linear_i8_group", self._op_linear_i8_group)
         r.register("linear_i8_zp", self._op_linear_i8_zp)

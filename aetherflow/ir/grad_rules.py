@@ -803,6 +803,61 @@ def _fake_quantize_i8_lsq(ctx):
     return (dx, sum_to(b, ds_elem, s.type.shape))
 
 
+#: fp8 的 kind → IR 类型标签。与 ``ops._FP8_KIND_DTYPE`` 同义；这里单独写一份
+#: 是为了让 grad_rules 不依赖 ops 的私有名（两个模块都只依赖公开的 DType）。
+_FP8_KIND_DTYPE = {"e4m3": DType.F8E4M3, "e5m2": DType.F8E5M2}
+
+
+@vjp("fake_quantize_fp8")
+def _fake_quantize_fp8(ctx):
+    """fp8 QAT 的直通估计器：与 int8 版同口径，梯度原样穿过假量化。
+
+    fp8 的格点是浮点的，但这不改变 STE 的语义：上游梯度决定 f32 权重与
+    激活怎么走，量化误差只体现在前向数值里；饱和区同样不额外截断（与
+    PyTorch 的 ``fake_quantize_per_tensor_affine`` 一致）。要承认饱和区并
+    学 scale，用 ``fake_quantize_fp8_lsq``。
+    """
+    return (ctx.g, None)
+
+
+@vjp("fake_quantize_fp8_lsq")
+def _fake_quantize_fp8_lsq(ctx):
+    """fp8 的 LSQ：前向同 STE 版，反向承认饱和区并给 scale 梯度。
+
+    记 ``v = x / s``、``v̂ = round_fp8(clamp(v, ±max))``、``x̂ = v̂ * s``；
+    两条规则与 int8 的 LSQ 完全同构（``dx = g`` 在非饱和区直通、
+    ``ds = sum(g * (v̂ - v))``），区别只在 ``v̂`` 的落点：fp8 是浮点格点，
+    用 ``cast`` 到对应 dtype 表达，而不是先 ``round`` 到整数——后者会把
+    e4m3 的尾数当成整数个数量化，反向的 ``v̂ - v`` 也就全错了。
+
+    ``scale`` 必须是图输入（可训练参数）。接成 ``constant`` 时梯度会在常量
+    节点处被丢掉：前向仍是假量化，但训练不会更新它。
+    """
+    from ..runtime.fp8 import FP8_MAX
+
+    b, g = ctx.b, ctx.g
+    x, s = ctx.input(0), ctx.input(1)
+    kind = ctx.node.attrs.get("kind", "e4m3")
+    if kind not in _FP8_KIND_DTYPE:
+        raise ValueError(
+            f"fake_quantize_fp8_lsq 的 kind 只支持 {sorted(_FP8_KIND_DTYPE)}，"
+            f"得到 {kind!r}"
+        )
+    limit = float(FP8_MAX[kind])
+    bounds = {"min": -limit, "max": limit}
+    v = b.add_node("div", [x, s])
+    vc = b.add_node("clamp", [v], bounds)
+    on_grid = b.add_node("cast", [vc], {"dtype": _FP8_KIND_DTYPE[kind].value})
+    # fp8 节点在 IR 里是 f32 载体，但类型标签仍是 f8：后面的 sub / mul 只在
+    # f32 上定义，所以显式转回 f32（值已经在格点上，这一步不改数值）。
+    vq = b.add_node("cast", [on_grid], {"dtype": DType.F32.value})
+    inside = b.add_node("eq", [v, vc])
+    mask = b.add_node("cast", [inside], {"dtype": DType.F32.value})
+    dx = sum_to(b, b.add_node("mul", [g, mask]), x.type.shape)
+    ds_elem = b.add_node("mul", [g, b.add_node("sub", [vq, v])])
+    return (dx, sum_to(b, ds_elem, s.type.shape))
+
+
 def _conv_attrs(attrs: dict) -> dict:
     return {k: attrs[k] for k in ("stride", "padding", "dilation", "groups") if k in attrs}
 
