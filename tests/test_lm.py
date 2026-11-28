@@ -538,6 +538,60 @@ class TestIndexedMaskedLoss(unittest.TestCase):
         with self.assertRaises(ValueError):
             lm_batch([[1]], 10**6, steps=4096, labels="index")
 
+    def _loss_and_grad(self, logits, targets, mask, chunk_steps):
+        g = Graph("chunked")
+        lg = g.input("logits", f32[2, self.steps, self.vocab])
+        tg = g.input("targets", i32[2, self.steps])
+        mk = g.input("mask", f32[2, self.steps])
+        g.output(
+            masked_lm_loss_indexed(g, lg, tg, mk, chunk_steps=chunk_steps), "loss"
+        )
+        feed = {"logits": logits, "targets": targets, "mask": mask}
+        loss = BACKEND.execute(g, feed)["loss"]
+        bwd = backward(g, wrt=[lg], active=["loss"])
+        grad = BACKEND.execute(bwd, {**feed, "dloss": np.float32(1.0)})["dlogits"]
+        return loss, grad
+
+    def test_chunked_logsumexp_is_bit_identical(self):
+        """按 T 分块只切行，不切 V 维归约：损失逐位相同，梯度在 1 ulp 内。"""
+        idx = lm_batch(self.rows, self.vocab, steps=self.steps, labels="index")
+        logits = self._logits()
+        base_loss, base_grad = self._loss_and_grad(
+            logits, idx["targets"], idx["mask"], self.steps
+        )
+        for chunk in (1, 2, 3):
+            loss, grad = self._loss_and_grad(
+                logits, idx["targets"], idx["mask"], chunk
+            )
+            self.assertEqual(loss, base_loss)
+            np.testing.assert_allclose(grad, base_grad, rtol=1e-6, atol=1e-7)
+
+    def test_chunking_lowers_static_memory_budget(self):
+        """(B,T,V) 的 exp 中间值按段物化：静态峰值应显著下降。"""
+        from aetherflow.ir.liveness import plan_memory
+
+        def budget(chunk):
+            g = Graph("b")
+            lg = g.input("logits", f32[2, 64, 256])
+            tg = g.input("targets", i32[2, 64])
+            mk = g.input("mask", f32[2, 64])
+            g.output(
+                masked_lm_loss_indexed(g, lg, tg, mk, chunk_steps=chunk), "loss"
+            )
+            return plan_memory(g, release=True).intermediate_peak_bytes
+
+        full, part = budget(64), budget(8)
+        self.assertLess(part, full)
+        self.assertLessEqual(part, full / 2)
+
+    def test_chunk_steps_must_be_positive(self):
+        g = Graph("bad")
+        lg = g.input("logits", f32[2, self.steps, self.vocab])
+        tg = g.input("targets", i32[2, self.steps])
+        mk = g.input("mask", f32[2, self.steps])
+        with self.assertRaises(ValueError):
+            masked_lm_loss_indexed(g, lg, tg, mk, chunk_steps=0)
+
 
 class TestSampling(unittest.TestCase):
     def test_greedy_is_argmax(self):

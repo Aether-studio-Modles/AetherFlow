@@ -413,7 +413,12 @@ def masked_lm_loss(g: Graph, logits: Value, targets: Value, mask: Value) -> Valu
 
 
 def masked_lm_loss_indexed(
-    g: Graph, logits: Value, targets: Value, mask: Value
+    g: Graph,
+    logits: Value,
+    targets: Value,
+    mask: Value,
+    *,
+    chunk_steps: int = 32,
 ) -> Value:
     """与 :func:`masked_lm_loss` 同义，``targets`` 是 ``(B, T)`` 的整数下标。
 
@@ -432,7 +437,18 @@ def masked_lm_loss_indexed(
     ``sub`` 始终作用在同一对值上，one-hot 的 ``reduce_sum`` 只是把一个非零项
     与一串 0 相加。反向梯度在 1 ulp 内一致——one-hot 侧多经过一次
     ``(B,T,V)`` 的广播乘与归约，求和顺序不同。
+
+    **按 T 分块算 logsumexp**（``chunk_steps``，默认 32）。不分块时，``exp``
+    与 ``reduce_sum`` 的中间值都是整块 ``(B,T,V)``：V=152K、T=2048、B=1 时
+    单份约 1.2 GiB，而这一步要同时留下 ``exp(sub(...))`` 的输入输出供反向。
+    沿 T 切段后每段的中间值是 ``(B,chunk_steps,V)``，峰值降到原来的
+    ``chunk_steps/T``；``release=True`` 的执行路径按 liveness 回收，段与段之间
+    还能复用同一块缓冲。分块**不改每行的 softmax**（V 维仍是整行归约），
+    因此损失与梯度与不分块逐位相同；只有 ``chunk_steps >= T`` 时退化成
+    原路径。显存预算可以用 ``plan_memory`` 直接对照，不需要 GPU。
     """
+    if chunk_steps < 1:
+        raise ValueError(f"chunk_steps 必须为正整数，得到 {chunk_steps}")
     shape = logits.type.shape
     if len(shape) != 3:
         raise ValueError(
@@ -459,14 +475,37 @@ def masked_lm_loss_indexed(
     flat = g.reshape(logits, shape=(batch * steps * vocab,))
     picked = g.embedding(flat, targets)
 
-    shift = g.reduce_max(logits, axis=-1, keepdims=True)
-    log_z = g.log(
-        g.reduce_sum(g.exp(g.sub(logits, shift)), axis=-1, keepdims=True)
-    )
-    # 与 one-hot 路径同样的运算顺序：(logit - max) - log(sum exp)。
-    centered = g.sub(picked, g.reshape(shift, shape=(batch, steps)))
-    logp = g.sub(centered, g.reshape(log_z, shape=(batch, steps)))
-    nll = g.mul(logp, g.constant(-1.0, dtype=dtype))
+    span = min(int(chunk_steps), steps)
+    if span >= steps:
+        shift = g.reduce_max(logits, axis=-1, keepdims=True)
+        log_z = g.log(
+            g.reduce_sum(g.exp(g.sub(logits, shift)), axis=-1, keepdims=True)
+        )
+        # 与 one-hot 路径同样的运算顺序：(logit - max) - log(sum exp)。
+        logp = g.sub(
+            g.sub(picked, g.reshape(shift, shape=(batch, steps))),
+            g.reshape(log_z, shape=(batch, steps)),
+        )
+        nll = g.mul(logp, g.constant(-1.0, dtype=dtype))
+        return _masked_mean(g, nll, mask, dtype)
+
+    parts = []
+    for start in range(0, steps, span):
+        stop = min(start + span, steps)
+        block = g.slice(logits, dim=1, start=start, stop=stop)
+        block_max = g.reduce_max(block, axis=-1, keepdims=True)
+        total = g.reduce_sum(
+            g.exp(g.sub(block, block_max)), axis=-1, keepdims=True
+        )
+        block_nll = g.sub(
+            g.sub(
+                g.slice(picked, dim=1, start=start, stop=stop),
+                g.reshape(block_max, shape=(batch, stop - start)),
+            ),
+            g.reshape(g.log(total), shape=(batch, stop - start)),
+        )
+        parts.append(g.mul(block_nll, g.constant(-1.0, dtype=dtype)))
+    nll = g.concat(*parts, axis=1) if len(parts) > 1 else parts[0]
     return _masked_mean(g, nll, mask, dtype)
 
 
