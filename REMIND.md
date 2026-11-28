@@ -76,14 +76,25 @@
   params=)` 不落盘地把 N 份分片重划给新 world，三个 Rank 各加 `load_state()`；
   按名布局（ZeRO-1/2）必须给 `params=`，按元素布局（ZeRO-3）自带 `plan`。
   17 个用例（10 个重试面 + 三种换卡数续训与四类拒绝）。
-- **测试基线**：本地 3771 / 464 跳过 OK（新增 17 个弹性用例）；V100 3683 / 81 跳过
-  是上一轮数字，WSL HIP 3659 / 468 跳过更早，本轮改动均未在真机上复跑；ruff 通过。
+- **长上下文 RoPE 缩放**（5.370）：`RopeScaling(kind=linear|dynamic|yarn|llama3)`
+  只换 `inv_freq` 一张表，图、反向与三个后端不变。四种口径按 transformers 4.46
+  逐项对拍（V100 worst rel 2.2e-7）；dynamic 窗口内逐位不变、超窗才变；
+  yarn 的注意力温度默认 `0.1*log(factor)+1`，在主机侧折进 cos/sin。
+  `longrope` 需要逐维短/长因子表，显式拒绝。`save_pretrained` 会写回
+  `rope_scaling` 与 `max_position_embeddings`，否则外部加载按原窗口建表、
+  长上下文静默失效。
+- **测试基线**：本地 3781 / 464 跳过 OK（新增 10 个 RoPE 用例）；RoPE 缩放在
+  V100 + transformers 4.46.3 上对拍通过；V100 3683 / 81 跳过是 P0-7 那轮的
+  数字，WSL HIP 3659 / 468 跳过更早，其余改动未在真机上复跑；ruff 通过。
 
 ### 已知限制
 
 - LoRA 的 adapter 仍以 npz 存档（键 = IR 参数名）；合并回基座走
   `merge_lora_inplace` + `save_pretrained`，这条链只有缩小版的数值验收，
   真实权重的 adapter 导出尚未跑过。
+- RoPE 缩放的表在构图时算一次：`build_llama` 以 `spec.seq` 作为 dynamic 的
+  长度口径，换长度要重新构图（`llama_inv_freq(spec, seq=...)` 是自行算表的
+  入口）；`longrope` 显式拒绝，长上下文的另一条路（context parallel）未做。
 - 导出的权重是 f32（1.88 GB）；numpy 没有 bf16 / fp8 标量类型，写侧显式拒绝
   这两种，不做静默截断。
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方

@@ -23519,4 +23519,76 @@ Abort、无 Abort 时退回 Destroy、`_from_handle` 的 comm 不能 `restart`�
 `load_state` 被拒、ZeRO-3 装 names 布局被拒。全量 **3771 / 464 跳过 OK**
 （较上一基线 +17），ruff 通过。
 
+### 5.370　长上下文只换一张表：四种 RoPE 缩放，longrope 拒绝
+
+5.365 把 `rotate_half` 的 7 个节点收成一个 `rope(x, cos, sin)`，`cos` / `sin`
+在主机侧一次算好。这个结构让"改 RoPE"变成一件很小的事：**只要换 `inv_freq`
+这张表**，图、反向与三个后端都不用动。0.5B 的 Qwen2.5 默认窗口 32K，但训练 /
+推理要开到 128K 时业界有四种现成做法，这一步把它们都接进来
+（`RopeScaling` + `LlamaSpec.rope_scaling`）。
+
+**四种口径**（全部按 transformers 4.46 的 `modeling_rope_utils.py` 对拍，
+不是按"公式大意"）：
+
+- `linear`：`inv_freq / factor`。最简单，代价是高频维度被一起压扁，
+  短文本也会掉精度。
+- `dynamic`：`length = max(当前长度, 原始窗口)`，把 `base` 抬成
+  `theta * ((factor*length/window) - (factor-1)) ** (dim/(dim-2))`，再取倒数。
+  窗口内与不缩放逐位相同，超窗后随长度连续变化——这是它和 `linear` 的关键
+  区别（`linear` 从第一个 token 起就变了）。
+- `yarn`：先用 `beta_fast` / `beta_slow` 反解出"该缩放哪些维度"的区间
+  （`find_correction_range`，floor / ceil 后夹在 `[0, dim-1]`），在区间上做
+  ramp：低频外推、高频保持、中间线性过渡；区间退化成一个点时 HF 把上界
+  +0.001 避免除零。它另外带一个注意力温度（默认 `0.1*log(factor)+1`）。
+- `llama3`：按波长分三段——低于 `window/high_freq_factor` 的维度原样保留，
+  高于 `window/low_freq_factor` 的除以 `factor`，中间的按
+  `(window/wavelen - low)/(high - low)` 平滑过渡。
+
+**为什么 longrope 不做。** 它给每个维度存一对短 / 长因子表，表长随
+`dim/2` 变化，且"哪个因子生效"由推理时的序列长度决定（自适应版本还要按
+样本算）。我们没有生成这张表的来源——它来自训练配置，不是能推出来的常数。
+硬凑一张近似表会让外推长度上的结果看起来正常、却错得没有规律，所以
+`RopeScaling(kind="longrope")` 直接报错并点名。
+
+**窗口从哪来。** 这件事上 HF 的两个入口并不一致，对拍时被 `KeyError` 抓到：
+`dynamic` / `yarn` 读 `config.max_position_embeddings`（源码里留着"改用
+original_max_position_embeddings"的 TODO，4.46 还没切），`llama3` 只读
+`rope_scaling["original_max_position_embeddings"]`——llama3 的配置里
+`max_position_embeddings` 是**扩展后**的总长，拿它当窗口会把分段整体算错。
+实现按各自口径取，缺窗口时的报错也这么写：`dynamic` 要
+`max_position_embeddings` 或 `original_max_position_embeddings` 二选一，
+`llama3` 只能给后者。
+
+**attention scale 折进 cos / sin。** yarn 要乘的温度对整张表是标量，
+没必要为它加一个算子：`_rope_tables` 在主机侧算出 `scale`，非 1 时建一个
+标量常量乘到 `cos` / `sin` 上（`rope` 内核只认这两个输入）。HF 4.46 的
+yarn 实现**不读** `mscale` / `mscale_all_dim` / `truncate`（`truncate` 在
+官方实现里是死键），我们也不读：原配置带这些键时 `to_hf` 不写回去，
+不给下游一个"看起来生效"的开关。
+
+**导出必须带 `rope_scaling`。** `save_pretrained` 写出的 `config.json` 若缺
+这一项，`transformers` 会按原窗口重新建表——权重一模一样，长上下文能力却
+静默消失。`hf_config` 因此总是写 `rope_scaling`（没有缩放时是 `null`）与
+`max_position_embeddings`；后者取 `spec.max_position_embeddings`，不取
+`spec.seq`——训练序列长度和模型支持的窗口是两件事。
+
+**一个已知边界。** 表在构图时算一次：`build_llama` 用 `spec.seq` 作为
+`dynamic` 的长度口径（`max(spec.seq, window)`），所以**换长度要重新构图**；
+需要按实际长度建表的调用方可以用 `llama_inv_freq(spec, seq=...)` 自己算。
+不把 seq 做成图输入，是因为那样每个新长度都要重算 fp64 的幂与三角函数，
+而这张表在长上下文里也只占 `dim/2` 个 f32。
+
+**验收。** `tests/test_llama.py` 新增 9 项：`factor=1` 逐位恒等、四种 kind
+与独立参考实现 `rtol=1e-6`（llama3 用例故意把 `max_position_embeddings`
+设成窗口的 16 倍，证明取的是 original）、dynamic 窗口内逐位不变 / 超窗显著
+变化、yarn 的三种 attention scale、四种 kind 的整图 logits 对拍
+（`rtol=atol=1e-4`）、longrope 与未知 kind 拒绝、两类缺窗口报错、plain dict
+被拒并提示 `from_hf_config`、`from_hf_config` 读 yarn 与 legacy
+`type: linear`。`tests/test_hf_export.py` 新增 1 项：导出写回
+`rope_scaling` / `max_position_embeddings`，显式参数优先。V100 +
+transformers 4.46.3 上对拍 linear / dynamic（窗口内外）/ yarn（dim 64 与 32，
+含自定义 beta）/ llama3（max 131072 + original 8192），worst rel **2.2e-7**
+（f32 舍入级），yarn 温度两处完全一致。全量 **3781 / 464 跳过 OK**
+（较上一基线 +10），ruff 通过。
+
 
