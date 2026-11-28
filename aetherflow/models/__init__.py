@@ -43,6 +43,12 @@ from .lm_text import ByteTokenizer, ChatTemplate
 from .lm_unigram import UnigramTokenizer, UnigramTokenizerError
 from .lm_wordpiece import WordPieceTokenizer, WordPieceTokenizerError
 from .lm_tools import JsonGrammar, Tool, ToolRegistry, parse_tool_call
+from .hf_export import (
+    hf_config,
+    llama_hf_tensors,
+    merge_lora_inplace,
+    save_pretrained,
+)
 from .llama import (
     LlamaSpec,
     LoraSpec,
@@ -210,4 +216,8 @@ __all__ = [
     "llama_param_shapes",
     "llama_param_transposes",
     "lora_param_shapes",
+    "hf_config",
+    "llama_hf_tensors",
+    "merge_lora_inplace",
+    "save_pretrained",
 ]

@@ -48,6 +48,7 @@ __all__ = [
     "FP8Weight",
     "load_safetensors",
     "load_safetensors_dir",
+    "save_safetensors",
     "build_quantized_weight",
     "load_quantized_linear",
     "build_fp8_weight",
@@ -370,6 +371,144 @@ def load_safetensors_dir(folder, pattern: str = "*.safetensors") -> Dict[str, np
                 merged[name] = fh.tensor(name)
                 origin[name] = path
     return merged
+
+
+# -- 写入 -----------------------------------------------------------------
+#
+# 写侧与读侧必须严格对称，否则"本包写、本包读"的往返测试会掩盖一个只对
+# 外部工具生效的错。两处不显然的约束：
+#
+# 1. dtype 名不能由 ``_NUMPY`` 反查。那张表里 ``BOOL`` 与 ``U8`` 共用 "u1"，
+#    反查会把布尔数组写成 U8——数值相同、语义不同，外部工具读出来是"值为
+#    0/1 的整数"。
+# 2. 头部长度必须是 8 的倍数（官方实现按 8 字节对齐解析），JSON 尾部补空格
+#    是规范的允许项，也是唯一不改语义的补齐方式。
+
+# numpy dtype → safetensors dtype 名。numpy 没有 bf16 / fp8 标量类型，写侧
+# 因此不支持这两种：把 f32 静默截断成 bf16 会丢掉一半尾数而不报错。
+_DTYPE_NAME: Dict[np.dtype, str] = {
+    np.dtype(np.bool_): "BOOL",
+    np.dtype(np.uint8): "U8",
+    np.dtype(np.int8): "I8",
+    np.dtype(np.int16): "I16",
+    np.dtype(np.uint16): "U16",
+    np.dtype(np.float16): "F16",
+    np.dtype(np.int32): "I32",
+    np.dtype(np.uint32): "U32",
+    np.dtype(np.float32): "F32",
+    np.dtype(np.int64): "I64",
+    np.dtype(np.uint64): "U64",
+    np.dtype(np.float64): "F64",
+}
+
+
+def _little_endian_c(arr: np.ndarray, name: str) -> np.ndarray:
+    """规整成小端、C 连续、受支持的数组；必要时拷贝。
+
+    ``np.ascontiguousarray`` 会把 0 维数组升成 1 维，所以这里先判 `flags`
+    再决定要不要调它——0 维标量在 safetensors 里是合法张量（``shape: []``）。
+    """
+    arr = np.asarray(arr)
+    # 先归一到小端再查表：``np.dtype(">f4")`` 与 ``np.dtype("<f4")`` 不是同一个
+    # 键，直接查表会把大端数组当成"不支持的类型"拒掉。
+    target = arr.dtype.newbyteorder("<")
+    if target not in _DTYPE_NAME:
+        raise SafeTensorsError(
+            f"张量 {name!r} 的 dtype {arr.dtype} 无法写入 safetensors"
+            f"（支持 {', '.join(sorted(_DTYPE_NAME.values()))}；"
+            "bf16 / fp8 在 numpy 里没有标量类型，需要调用方先决定转换口径）"
+        )
+    if arr.dtype != target:
+        # 大端机上的本机序数组：按小端重排一次，否则外部工具读出的数全部翻转。
+        arr = arr.astype(target)
+    if not arr.flags["C_CONTIGUOUS"]:
+        arr = np.ascontiguousarray(arr)
+    return arr
+
+
+def _raw_bytes(arr: np.ndarray) -> memoryview:
+    """数组的原始字节视图。
+
+    0 维与空数组不能用 ``memoryview.cast("B")``（前者没有维度、后者 shape 含 0，
+    两种情况 numpy 都会抛 "cannot cast view with zeros in shape or strides"），
+    它们的字节数只有 0~8 个，直接 ``tobytes()``。
+    """
+    if arr.ndim == 0 or arr.size == 0:
+        return memoryview(arr.tobytes())
+    return memoryview(arr).cast("B")
+
+
+def save_safetensors(
+    path,
+    tensors: Mapping[str, np.ndarray],
+    *,
+    metadata: Optional[Mapping[str, str]] = None,
+) -> str:
+    """把 ``{名字: ndarray}`` 写成一个 ``.safetensors`` 文件，返回实际路径。
+
+    与 :func:`load_safetensors` 的往返是逐位的（除 bf16 / fp8 这类 numpy
+    没有标量类型的格式——它们本函数不支持写入，会直接报错而不是静默截断）。
+
+    写出的字节布局与官方一致：8 字节小端头长 + JSON 头（8 字节对齐）+ 连续
+    数据区。数据区里各张量的顺序就是 ``tensors`` 的迭代顺序，``data_offsets``
+    随之递增；写成视图直接从原数组读，不做整体 ``tobytes()`` 拷贝。
+
+    **原子写**：先写同目录下的临时文件再 ``os.replace``。导出中途失败时目标
+    路径要么是旧文件、要么不存在，不会留下一个头完整、数据截断的"半份权重"
+    ——那种文件能被解析器读进前几个张量，然后在一半的位置报错，现场很难
+    判断到底是哪一步写坏的。
+
+    ``metadata`` 写进 ``__metadata__``（字符串到字符串，HF 的约定是
+    ``{"format": "pt"}``）。
+    """
+    items: List[Tuple[str, np.ndarray]] = []
+    for name, arr in tensors.items():
+        if not isinstance(name, str) or not name:
+            raise SafeTensorsError(f"张量名必须是非空字符串，得到 {name!r}")
+        if name == "__metadata__":
+            raise SafeTensorsError(
+                "张量名不能是 __metadata__：这个键被 safetensors 的头部规范占用"
+            )
+        items.append((name, _little_endian_c(arr, name)))
+
+    header: Dict[str, object] = {}
+    if metadata:
+        for key, value in metadata.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise SafeTensorsError(
+                    f"metadata 必须是字符串到字符串的映射，得到 {key!r}: {value!r}"
+                )
+        header["__metadata__"] = dict(metadata)
+
+    offset = 0
+    for name, arr in items:
+        nbytes = int(arr.nbytes)
+        header[name] = {
+            "dtype": _DTYPE_NAME[arr.dtype],
+            "shape": [int(dim) for dim in arr.shape],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+
+    blob = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    blob += b" " * ((-len(blob)) % 8)
+
+    target = os.fspath(path)
+    tmp = f"{target}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(struct.pack("<Q", len(blob)))
+            fh.write(blob)
+            for _, arr in items:
+                fh.write(_raw_bytes(arr))
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 # -- 量化权重 -------------------------------------------------------------
