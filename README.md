@@ -229,7 +229,7 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3796 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
+当前基线：**3800 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
 V100 真机 3683 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
 OK。后两个数取自更早一轮，之后的数据管道、内核缓存与弹性容错用例未在真机上复跑
 （RoPE 缩放在 V100 + transformers 4.46.3 上做过专项对拍，worst rel 2.2e-7；
@@ -402,6 +402,8 @@ PyTorch / JAX / ONNX Runtime / TVM / vLLM 的主要差距：
   声明的是设备态重叠，故恒为 False，不等于完全没有重叠，5.338）；
 - **并行策略**：有张量并行的切分与对齐（列 / 行并行 + attention 头切分，仅前向、归约走主机缓冲），
   但无列并行 / 行并行的反向通信，也没有"一份参数按 FSDP 式跨进程切分 + 按需拼回"的完整闭环；
+  DP × PP 只验证了"两副本各跑流水 + 参数平均"（SGD 下等价，Adam 下必须 allreduce 梯度），
+  TP × PP 只验证了前向；没有真正的 3D 调度器（5.372）；
 - **编译**：有循环级 IR（`LoopIR` / `LoopSplit`：单图体的条件 + 体规范形态、
   循环不变量外提、JSON 往返，5.332），但不支持嵌套控制区域，也没有循环融合 /
   分块 / 软件流水；schedule 搜索只有离线的成本模型与按估算排序的串行搜索
@@ -522,7 +524,7 @@ aetherflow/           包本体
   models/             MLP / CNN / RNN / Transformer / Mamba / SNN / Llama 构件
   frontend/           torch.export 适配
 benchmarks/           固定用例、基线、趋势
-tests/                3796 个用例
+tests/                3800 个用例
 DESIGN.md             唯一规范与全部实验结论（含 250 余节实验记录）
 REMIND.md             发布说明、环境要求与已知限制
 QUICKSTART.md         十分钟上手：安装 → 预训练 → SFT/LoRA → 导出

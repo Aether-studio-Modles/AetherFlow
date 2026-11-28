@@ -94,7 +94,13 @@
   conformance 新增 3 条用例，V100 上 `err=0`（全量 193 executed / 3 refused /
   0 failed，用例 196）；`learn_scale=True` 的 4→3 小图前向差 3.6e-7、梯度
   worst 9.5e-7（GEMM 累加顺序，QDQ 逐位一致）。
-- **测试基线**：本地 3796 / 464 跳过 OK（新增 15 个 fp8 QAT 用例）；RoPE 缩放与
+- **3D 并行组合验证（5.372）**：DP=2 × PP=2 的两份副本各跑一条两段流水，
+  每步后参数平均，与单卡全批 SGD 一致（`micro=1/2`，`rtol=1e-5`）；TP 段 +
+  dense 段与两段 dense 的前向一致。**限制**：参数平均只对 SGD 等线性更新等价
+  于梯度平均（Adam 必须 allreduce 梯度）；`PipelineTrainer` 缓存 `_params_on`，
+  外部改 store 后要重建；TP 只有前向（分片梯度的 allreduce 没接），PP 每段
+  独占一张卡，`Parallel3D` 一类不存在——真三维需要多进程与 2D/3D 通信组。
+- **测试基线**：本地 3800 / 464 跳过 OK（新增 4 个 3D 组合用例）；RoPE 缩放与
   fp8 QAT 的 conformance 在 V100 上跑过；V100 3683 / 81 跳过是 P0-7 那轮的
   数字，WSL HIP 3659 / 468 跳过更早，其余改动未在真机上复跑；ruff 通过。
 
@@ -111,6 +117,9 @@
 - fp8 训练只是 QDQ 模拟：GEMM 在 f32 里跑，没有 fp8 tensor core、没有
   `e8m0` 块缩放（MXFP8）与 Hopper 转置格式；`fake_quantize_fp8` 的 f8 张量
   是 f32 载体，参与其它算术前必须显式 `cast` 回 f32。
+- 没有真正的 3D 并行：DP × PP 只验证了"两副本各跑流水 + 参数平均"的语义，
+  TP × PP 只验证了前向；TP 无反向、PP 每段独占一卡、DP 与 TP 的分片名字空间
+  未对齐。组合训练请按 `test_parallel_3d.py` 的边界使用，别指望 `Parallel3D`。
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。
