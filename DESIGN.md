@@ -23454,4 +23454,69 @@ wheel 与 sdist 后从 `site-packages` 导入、跑通 add 图与 `LlamaSpec` �
 （`max abs = 0`）。命中的是 3 个内核的落盘产物（silu / softmax / reduce_sum，共 40 KB）。
 HIP 侧走的是同一套 `KernelCache`，但本机无 AMD 设备，未在真机上复验。
 
+### 5.369　弹性：可重建的 NCCL 失败，与换 world size 续训
+
+多机训练的故障不是"报错"，而是"一直不回"。这一步补两件事：集合调用失败后
+能不能重来，以及换个卡数之后 checkpoint 还能不能接上。两件事都**默认不做**，
+都要调用方显式选择——静默重试会让"网络在抖"变成没人知道的事实，换卡数时
+自动猜归属则会让权重悄悄错位。
+
+**哪些失败可以重来。** NCCL 没有公开的超时结果码：对端掉线、传输卡住，最终
+以 `ncclRemoteError`（6）或 `ncclSystemError`（2）返回，或者**根本不返回**。
+前两类意味着 communicator 已经不可用，必须销毁重建；其余（`ncclInvalidArgument`
+/ `ncclInvalidUsage` / `ncclUnhandledCudaError`）重试只会把同一个错误再抛一次，
+所以 `_RECOVERABLE` 只登记 2 与 6，命中的抛 `NcclRecoverableError`（保留原始
+`status`），未命中的仍是普通 `RuntimeError`。
+
+**为什么必须"快照 → 重建 → 还原 → 重放"。** 在途的集合调用可能已经把部分对端
+贡献写进了本端接收缓冲，直接再调一次会把同一份贡献算两次——这是一个**不报错
+的错误结果**，比异常难查得多。因此重试路径在首次调用之前先 `target.copy()`
+留一份，失败后 `abort()`、用保存的 unique id 重新 `ncclCommInitRank`，再把快照
+写回缓冲，最后重放。快照是整缓冲的副本，f32 梯度在 0.5B 规模上是几百 MB——
+这就是 `retries` 默认 0 的原因：开销真实，只有调用方知道值不值得付。
+
+**为什么是 abort 而不是 destroy。** `ncclCommDestroy` 会等所有在途集合调用结束，
+而超时场景下它永远等不到；`ncclCommAbort` 就是为这条路径准备的。绑定里有
+`ncclCommAbort` 就用它，老版本库没有这个符号时退回 `ncclCommDestroy`——后者
+可能卡住，但比"直接崩溃"多一个机会。`abort()` 自身幂等：重复调用不再碰驱动。
+
+**必须给回调。** `retries > 0` 而 `on_retry` 不是可调用对象时，构造阶段直接
+`ValueError`。回调签名 `(what, attempt, exc)`，`what` 是"ncclAllReduce"这类
+调用名，调用方可以据此记录或触发外部告警。没有回调就不重试——这是
+5.221 以来"不静默降级"的同一句话。
+
+**重试救不了什么。** 它只覆盖"调用返回了错误码"这一类。如果调用根本不返回，
+只有进程级看门狗能救；如果一端成功、另一端失败，重建会卡在 `ncclCommInitRank`
+上。后者的正确做法是外层杀进程、从 checkpoint 续训——也就是本节的第二半。
+另外，正确性依赖 `NCCL_ASYNC_ERROR_HANDLING` 把对端失败传播成本端错误：设为 0
+时一端可能一直等下去，重试逻辑没有机会执行。
+
+**换 world size 的两条路。** 落盘那条更早就有了：`merge_shards` 合并全部
+分片 → `ShardedCheckpoint.write_shards(n)` 重写 n 份 → 新实例 `load_shard`。
+缺的是**不落盘**的直接入口，因为多机场景里"每 rank 读一遍全部分片"和"多写一轮
+临时文件"都是实打实的成本。新增 `train.shard_io.resume_shard(paths, rank=,
+world_size=, params=None)`：内部走 `merge_shards` 再 `split(world_size)[rank]`，
+返回一个可以直接喂给 `load_state` 的字典；三个 Rank 各加 `load_state(state)`，
+与 `load_shard` 共用同一套校验（`_apply_shard_state` / `_apply_state`）。
+
+**布局决定是否要带权重。** 按参数名分片（ZeRO-1 / ZeRO-2）的存档只存"这个名字
+在我这儿的槽位"，没有完整参数，所以换 world size 时不知道每个名字该有多长，
+`params=` 是必填；按元素切块（ZeRO-3）的存档里 `plan` 自带形状与块长，能自己
+重划，不需要外部参数。`resume_shard` 在缺 `params=` 时让 `merge_shards` 报出
+"params="，而不是等到写盘才发现参数是空的。
+
+**不猜的就报错。** 布局字段缺失时按 `assignments` / `plan` 反推，两者都没有则
+显式报"既没有 assignments 也没有 plan"；world_size 与分片数不符、`plan` 的块长
+不符、参数键集合或形状不符，全部在**写入优化器之前**校验完——三条错误信息都
+点名 `resume_shard()`，因为这是唯一不需要人工重算归属的修法。
+
+**验收**。`tests/test_nccl.py` 新增 10 项：重试后缓冲还原、默认不复制也不重放、
+永久错误不重试、重试耗尽、缺回调拒绝、`retries` 非法值、`abort` 幂等与优先
+Abort、无 Abort 时退回 Destroy、`_from_handle` 的 comm 不能 `restart`、状态分类。
+`tests/test_shard_io.py` 新增 7 项：ZeRO-1 2→4、ZeRO-2 2→4、ZeRO-3 2→3 三种
+续训与单进程参考逐位相等（ZeRO-1 还断言新归属等于 `shard_params(params, 4)`、
+续训本身不改权重），以及 rank / world 越界、names 布局缺权重、旧 world 直接
+`load_state` 被拒、ZeRO-3 装 names 布局被拒。全量 **3771 / 464 跳过 OK**
+（较上一基线 +17），ruff 通过。
+
 

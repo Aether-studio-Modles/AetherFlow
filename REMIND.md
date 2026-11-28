@@ -69,7 +69,14 @@
   输出逐位相同（3 个内核、40 KB）。PyPI 分发名是 **`aetherflow-ai`**
   （`aetherflow` 已被无关项目占用），`import aetherflow` 不变；
   `python -m build` 产出的 sdist / wheel 已在干净 venv 里装过并跑通冒烟。
-- **测试基线**：本地 3754 / 464 跳过 OK（新增 29 个缓存用例）；V100 3683 / 81 跳过
+- **弹性重试与换卡数续训**（5.369）：`NcclComm(retries=, on_retry=)` 在
+  `ncclRemoteError` / `ncclSystemError` 上做「快照 → `ncclCommAbort` → 用
+  unique id 重建 → 还原缓冲 → 重放」，默认关闭、`retries > 0` 必须给回调；
+  其余错误码不重试（重放只会再抛一次）。`resume_shard(paths, rank=, world_size=,
+  params=)` 不落盘地把 N 份分片重划给新 world，三个 Rank 各加 `load_state()`；
+  按名布局（ZeRO-1/2）必须给 `params=`，按元素布局（ZeRO-3）自带 `plan`。
+  17 个用例（10 个重试面 + 三种换卡数续训与四类拒绝）。
+- **测试基线**：本地 3771 / 464 跳过 OK（新增 17 个弹性用例）；V100 3683 / 81 跳过
   是上一轮数字，WSL HIP 3659 / 468 跳过更早，本轮改动均未在真机上复跑；ruff 通过。
 
 ### 已知限制
@@ -86,6 +93,9 @@
   套代码，但没有 AMD 机器，未在真机上复验。
 - PyPI 分发名是 `aetherflow-ai`（`aetherflow` 被无关项目占用）；发布前需在 PyPI
   为该分发名配置 trusted publisher，否则 `v*` tag 的 `publish` 作业会被拒绝。
+- NCCL 的重试路径只有假设备（假库 + 脚本化状态码）验收，**没有多机 / 多卡故障
+  注入**：真实的节点掉线与超时未在硬件上复现。重试本身也不处理"调用根本不返回"，
+  那种情形要靠进程级看门狗重启并从 checkpoint 续训。
 
 ---
 
