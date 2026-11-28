@@ -583,8 +583,21 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   IR 的 `Value` 单输出模型上（一个节点只能有一个输出），梯度检查点确认由已有的
   激活重算覆盖（5.75 / 5.88），不新增。P0-4 HF 导出已完成（5.366）：V100 上
   Qwen2.5-0.5B 的 290 个张量与官方文件逐位相同、`transformers` 零缺键/多键、
-  logits 最大绝对差 8.96e-5。排队：P0-5 数据管道与监控、P0-6 首次体验
-  （内核 AOT 缓存 + PyPI）、P0-7 弹性容错；之后 P1 开源名气材料与 P2 长期项。
+  logits 最大绝对差 8.96e-5。P0-5 数据管道与监控已完成（5.367）：mmap 上的
+  `open_token_stream`、按 `seq+1` 跨文档打包的 `PackedTokenDataset`（含轮次
+  打乱与 `shard(rank, world_size)`）、`TrainingMonitor`（EMA / 吞吐 / ETA +
+  JSONL）。P0-6 首次体验已完成（5.368）：NVRTC / hipRTC 编译产物按「源码 +
+  选项 + 架构 + 工具链版本」落盘缓存（V100 启动 0.472 → 0.213 s，输出逐位相同，
+  提交 1b5a493），分发名改为 `aetherflow-ai` 并补 MANIFEST / PEP 639
+  （d8dc5c1 / 1001bf1 / 013c721）。P0-7 弹性容错已完成（5.369，ccfeb85 /
+  8b7046a）：`NcclComm(retries=, on_retry=)` 对 `ncclRemoteError` /
+  `ncclSystemError` 做「快照 → abort → 重建 → 还原 → 重放」，默认关闭；
+  `shard_io.resume_shard()` + 三个 Rank 的 `load_state()` 支持不落盘换
+  world_size 续训。P1 开源名气材料已完成：`QUICKSTART.md`（实测输出）、
+  `BENCHMARKS.md`（三种口径 + 复现命令）、`docs/why-aetherflow.md`（设计
+  文章）、`CONTRIBUTING.md` 与 `.github` 的 issue 表单 / PR 模板
+  （4ba7714 / 6477770 / 7f04960 / 8e239ca），README 导航与基线同步。
+  下一项：P2 长期项（长上下文 RoPE 缩放 / context parallel、fp8、3D 并行验证）。
 - 注意：`seq` 静态（无 `arange`），换长度要重建图；图内不做权重转置。
 - `lm_head` 与 `embed_tokens` 当前各占一份（tied 只在加载时填两份），所以 0.5B
   结构实测 630.2M 参数；训练期合并两份梯度尚未做。

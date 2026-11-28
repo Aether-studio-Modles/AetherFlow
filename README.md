@@ -8,7 +8,9 @@
 当前版本 `v0.2.0`（API 主版本 `1`）：语义 IR、参考执行器、自动微分、训练与推理闭环、
 CUDA / HIP 两个真机后端、插件契约与一致性套件均已交付；本版新增 LLM 训练主线
 （Llama / Qwen2 结构、从零预训练、全参 SFT、LoRA）与三后端一致性表。规范只有一份，
-全部历史与实验结论在 [DESIGN.md](DESIGN.md)；发布说明、环境要求与已知限制在 [REMIND.md](REMIND.md)。
+全部历史与实验结论在 [DESIGN.md](DESIGN.md)；发布说明、环境要求与已知限制在 [REMIND.md](REMIND.md)；
+十分钟上手看 [QUICKSTART.md](QUICKSTART.md)，数字与口径看 [BENCHMARKS.md](BENCHMARKS.md)，
+参与方式看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ---
 
@@ -225,9 +227,9 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3691 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
+当前基线：**3771 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
 V100 真机 3683 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
-OK（上一次的数字，本轮新增的 8 个 RoPE 与 18 个 HF 导出用例未在 HIP 上复跑）。
+OK。后两个数取自更早一轮，之后的数据管道、内核缓存与弹性容错用例未在真机上复跑。
 
 跨卡一致性（`run_conformance`，193 个用例 / 125 个算子）：
 
@@ -516,9 +518,13 @@ aetherflow/           包本体
   models/             MLP / CNN / RNN / Transformer / Mamba / SNN / Llama 构件
   frontend/           torch.export 适配
 benchmarks/           固定用例、基线、趋势
-tests/                3635 个用例
+tests/                3771 个用例
 DESIGN.md             唯一规范与全部实验结论（含 250 余节实验记录）
 REMIND.md             发布说明、环境要求与已知限制
+QUICKSTART.md         十分钟上手：安装 → 预训练 → SFT/LoRA → 导出
+BENCHMARKS.md         公开基准表：训练 / 推理 / 单算子 / 一致性，含口径与复现命令
+CONTRIBUTING.md       开发环境、测试、代码约定与提交流程
+docs/                 面向外部读者的文章（为什么写这个框架、取舍与边界）
 ```
 
 ## 8. 许可
