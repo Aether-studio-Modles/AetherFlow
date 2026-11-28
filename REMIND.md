@@ -44,14 +44,25 @@
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
   1.31 → 0.44 MiB，`cos` / `sin` 必须恰好等于 `x.shape[-2:]`。
-- **测试基线**：本地 3673 / 464 跳过、V100 3665 / 81 跳过，均 OK；WSL HIP
-  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE 用例未在 HIP 上复跑；
-  ruff 通过。
+- **HF 导出**（5.366）：`save_safetensors` 自己写容器（头 8 字节对齐、数据区偏移
+  连续、`memoryview` 直写、临时文件 + `os.replace` 原子替换、失败不留半份），
+  `save_pretrained` 输出 `config.json` + `model.safetensors` + tokenizer 白名单。
+  V100 上 Qwen2.5-0.5B 的 290 个张量与官方文件**逐位相同**（bf16 → f32 无损展宽），
+  `transformers` 加载零 missing / unexpected、参数量 494,032,768（tied），
+  logits 最大绝对差 8.96e-5（相对 ~4.4e-6）。tied 按 `lm_head == embed.T` 数值判定，
+  `attention_bias` 取 `spec.qkv_bias`；`lora=` 在导出副本上合并、不动参数容器，
+  `merge_lora_inplace` 原地合并并把 `lora_b` 清零（重复调用幂等）。
+- **测试基线**：本地 3691 / 464 跳过、V100 3683 / 81 跳过，均 OK；WSL HIP
+  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE 与 18 个 HF 导出用例
+  未在 HIP 上复跑；ruff 通过。
 
 ### 已知限制
 
-- LoRA 的 adapter 只能存 npz（键 = IR 参数名），没有"合并回基座再导出
-  safetensors"的命令；接真实权重的 SFT 存档 → LoRA 链只在缩小版验证过。
+- LoRA 的 adapter 仍以 npz 存档（键 = IR 参数名）；合并回基座走
+  `merge_lora_inplace` + `save_pretrained`，这条链只有缩小版的数值验收，
+  真实权重的 adapter 导出尚未跑过。
+- 导出的权重是 f32（1.88 GB）；numpy 没有 bf16 / fp8 标量类型，写侧显式拒绝
+  这两种，不做静默截断。
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。
@@ -537,12 +548,13 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   P0-1 真实 HF 词表（DESIGN 5.363）已完成；P0-2 训练吞吐对标（DESIGN 5.364）
   已完成：V100 0.5B f32 上 AetherFlow 4.42 step/s（226.4 ms/步、565 tok/s）
   对 torch eager 7.76 step/s（128.8 ms/步、994 tok/s），损失与参数逐位对齐；
-  差距尚未逐算子分解，先发布真实数字，不做优劣包装。P0-3 融合算子进行中：
-  chunked cross-entropy 与 fused RoPE 已提交（DESIGN 5.365）；fused
-  RMSNorm+residual 卡在 IR 的 `Value` 单输出模型上（一个节点只能有一个输出），
-  梯度检查点未做。排队：P0-4 HF 导出（`save_pretrained` 基座 + LoRA 合并回
-  基座）、P0-5 数据管道与监控、P0-6 首次体验（内核 AOT 缓存 + PyPI）、
-  P0-7 弹性容错；之后 P1 开源名气材料与 P2 长期项。
+  差距尚未逐算子分解，先发布真实数字，不做优劣包装。P0-3 融合算子已完成
+  （5.365）：chunked cross-entropy 与 fused RoPE；fused RMSNorm+residual 卡在
+  IR 的 `Value` 单输出模型上（一个节点只能有一个输出），梯度检查点确认由已有的
+  激活重算覆盖（5.75 / 5.88），不新增。P0-4 HF 导出已完成（5.366）：V100 上
+  Qwen2.5-0.5B 的 290 个张量与官方文件逐位相同、`transformers` 零缺键/多键、
+  logits 最大绝对差 8.96e-5。排队：P0-5 数据管道与监控、P0-6 首次体验
+  （内核 AOT 缓存 + PyPI）、P0-7 弹性容错；之后 P1 开源名气材料与 P2 长期项。
 - 注意：`seq` 静态（无 `arange`），换长度要重建图；图内不做权重转置。
 - `lm_head` 与 `embed_tokens` 当前各占一份（tied 只在加载时填两份），所以 0.5B
   结构实测 630.2M 参数；训练期合并两份梯度尚未做。
@@ -567,6 +579,12 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   `device_elementwise._op_xxx`（实现）、`device_backend._register_kernels` 里的
   `r.register(...)`（注册表是手写的）。漏掉第三处时构造 `CudaBackend()` 会抛
   "声明 ['rope'] 未注册"；本机没有 CUDA，全部相关用例 skip，只有真机能暴露。
+- **safetensors 写侧的三个 numpy 坑**（5.366）：① dtype 名不能从读表反查——
+  `BOOL` 与 `U8` 共用 `"u1"`，反查会把布尔数组写成整数（数值对、语义错）；
+  ② `np.ascontiguousarray` 对 0 维数组会升成 1 维，而 0 维在 safetensors 里合法；
+  ③ `memoryview.cast("B")` 对 0 维与 shape 含 0 的数组都抛错，这两类改走
+  `tobytes()`。另：`np.dtype(">f4")` 与 `"<f4"` 不是同一个字典键，查表前先
+  `newbyteorder("<")`，否则大端数组会被当成"不支持的类型"。
 - 上行带宽只有 ~1 MB/s，传 1 GB 权重约 15 分钟；改用远端直接
   `wget https://modelscope.cn/models/Qwen/Qwen2.5-0.5B/resolve/master/<file>`
   下载（~1.2 MB/s）。

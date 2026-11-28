@@ -132,6 +132,25 @@ with read_gguf("model-Q4_K_M.gguf") as f:       # v2/v3，mmap 打开，按需�
 Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K；IQ / TQ 系与 v1 头显式拒绝
 （DESIGN 5.348）。
 
+### 导出成 HF 目录
+
+```python
+from aetherflow.models import LlamaSpec, load_llama_weights, save_pretrained
+
+spec = LlamaSpec.from_hf_config(config, seq=128, qkv_bias=True)
+load_llama_weights(spec, params, tensors)
+save_pretrained(spec, params, "out/", tokenizer_dir="Qwen2.5-0.5B/")
+```
+
+`out/` 下是 `config.json` + `model.safetensors` + tokenizer 文件，
+`AutoModelForCausalLM.from_pretrained("out/")` 直接可读。2D 投影按加载时同一张
+转置表转回 `(out, in)`；`lm_head` 与 `embed_tokens` 逐位相同时按 tied 导出（文件里
+不带 `lm_head.weight`）；`config.json` 的 `attention_bias` / `tie_word_embeddings`
+与写出的张量交叉校验。`lora=` 在导出副本上合并增量、不动参数容器；要把 adapter
+并入基座存档用 `merge_lora_inplace`（原地改、`lora_b` 清零、可重复调用）。V100 上
+Qwen2.5-0.5B 的 290 个张量与官方文件逐位相同，`from_pretrained` 无缺键/多键，
+logits 最大绝对差 8.96e-5（DESIGN 5.366）。
+
 ### 装外部词表
 
 ```python
@@ -173,9 +192,9 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3673 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
-V100 真机 3665 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
-OK（上一次的数字，本轮新增的 8 个 RoPE 用例未在 HIP 上复跑）。
+当前基线：**3691 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
+V100 真机 3683 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
+OK（上一次的数字，本轮新增的 8 个 RoPE 与 18 个 HF 导出用例未在 HIP 上复跑）。
 
 跨卡一致性（`run_conformance`，193 个用例 / 125 个算子）：
 
@@ -192,7 +211,7 @@ OK（上一次的数字，本轮新增的 8 个 RoPE 用例未在 HIP 上复跑�
 
 | 面 | 已交付 |
 |---|---|
-| 权重入口 | `safetensors` 读取（自解析，运行期仍只依赖 numpy）：按需取单张量、分片目录合并、bf16 无损展宽为 f32、fp8（e4m3 / e5m2）按位模式解码成 f32 载体（5.318）；`load_into_store` 把外部张量装进参数容器（名字映射 / PyTorch `nn.Linear` 布局转置 / 有损 dtype 需显式同意，先全量校验再原地写，失败不留半装状态，DESIGN 5.313）；`load_quantized_linear` / `QuantizedWeight` 读量化权重（int8 强制、scale 与零点形状 / 值域校验、逐通道与逐组、metadata 自描述一致性，5.317）。GGUF（llama.cpp 系）走 `read_gguf`：v2/v3 容器、mmap 按需解码，F32 / F16 / BF16 / F64 / 整数与 Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K 量化块解成 f32；IQ / TQ 系与 v1 头显式拒绝（DESIGN 5.348） |
+| 权重入口 | `safetensors` 读取（自解析，运行期仍只依赖 numpy）：按需取单张量、分片目录合并、bf16 无损展宽为 f32、fp8（e4m3 / e5m2）按位模式解码成 f32 载体（5.318）；`load_into_store` 把外部张量装进参数容器（名字映射 / PyTorch `nn.Linear` 布局转置 / 有损 dtype 需显式同意，先全量校验再原地写，失败不留半装状态，DESIGN 5.313）；`load_quantized_linear` / `QuantizedWeight` 读量化权重（int8 强制、scale 与零点形状 / 值域校验、逐通道与逐组、metadata 自描述一致性，5.317）。GGUF（llama.cpp 系）走 `read_gguf`：v2/v3 容器、mmap 按需解码，F32 / F16 / BF16 / F64 / 整数与 Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K 量化块解成 f32；IQ / TQ 系与 v1 头显式拒绝（DESIGN 5.348）；`save_safetensors` + `save_pretrained` 反向导出成 HF 目录（tied 按张量数值判定、LoRA 合并、`config.json` 与张量交叉校验，V100 上 290 个张量与官方文件逐位相同，5.366） |
 | 文本入口 | `BpeTokenizer` 读 HF `tokenizer.json` 的 ByteLevel BPE（GPT-2 / Qwen2 / Qwen3 形态）：256 字节映射、merges 两种写法、added / special token 整体匹配、NFC 系 normalizer、`use_regex` / `add_prefix_space`；解码先把连续字节拼回再解 UTF-8。`WordPieceTokenizer` 读 BERT 系的 `vocab.txt`（行号即 id）与 `model.type == "WordPiece"` 的 `tokenizer.json`：BasicTokenizer + 贪心最长匹配、`##` 续接、`[UNK]` 回退、`[PAD]` / `[SEP]` 推断（DESIGN 5.345）。`UnigramTokenizer` 读 T5 系的 `tokenizer.json`：Viterbi 求整句总分最大的切分、`byte_fallback` 把未知字符拆成 `<0xXX>`、`Metaspace` 预分词、SentencePiece 的 `precompiled_charsmap` 双数组改写（DESIGN 5.347）。`Split` 预分词与 SentencePiece 的 `.model` 二进制显式拒绝，不给近似实现（DESIGN 5.314） |
 | 前端 | `torch.export` 导入：卷积 / 池化 / linear / LayerNorm / softmax / SDPA / 归一化 / 索引与切片之外，P7 补上了逐元素数学、激活展开、clamp 与标量运算、dtype 转换、归约（mean / sum / amax / max.dim / argmax）、tril / triu / cumsum / pad、栈与切分、mm / mv / dot / addmm、常量构造（zeros / ones / full / arange 等）；bool 掩码链（比较 / `logical_and` / `logical_or` / `logical_not`，以及 `&`、`~` 与按位或运算符的写法 / `where` / `masked_fill` / `cast` 双向，5.340）；不能精确表达的算子显式拒绝（见第 6 节） |
 | 算子 | IR 里 125 个算子；CUDA 承接 124 个（`fft` / `rfft` 走 cuFFT），HIP 承接 122 个（不含 FFT，本轮未复测）。其余里：`linear_i8` / `linear_i8_group` 由反量化与 GEMM 组合、`fake_quantize_i8` 由量化与反量化组合、`fake_quantize_i8_lsq` 前向同源、反向为 LSQ，剩下走自研内核；W8A8 的 `linear_i8a8` / `linear_i8a8_zp` 是 int8 读入、int32 累加的专用内核，5.309 / 5.323，后者的 bias 已融进 epilogue，5.329；QAT 假量化见 5.311，LSQ 见 5.312。非对称零点的四个算子都有设备内核：`quantize_i8_zp` / `dequantize_i8_zp`（5.322）与融合线性层 `linear_i8_zp`（反量化 + GEMM 组合）/ `linear_i8a8_zp`（5.323）；逐组反量化的 2 个 `*_group*` 算子已有设备内核（5.321），`linear_i8_group` 由它们与 GEMM 组合（5.329）；fp8 的逐组反量化 `dequantize_fp8_group` 有专用设备内核，`linear_fp8_group` 由它与 GEMM 组合，`linear_fp8a8_packed` 是两端 1 字节的专用内核（5.342）；4 bit（AWQ / GPTQ 形态）的 `pack_int4` / `unpack_int4` 是逐元素位操作，`dequantize_u4_group` 有专用内核、`linear_u4_group` 由它与 GEMM 组合（5.343）；bool 是完整的一等类型：比较 / `logical_and` / `logical_or` / `logical_not` / `where` / `cast` 双向（5.330）、`reduce_all` / `reduce_any`（5.341），`reduce_sum(bool)` 显式拒绝（计数请先 `cast` 到 f32）；5.349 补了 `sort` / `argmin` / `cumprod` / `flip` / `roll` / `logsumexp` 六个，除 `sort` 外都有设备内核（`argmin` 输出 i32、并列取首个；`logsumexp` 在 f32 里稳定化求值），`sort` 设备端刻意不承接——排序需要 bitonic 或库内核，不写 O(n²) 凑合实现；5.350 再补 `atan2` / `remainder` / `repeat_interleave`（`remainder` 是 floor 语义，设备侧走自加的 `af_rem`——`fmodf` 截断会导致异号时符号错；`repeat_interleave` 复用扁平搬运，反向是 reshape + 归约），5.351 补 `interpolate`：只做 4D NCHW 的 `nearest` / `bilinear`，坐标走整数分子/分母（不与浮点 scale 的边界抖动纠缠），`align_corners` 两种口径在构图期展开成两套内核，反向用 atomicAdd 累加（缩小与重复采样都会让多个输出格命中同一输入格），f16 / bf16 走同一套读写 helper；`bicubic` / 三线性 / `antialias` / `scale_factor` 构图期显式拒绝；`fft` / `rfft` 支持 `axes` 属性做多维变换（1–3 个末尾连续轴，`axes=None` 即原一维语义，5.354）；`sparse_linear` 的 cuSPARSE 可选路径承接 f16 / f32 值与 i32 索引（默认仍是自研核，5.355）；5.357 补 `sin` / `cos` 一元算子，让 RoPE 的位置表由 IR 自己算（不再把整张表当常量喂进来、把图按 seq_len 绑死），参考语义走 `_ieee_math`（`sin(inf)` 按 IEEE 返回 NaN 且宿主不打警告），设备端 `sinf` / `cosf`，反向只组合已有算子；5.365 再把 `rotate_half` 的 7 个节点（`slice`×2 + `concat` + `neg` + `mul`×2 + `add`）合成单个 `rope(x, cos, sin)`：内核按扁平下标配对、`cos` / `sin` 必须恰好等于 `x.shape[-2:]`，单层 `(1,14,128,64)` 的静态中间值 1.31 → 0.44 MiB；同一节里 `masked_lm_loss_indexed` 支持按 T 分块算 logsumexp（`chunk_steps`，V=151936 时静态峰值减半，损失逐位不变）；参考后端承接全部 |

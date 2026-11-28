@@ -23246,3 +23246,76 @@ python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only
 不改 IR 也不改执行器，设备态也能叠加（5.88）。这次只是确认两者作用在不同层面：
 分块是**图内**的节点组织（`masked_lm_loss_indexed` 自己把一段 loss 拆成几块），
 切段是**图之间**的执行编排（拓扑等分、边界提成输入），互不改变对方的语义。
+
+### 5.366　导出成 `save_pretrained` 目录：290 个张量与原始文件逐位相同
+
+5.313 解决"把别人的权重搬进来"，这一步是反方向：一份 `ParameterStore` →
+`config.json` + `model.safetensors`（+ tokenizer），让
+`AutoModelForCausalLM.from_pretrained(out_dir)` 直接可读。真正的难点不是写文件，
+而是**三处只有数值对拍才能发现的错**。
+
+**写侧与读侧必须对称**。`save_safetensors` 的三条约束：
+
+- dtype 名**不能**由 `_NUMPY` 反查：那张表里 `BOOL` 与 `U8` 共用 `"u1"`，反查会把
+  布尔数组写成 U8——数值相同、语义不同，外部工具读出来是"值为 0/1 的整数"；
+- 头部长度必须 8 字节对齐（JSON 尾部补空格，规范允许），数据区偏移从 0 连续递增；
+  这两条不影响本包自己的往返，只影响别的工具，所以单独断言；
+- 原子写：先写同目录临时文件再 `os.replace`。导出中途失败时目标要么是旧文件、
+  要么不存在，不会留下"头能解析、数据截断"的半份权重——那种文件能读进前几个
+  张量再报错，现场很难判断是哪一步写坏的。
+
+另有两处 numpy 的坑：`np.ascontiguousarray` 会把 0 维数组升成 1 维（0 维标量在
+safetensors 里合法，`shape: []`）；`memoryview.cast("B")` 对 0 维和 shape 含 0 的
+数组直接抛错，这两类走 `tobytes()`（0~8 字节，拷不拷无所谓）。大端数组先按小端
+`astype` 一次，否则在大端机上写出的数会全部翻转，而在小端机上测不出来。
+
+**不支持写 bf16 / fp8**：numpy 没有这两种标量类型，把 f32 静默截成 bf16 会丢掉
+一半尾数且不报错。要 bf16 就由调用方显式决定转换口径（这也是导出的文件是 f32、
+1.88 GB 而不是官方 bf16 的 ~1 GB 的原因）。
+
+**三处对齐**：
+
+1. **布局**。IR 的 `matmul` 是 `x @ W`（`(in, out)`），HF 的 `nn.Linear.weight` 是
+   `(out, in)`。导出复用加载时的同一张 `llama_param_transposes`，转置两次错一次
+   都会在"装回去逐位比较"时暴露。
+2. **tied 权重按数值判断**，不读 config 的 `tie_word_embeddings`：那个字段可能与
+   实际张量不一致（改过一个、忘了另一个），而 `lm_head` 是否逐位等于
+   `embed_tokens.T` 不会骗人。tied 时**去掉** `lm_head.weight`——HF 的 tied 形态
+   就是文件里缺这个键；写成两份会让 `from_pretrained` 报 unexpected key，而如果
+   它没报，说明两份被各自独立加载，训练时绑在一起的张量被悄悄解开。
+3. **`config.json` 的语义字段**。`attention_bias` 取 `spec.qkv_bias`：Qwen2 是否
+   读 q/k/v 的 bias 由这个字段决定，写错时报的错是"unexpected key"（文件里多了
+   三组偏置），很容易被误判成"导出多写了东西"。`max_position_embeddings` 默认
+   32768（Qwen2.5 官方值），**不取** `spec.seq`——`seq` 是建图的静态长度，写成
+   它会让导出的模型在外部只能生成 128 个 token。给了自定义 config 时这两项仍与
+   张量交叉校验，冲突直接报错。
+
+**LoRA 两条路径**：`llama_hf_tensors(..., lora=...)` 在导出副本上合并、`store`
+不动；`merge_lora_inplace` 原地合并并**清零 `lora_b`**，重复调用幂等（不清零的话
+"合并→再合并"会把增量加两次，而两次调用之间没有任何可观测差别）。原地写是为了
+让优化器持有的数组对象继续有效。
+
+**V100 真机验收**（`/root/models/Qwen2.5-0.5B`，24 层、896 维、15.2 万词表）：
+
+| 检查 | 结果 |
+|---|---|
+| 原文件张量 | 290 个，无 `lm_head.weight`（官方 tied） |
+| 导出张量 | 290 个，名字集合与原文件**完全一致**（缺失 0 / 多出 0） |
+| 与原文件逐位对拍 | 290 个全等（原文件 bf16 → f32 是无损展宽，导出写 f32） |
+| `transformers` 加载 | `missing` / `unexpected` / `mismatched` 全空 |
+| 参数量 | 494,032,768（tied，比独立词表少 1.36 亿） |
+| HF `state_dict` 对拍 | 0 个问题（全部按转置表还原） |
+| logits 对拍 | 最大绝对差 8.96e-5、平均 7.43e-6，参考量级 20.5（相对 ~4.4e-6） |
+| 目录内容 | `config.json`、`model.safetensors`（1884.6 MiB）、3 个 tokenizer 文件 |
+
+logits 一侧是 AetherFlow CUDA 后端（cuBLAS f32），一侧是 HF 的 CPU 前向，差在
+1e-5 量级且与量级无关地均匀分布，说明两套实现算的是同一个模型，而不是某一层
+"看起来差不多"。
+
+**验收用例**（`tests/test_hf_export.py`，18 项）：11 种 dtype 与 0 维/空张量的写读
+往返、头部 8 字节对齐与偏移连续、大端归一、坏输入拒绝且不留文件、覆盖写；
+`store → HF → 新 store` 逐位还原、转置布局、tied 三种分支（自动判定 / 强制 /
+往返）、缺参数报错；LoRA 副本合并不改 store、`B=0` 时与基座逐位相同、原地合并的
+幂等性；`config.json` 字段、`max_position_embeddings` 不取 `seq`、tied 文件与
+config 一致、自定义 config 冲突报错、tokenizer 白名单复制。
+
