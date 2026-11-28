@@ -418,5 +418,64 @@ class TestFrameworkCompare(unittest.TestCase):
                         np.testing.assert_array_equal(feed[key], original[key])
 
 
+class TestLMTrainCompare(unittest.TestCase):
+    """0.5B 训练对照的 CPU 小配置：数值必须与 torch 一致，参数不能共享存储。"""
+
+    def _setup(self):
+        import torch
+
+        from aetherflow.models import LlamaSpec
+        from benchmarks import lm_train_compare as bench
+
+        spec = LlamaSpec(
+            vocab_size=64, d_model=32, num_layers=2, num_heads=4,
+            num_kv_heads=2, d_ff=64, seq=8, batch=2,
+        )
+        graph, store = bench._graph(spec)
+        batch = bench._batch(spec, seed=1)
+        params = bench._torch_params(store, torch, "cpu")
+        tables = bench._torch_tables(spec, torch, "cpu")
+        return bench, torch, spec, graph, store, batch, params, tables
+
+    def test_loss_and_gradients_match_torch(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("没有安装 torch")
+        from aetherflow import backward
+        from aetherflow.backends.reference_backend import ReferenceBackend
+
+        bench, torch, spec, graph, store, batch, params, tables = self._setup()
+        wrt = [v for v in graph.inputs if v.name in store]
+        bwd = backward(graph, wrt=wrt, active=["loss"])
+        with redirect_stdout(StringIO()):
+            # 门槛写在 _check 里：数值不一致会 SystemExit 而不是继续计时。
+            bench._check(
+                ReferenceBackend(), graph, store, bwd, [v.name for v in wrt],
+                batch, spec, torch, tables, params,
+            )
+
+    def test_torch_parameters_are_independent_copies(self):
+        bench, torch, spec, graph, store, batch, params, tables = self._setup()
+        before = {name: store[name].copy() for name in store.names}
+        with torch.no_grad():
+            for tensor in params.values():
+                tensor.add_(1.0)
+        for name in store.names:
+            np.testing.assert_array_equal(store[name], before[name])
+
+    def test_cli_runs_end_to_end_on_cpu(self):
+        from benchmarks.lm_train_compare import main
+
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = main([
+                "--preset", "tiny", "--device", "cpu", "--rounds", "1",
+                "--burst", "1", "--warmup", "0", "--seq", "8", "--batch", "2",
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("aetherflow", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
