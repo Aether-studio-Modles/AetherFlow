@@ -42,9 +42,20 @@ CUDA / HIP 两个真机后端、插件契约与一致性套件均已交付；本
 ## 3. 快速开始
 
 ```bash
-pip install -e .            # 只依赖 numpy；CUDA 需要 cupy，前端需要 torch
-python demo_transformer_block.py
+pip install aetherflow-ai              # 运行期只依赖 numpy；导入名仍是 aetherflow
+pip install "aetherflow-ai[cuda]"      # 需要 NVIDIA 后端时（cupy）
+pip install "aetherflow-ai[frontend]"  # 需要 torch.export 前端时
 ```
+
+分发名与导入名不同：PyPI 上的 `aetherflow` 已被另一个无关项目占用，本项目发布为
+`aetherflow-ai`，`import aetherflow` 不变。从源码开发用 `pip install -e .`，
+再跑 `python demo_transformer_block.py`。
+
+首次用到某个算子时会现场编译内核（NVRTC / hipRTC），产物按「源码 + 编译选项 +
+架构 + 工具链版本」落盘到 `~/.cache/aetherflow/kernels`（Windows 在
+`%LOCALAPPDATA%\aetherflow\kernels`），之后的进程直接命中缓存；目录可用
+`AETHERFLOW_KERNEL_CACHE_DIR` 改写，`AETHERFLOW_KERNEL_CACHE=0` 关闭。缓存只负责
+加速，损坏或不可写时自动退回现场编译。
 
 ```python
 import numpy as np

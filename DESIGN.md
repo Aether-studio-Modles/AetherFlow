@@ -23391,3 +23391,62 @@ token 的 `uint16` 是 2 GB，多进程各拷一份先炸主机内存。这一�
 ETA / JSONL / 参数校验，以及与 `Trainer.run` 的对接。全量 **3725 / 464 跳过 OK**
 （较上一基线 +34），ruff 通过。
 
+### 5.368　首次体验：编译产物落盘缓存，与一个能装上的分发
+
+前一步之前，每次进程启动都要把用到的内核重新编译一遍：NVRTC / hipRTC 编一个中等
+复杂度的内核是几十到几百毫秒，而训练脚本动辄几十个内核，**第二次启动和第一次一样慢**。
+这一步补两件事：让编译结果跨进程复用，以及让别人 `pip install` 得到同一个东西。
+
+**缓存键**（`backends/kernel_cache.py`）。`kernel_cache_key(*parts)` 是 sha256，
+每段前 8 字节小端长度——直接拼接会让 `("ab", "c")` 与 `("a", "bc")` 撞成同一个键，
+这种碰撞不会报错，只会让一个内核被另一个的产物顶上。CUDA 侧的材料是源码、编译
+选项 `-std=c++11`、**当前设备**的 `compute_capability` 与 NVRTC 版本；HIP 侧是源码、
+内核名、架构与 `hipRuntimeGetVersion`。架构与工具链版本必须进键：cubin 是 SASS，
+换一张卡或换一版驱动后指令集可能不再兼容，复用等于把"另一个编译器的输出"塞给本机。
+
+**落盘格式**。`<dir>/<key[:2]>/<key>.kbin`，内容是 `AFKC\x01` + 32 字节摘要 + 产物。
+读的时候校验 magic 与 `sha256(magic + 产物)`，任何不符都当作未命中——缓存是加速器，
+不是数据源，损坏时**唯一正确的行为是重新编译**，而不是抛错或返回半截 buffer。写用
+`mkstemp` + `os.replace` 原子替换：并发进程写同一个键时，读者要么看到旧文件、要么
+看到完整的新文件，不会读到写了一半的 cubin。
+
+**失效与上限**。目录默认在 `~/.cache/aetherflow/kernels`（Windows 用 `LOCALAPPDATA`），
+可用 `AETHERFLOW_KERNEL_CACHE_DIR` 改写；`AETHERFLOW_KERNEL_CACHE=0/false/no/off`
+关闭，非法取值直接 `ValueError` 并回显原值（拼错的开关静默变成"关"会让人以为缓存坏了）。
+总量上限 256 MiB，每 64 次写触发一次按 mtime 最旧优先的裁剪——内核产物只有几十 KB，
+这个阈值下正常项目一辈子碰不到上限，但反复改内核源码的实验会。
+
+**没做的两件事**。不做跨进程锁：同一个键的产物是确定性的，两个进程同时编译同一份
+源码得到的字节相同，`os.replace` 让谁后写谁赢，结果仍是正确的。不做跨机器共享：
+键里已经绑了架构与工具链版本，共享目录能让它"看起来能用"，但驱动升级后的
+SASS 兼容性不是我们能判定的事，不如让每台机器用自己的缓存。
+
+**CUDA 的加载路径也跟着换了**。原来 `cp.RawModule(code=...)` 内部自己调 NVRTC，
+没有机会在中间落盘；现在显式走 `cp.cuda.compiler.compile_using_nvrtc(source,
+options=..., arch=arch)` 拿字节，再 `cp.cuda.function.Module().load(blob)`——后者就是
+`cuModuleLoadData`，和 `RawModule` 是同一条路，只是把"编译"与"加载"拆开。源码里所有
+函数都是 `extern "C"`，因此产物里的符号是裸名，`get_function(func)` 不受影响。
+HIP 侧产物是 ELF code object，直接按 bytes 存取，`rtc.Rtc().compile` 之外没有改动。
+
+**分发名**。PyPI 上的 `aetherflow` 已被另一个无关项目占用（`aicodedao/aetherflow`
+0.0.14），而导入名已经写进全部文档与示例。取舍很直接：改导入名会让几十处
+`import aetherflow` 失效，改分发名只影响一行 `pip install`。因此 `pyproject.toml` 的
+`name` 是 `aetherflow-ai`，包目录仍是 `aetherflow`；`pip install aetherflow-ai` 之后
+`import aetherflow`。元数据同时升级到 PEP 639（`license = "Apache-2.0"` +
+`license-files`，要求 setuptools ≥ 77），旧写法在 2027 年后会直接构建失败。
+
+**sdist 与 wheel 的边界**。`MANIFEST.in` 只影响 sdist：带 `LICENSE`、`README`、
+`DESIGN`、`REMIND`、`tests/`、`benchmarks/`、`examples/`，因为源码分发的含义是
+"拿到源码就能自己验证"；wheel 由 `packages.find` 决定，只含 `aetherflow/` 与许可文件。
+实测 sdist 346 个文件、wheel 175 个文件，`global-exclude *.py[cod]` 之后没有解释器缓存。
+
+**验收**。`tests/test_kernel_cache.py` 29 项：键的长度前缀防碰撞与四段材料敏感性、
+往返与两级目录、未命中、截断 / 坏 magic / 坏摘要一律退回未命中、空产物与非 bytes
+拒绝、目录不可写时静默放弃、`get_or_compile` 命中不调 `build`、禁用时每次编译且不落盘、
+裁剪的最旧优先与未超限 no-op、8 种环境变量取值与默认目录布局。全量 **3754 / 464 跳过
+OK**（较上一基线 +29），ruff 通过。打包侧：`python -m build` 成功，干净 venv 分别安装
+wheel 与 sdist 后从 `site-packages` 导入、跑通 add 图与 `LlamaSpec` 构造。CUDA / HIP 的
+缓存命中**尚未在真机上复验**（本机无 GPU、无 cupy），落盘层与后端接入点由离线测试
+与上游源码核对覆盖，真机验收留到下一次 V100 会话。
+
+

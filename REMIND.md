@@ -59,9 +59,16 @@
   续训存档在配置或并行度变化时拒绝而不是错位续跑；`TrainingMonitor` 用 0 起全局
   步号回调，输出 EMA / 步耗时 / token 吞吐 / ETA 并逐条 append JSONL。
   34 个用例（假时钟断言算出来的吞吐与 EMA，不等真时间）。
-- **测试基线**：本地 3725 / 464 跳过、V100 3683 / 81 跳过，均 OK；WSL HIP
-  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE、18 个 HF 导出与 34 个数据
-  管道用例未在 HIP 上复跑；ruff 通过。
+- **内核编译缓存与分发**（5.368）：NVRTC / hipRTC 的产物按「源码 + 编译选项 +
+  架构 + 工具链版本」落盘（`~/.cache/aetherflow/kernels`，`AETHERFLOW_KERNEL_CACHE`
+  开关、`AETHERFLOW_KERNEL_CACHE_DIR` 改目录），第二次启动不再编译；文件带
+  magic + sha256 自校验、`os.replace` 原子写、256 MiB 按 mtime 裁剪，损坏或不可写
+  一律退回现场编译。CUDA 侧改为显式 `compile_using_nvrtc` + `Module.load`
+  （即 `cuModuleLoadData`）。29 个用例。PyPI 分发名是 **`aetherflow-ai`**
+  （`aetherflow` 已被无关项目占用），`import aetherflow` 不变；
+  `python -m build` 产出的 sdist / wheel 已在干净 venv 里装过并跑通冒烟。
+- **测试基线**：本地 3754 / 464 跳过 OK（新增 29 个缓存用例）；V100 3683 / 81 跳过
+  是上一轮数字，WSL HIP 3659 / 468 跳过更早，本轮改动均未在真机上复跑；ruff 通过。
 
 ### 已知限制
 
@@ -73,6 +80,10 @@
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。
+- 内核缓存的命中路径只在离线测试里验证过；本机无 GPU / 无 cupy，真机上"第二次
+  进程启动不再调 NVRTC / hipRTC、数值不变"尚未复验。
+- PyPI 分发名是 `aetherflow-ai`（`aetherflow` 被无关项目占用）；发布前需在 PyPI
+  为该分发名配置 trusted publisher，否则 `v*` tag 的 `publish` 作业会被拒绝。
 
 ---
 
@@ -1388,6 +1399,31 @@ Trainer 5 步设备态与主机态 loss 完全相同、参数差 0.0。
 **未做**：CUDA / HIP 侧没有注册 `adam_update`（cupy 模块是第三方的，不能
 直接挂函数；要吃得做一层模块代理，收益与风险不划算）。天数内核在
 `aetherflow_iluvatar/iluvatar_af/runtime.py`，签名与上面一致。
+
+---
+
+## 内核缓存与分发名（5.368，2026-11-28）
+
+**cupy 接口事实**（照上游源码核实，别再猜）：
+
+- `cupy.cuda.__init__` 顶层导入了 `compiler` / `function` / `nvrtc`，所以
+  `cp.cuda.compiler.compile_using_nvrtc`、`cp.cuda.function.Module`、
+  `cp.cuda.nvrtc.getVersion()` 都能直接用，不必额外 import 子模块。
+- `Device().compute_capability` 返回**字符串**（`"70"`），不是 `(7, 0)`；
+  解包成两个变量会 `ValueError`。
+- `compile_using_nvrtc(source, options=(), arch=None)` 返回 `(bytes, mapping)`，
+  `arch` 传字符串；`Module().load(blob)` 走 `cuModuleLoadData`，与
+  `RawModule(code=...)` 是同一条路，只是编译与加载被拆开。
+- `nvrtc.getVersion()` 返回 `(major, minor)`。
+
+**PyPI**：`aetherflow` 已被无关项目 `aicodedao/aetherflow`（0.0.14）占用，
+分发名改为 `aetherflow-ai`，导入名不变。发 `v*` tag 之前要先在 PyPI 上为
+这个分发名配置 trusted publisher，否则 OIDC 发布会被拒。
+
+**打包坑**：`license = { text = "Apache-2.0" }` 已弃用，要 PEP 639 的
+`license = "Apache-2.0"` + `license-files`（setuptools ≥ 77）；`MANIFEST.in`
+只影响 sdist，wheel 的内容完全由 `packages.find` 决定；sdist 2.4 MB 里
+`DESIGN.md`（1.7 MB）是主要体积来源。
 
 ---
 
