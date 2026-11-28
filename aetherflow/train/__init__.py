@@ -20,6 +20,13 @@
 from .amp import GradScaler
 from .checkpoint import TrainingSnapshot, load_checkpoint, save_checkpoint
 from .data import DataLoader
+from .dataset import (
+    PackedTokenDataset,
+    WorkerShard,
+    iter_packed_blocks,
+    open_token_stream,
+    write_packed_stream,
+)
 from .distributed import (
     UniqueIdServer,
     env_local_rank,
@@ -35,6 +42,7 @@ from .loss import l2_penalty, mean, mse, softmax_cross_entropy
 from .lm import lm_batch
 from .loop import Trainer, TrainingState
 
+from .monitor import TrainingMonitor
 from .optim import SGD, Adam, Optimizer
 from .parallel import (
     CollectiveSupport,
@@ -116,6 +124,12 @@ __all__ = [
     "save_checkpoint",
     "load_checkpoint",
     "DataLoader",
+    "open_token_stream",
+    "iter_packed_blocks",
+    "write_packed_stream",
+    "PackedTokenDataset",
+    "WorkerShard",
+    "TrainingMonitor",
     "GradScaler",
     "UniqueIdServer",
     "fetch_unique_id",
