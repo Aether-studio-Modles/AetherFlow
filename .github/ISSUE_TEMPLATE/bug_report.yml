@@ -1,0 +1,86 @@
+name: 缺陷报告
+description: 某个图 / 模型 / 后端的行为与文档不一致，或直接报错
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看 [QUICKSTART.md 第 7 节](https://github.com/Aether-studio-Modles/AetherFlow/blob/main/QUICKSTART.md)
+        的排错表：装错分发名、缺 cupy、torch 版本越界都会表现为"看起来很怪的报错"。
+
+        本项目**不做静默降级**，所以 `UnsupportedFeature` / `UnsupportedTorchVersion`
+        这类拒绝通常不是 bug，而是能力表外。请先把它贴在第 4 项里。
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 你预期发生什么，依据是哪份文档的哪一节。
+      placeholder: 按 DESIGN.md 5.xxx，应该……
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际发生了什么；有报错的话贴完整栈（不要截断首行）。
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 最小复现
+      description: 尽量缩到一个图或一个模型定义。外部数据请说明形状与 dtype，而不是贴整个文件。
+      render: python
+      placeholder: |
+        import numpy as np
+        from aetherflow import Graph, f32
+        g = Graph("repro")
+        x = g.input("x", f32[2, 3])
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: capabilities
+    attributes:
+      label: 后端与能力声明
+      description: 请贴下面命令的输出。
+      render: text
+      placeholder: |
+        python -c "from aetherflow import get_backend; b = get_backend(); print(type(b).__name__); print(b.capabilities)"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: OS / Python / 后端与版本 / GPU 型号与驱动 / cupy 或 ROCm / 仓库 commit。
+      placeholder: Windows 11, Python 3.14.0, cuda, V100-SXM2-32GB, 驱动 550.54, cupy 14.2.0, commit 4ba7714
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息
+      description: 是否曾经正常？换了什么（机器 / 版本 / world_size / 数据）之后开始出现？
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 issue，没有找到同样的问题
+          required: true
+        - label: 我贴的是完整报错栈，而不是"报错了"三个字
+          required: true
+        - label: 这不是安全漏洞（安全漏洞请走私下渠道）
+          required: true

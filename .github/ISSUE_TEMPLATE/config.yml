@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 十分钟跑通 / 排错表
+    url: https://github.com/Aether-studio-Modles/AetherFlow/blob/main/QUICKSTART.md
+    about: 安装、后端选择、首次运行慢、UnsupportedTorchVersion 等问题先看这里。
+  - name: 设计规范与实验记录
+    url: https://github.com/Aether-studio-Modles/AetherFlow/blob/main/DESIGN.md
+    about: 每个结论背后的"为什么"和拒绝理由都在这里，按编号搜索。
+  - name: 基准数字与口径
+    url: https://github.com/Aether-studio-Modles/AetherFlow/blob/main/BENCHMARKS.md
+    about: 端到端 / 设备侧 / 纯算三种口径，以及各数字的复现命令。
