@@ -257,6 +257,41 @@ class _ElementwiseMixin:
         kernel((grid,), (block,), (x, gate, out, np.int64(n)))
         return out
 
+    def _op_rope(self, node, args, attrs):
+        """``x (..., T, D) * cos + rotate_half(x) * sin``，cos/sin 是 (T, D)。
+
+        一个内核替代 slice/concat/neg/mul/add 五个：中间值从四份
+        ``(B,H,T,D)`` 降到零。指针不展开 stride，内核里按扁平下标反推
+        ``(t, d)``——两端都要求 x 连续，非连续输入在调用前已由执行器整理。
+        """
+        cp = self.cp
+        x, cos, sin = args
+        steps, width = int(x.shape[-2]), int(x.shape[-1])
+        out = cp.empty_like(x)
+        n = int(x.size)
+        if n == 0:
+            return out
+        kernel = self._kernel(
+            ("rope", self._kind(x)),
+            lambda: self.codegen.render(self.codegen.rope_source(), x.dtype),
+            "rope",
+        )
+        block, grid = self._grid("rope", n)
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                cos,
+                sin,
+                out,
+                np.int64(n),
+                np.int32(steps),
+                np.int32(width),
+            ),
+        )
+        return out
+
     def _op_exp(self, node, args, attrs):
         return self._unary("exp", args)
 

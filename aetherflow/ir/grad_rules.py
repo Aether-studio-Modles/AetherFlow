@@ -290,6 +290,36 @@ def _silu(ctx):
     return (b.add_node("mul", [dx, gate]), b.add_node("mul", [g, b.add_node("silu", [x])]))
 
 
+def _rotate_half(b, v):
+    """``cat(-v2, v1)``：把最后一维的前后两半配对旋转（与 HF 的 rotate_half 一致）。"""
+    half = v.type.shape[-1] // 2
+    lo = b.add_node("slice", [v], {"dim": -1, "start": 0, "stop": half})
+    hi = b.add_node("slice", [v], {"dim": -1, "start": half, "stop": 2 * half})
+    return b.add_node("concat", [b.add_node("neg", [hi]), lo], {"axis": -1})
+
+
+@vjp("rope")
+def _rope(ctx):
+    """``y = x*cos + rot(x)*sin`` 的梯度。
+
+    旋转是"置换 + 取负"，它正交且 ``rot∘rot = -I``，所以转置就是负的它自己：
+    ``rot^T(y) = -rot(y)``。于是 ``dL/dx = g*cos + rot^T(g*sin)`` 只需要一次
+    分片拼接，不必引入新的反向算子。cos/sin 的形状是 ``(T, D)``，梯度沿被
+    广播的 (B, H) 求和回去——这里用 ``sum_to``，与 ``mul`` 的广播反向同一口径。
+    """
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    cos, sin = ctx.input(1), ctx.input(2)
+    gs = b.add_node("mul", [g, sin])
+    # rot^T(gs) = -rot(gs)：先取负再旋转，与"旋转后取负"等价。
+    dx = b.add_node(
+        "add", [b.add_node("mul", [g, cos]), _rotate_half(b, b.add_node("neg", [gs]))]
+    )
+    rx = _rotate_half(b, x)
+    dcos = sum_to(b, b.add_node("mul", [g, x]), cos.type.shape)
+    dsin = sum_to(b, b.add_node("mul", [g, rx]), sin.type.shape)
+    return (dx, dcos, dsin)
+
+
 @vjp("gelu")
 def _gelu(ctx):
     """tanh 近似的导数。

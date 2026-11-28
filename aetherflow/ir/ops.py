@@ -776,6 +776,55 @@ for _name, _ref, _doc in (
     register(Op(name=_name, infer=_elementwise_unary_infer, reference=_ref, doc=_doc))
 
 
+def _infer_rope(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    """``x (..., T, D)`` 与两张 ``(T, D)`` 表；``D`` 必须是偶数。
+
+    只接受"表恰好是 x 最后两维"这一种形态：更宽的广播（逐 head 不同的频率、
+    按 batch 变的表）在内核里要再拆一层索引，而真实模型都是每层共用一张表。
+    形状收窄换来的是内核里一次除法就能定位 ``(t, d)``。
+    """
+    if len(inputs) != 3:
+        raise ValueError(f"rope 需要 (x, cos, sin) 三个输入，得到 {len(inputs)}")
+    x, cos, sin = inputs
+    if len(x.shape) < 2:
+        raise ValueError(f"rope 的 x 至少要有 2 维，得到形状 {x.shape}")
+    if x.shape[-1] % 2:
+        raise ValueError(f"rope 的最后一维必须为偶数，得到 {x.shape[-1]}")
+    if cos.shape != sin.shape:
+        raise TypeError(f"rope 的 cos 与 sin 必须同形状，得到 {cos.shape} 与 {sin.shape}")
+    if cos.shape != x.shape[-2:]:
+        raise TypeError(
+            f"rope 的 cos/sin 必须恰好是 x 的最后两维 {x.shape[-2:]}，"
+            f"得到 {cos.shape}"
+        )
+    if cos.dtype != x.dtype or sin.dtype != x.dtype:
+        raise TypeError(
+            f"rope 的 cos/sin 必须与 x 同 dtype，得到 {x.dtype} / {cos.dtype} / {sin.dtype}"
+        )
+    return TensorType(x.dtype, x.shape)
+
+
+def _rope_ref(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    x, cos, sin = args
+    half = x.shape[-1] // 2
+    # rotate_half：把 head_dim 的前后两半配对（与 HF 一致，不是相邻两维）。
+    rotated = np.concatenate([-x[..., half:], x[..., :half]], axis=-1)
+    return (x * cos + rotated * sin).astype(x.dtype, copy=False)
+
+
+register(
+    Op(
+        name="rope",
+        infer=_infer_rope,
+        reference=_rope_ref,
+        doc="旋转位置编码：x*cos + rotate_half(x)*sin，cos/sin 是 (T, D) 的位置表。"
+        "rotate_half 取 head_dim 的前后两半配对（x2 取负、x1 平移），与 HF 的 "
+        "rotate_half 一致。融合成单个算子是为了不在设备上物化 rot(x) 与三次 "
+        "逐元素中间值：语义本身完整可验，不是某一架构的层胶水",
+    )
+)
+
+
 def _ref_step(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     threshold = float(attrs.get("threshold", 0.0))
     return (args[0] > threshold).astype(args[0].dtype)

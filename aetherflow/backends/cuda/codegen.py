@@ -70,6 +70,7 @@ from ...lower.kernels import (
     reduce_axis_tiled,
     rmsnorm_last,
     roll,
+    rope_apply,
     repeat_interleave,
     scan_linear,
     softmax_axis,
@@ -811,6 +812,34 @@ extern "C" __global__ void silu_gate(const %T%* __restrict__ x,
     for (; i < n; i += stride) {
         float xv = %LD%(x[i]);
         out[i] = %ST%(xv / (1.f + expf(-xv)) * %LD%(gate[i]));
+    }
+}
+"""
+)
+
+# RoPE：x*cos + rotate_half(x)*sin。cos/sin 是每层共用的 (T, D) 位置表，
+# x 视为 (..., T, D) 的连续缓冲；配对元素在同一 (b, h, t) 行内，前一半
+# 看后一半取负、后一半看前一半，所以只需要 d 与 t 两个下标。
+ROPE_SRC = (
+    PRELUDE
+    + r"""
+extern "C" __global__ void rope(const %T%* __restrict__ x,
+                                const %T%* __restrict__ cos,
+                                const %T%* __restrict__ sin,
+                                %T%* __restrict__ out,
+                                long long n, int T, int D) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        int d = i % D;
+        long long rest = i / D;
+        int t = rest % T;
+        int half = D / 2;
+        long long row = i - d;
+        int pos = t * D + d;
+        long long src = d < half ? row + (d + half) : row + (d - half);
+        float sign = d < half ? -1.f : 1.f;
+        out[i] = %ST%(%LD%(x[i]) * %LD%(cos[pos]) + (sign * %LD%(x[src])) * %LD%(sin[pos]));
     }
 }
 """
@@ -2446,6 +2475,16 @@ def silu_gate_source() -> Kernel:
 def silu_gate_template() -> str:
     """手写模板——对照物，不参与生产。"""
     return SILU_GATE_SRC
+
+
+def rope_source() -> Kernel:
+    """旋转位置编码的 L2 描述（生产路径）。"""
+    return rope_apply()
+
+
+def rope_template() -> str:
+    """手写模板——对照物，不参与生产。"""
+    return ROPE_SRC
 
 
 def batch_norm_source() -> Kernel:

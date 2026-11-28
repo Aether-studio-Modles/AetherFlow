@@ -86,6 +86,7 @@ GPU_OPS: FrozenSet[str] = frozenset(
         "ceil",
         "constant",
         "broadcast_to",
+        "rope",
         "logical_and",
         "logical_or",
         "logical_not",

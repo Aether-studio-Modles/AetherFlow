@@ -2029,6 +2029,32 @@ def _transformer_block():
     return build
 
 
+def _rope():
+    """融合 RoPE：一个节点替代 rotate_half + 两次乘加 + 一次加法。
+
+    表形状钉死为 ``x.shape[-2:]``（每个位置一份 D 维 cos/sin），与 LLaMA 的
+    ``(T, D)`` 表一致；同时表达"不接受 per-head 广播表"这一约束。
+    """
+
+    def build(rng):
+        steps, width = 5, 8
+        g = Graph("rope")
+        x = g.input("x", f32[2, 3, steps, width])
+        cos = g.input("cos", f32[steps, width])
+        sin = g.input("sin", f32[steps, width])
+        g.output(g.rope(x, cos, sin), "y")
+        # 用真实的角度构造表：频率按 dim 指数衰减，避免随机表掩盖旋转语义
+        freq = 1.0 / (10000.0 ** (np.arange(width, dtype=np.float64) / width))
+        angle = np.arange(steps, dtype=np.float64)[:, None] * freq[None, :]
+        return g, {
+            "x": _f32(rng, (2, 3, steps, width)),
+            "cos": np.cos(angle).astype(np.float32),
+            "sin": np.sin(angle).astype(np.float32),
+        }
+
+    return build
+
+
 def default_cases() -> List[Case]:
     """固定图集。每个算子至少一个用例，另含"后端边界"用例。
 
@@ -2323,6 +2349,8 @@ def default_cases() -> List[Case]:
               note="融合注意力：一个节点代替缩放+softmax+第二个 matmul，中间分数矩阵不进图"),
         _case("attention_masked", _attention(with_mask=True),
               note="加性 mask 走第 4 个输入；分块内核必须与物化实现逐位一致"),
+        _case("rope_heads", _rope(),
+              note="融合 RoPE：旋转配对发生在 head_dim 内，一张 (T,D) 表供所有 head 共用"),
         _case("layernorm_last", _layernorm()),
         _case("layernorm_axis0", _layernorm(axes=(0,), norm=(5, 1)),
               note="非最后维归一化：先置换到 [keep..., norm...] 再走同一个内核"),

@@ -26,6 +26,7 @@ from .elementwise import (
     ew_broadcast,
     ew_where_same as ew_where_same,
     ew_where_bcast as ew_where_bcast,
+    rope_apply,
     UNARY_EXPR as UNARY_EXPR,
 )
 from .reduce import (
@@ -216,6 +217,7 @@ __all__ = [
     "layernorm_residual_last",
     "rmsnorm_last",
     "silu_gate",
+    "rope_apply",
     "batch_norm",
     "batch_norm_stats",
     "concat_copy",

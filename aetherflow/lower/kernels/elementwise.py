@@ -604,3 +604,73 @@ def ew_broadcast(kind: str, *, compare: bool = False) -> Kernel:
             ),
         ),
     )
+
+
+def rope_apply() -> Kernel:
+    """旋转位置编码：``out = x*cos + rotate_half(x)*sin``，一个内核算完。
+
+    ``x`` 是 ``(..., T, D)`` 的连续缓冲，``cos/sin`` 是每层共用的 ``(T, D)``
+    位置表。扁平下标反推坐标：``d = i % D``、``t = (i / D) % T``，配对元素
+    与它同在 ``(b, h, t)`` 这一行里——前一半 ``d < D/2`` 取 ``d + D/2`` 并
+    取负，后一半取 ``d - D/2``。这样不必展开多维 stride，也不必按 head 建
+    多个内核；分片拼接、取负、乘加、再相加这些本来要 5 个内核、物化 4 份
+    ``(B,H,T,D)`` 中间值的步骤被压成一次读写。
+
+    索引用 64 位：``i / D`` 在十亿级元素上会越过 32 位；``d``、``t`` 与
+    ``t*D+d`` 都是小量，留在 32 位足够。
+    """
+    i = Var("i")
+    # ``d`` / ``t`` 只在 ``Let`` 的名字里出现，不必在 Python 侧持有；
+    # ``half`` / ``row`` 被后面的表达式重复引用，用同一个 ``Var`` 免得写错名字。
+    half = Var("half")
+    row = Var("row")
+    pos = Var("pos")
+    src = Var("src")
+    sign = Var("sign")
+    cos_v = Load("cos", pos)
+    sin_v = Load("sin", pos)
+    return Kernel(
+        name="rope",
+        params=(
+            Tensor("x"),
+            Tensor("cos"),
+            Tensor("sin"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "n"),
+            Scalar("int", "T"),
+            Scalar("int", "D"),
+        ),
+        body=grid_stride(
+            Var("n"),
+            Let("int", "d", Bin("%", i, Var("D"))),
+            Let("long long", "rest", Bin("/", i, Var("D"))),
+            Let("int", "t", Bin("%", Var("rest"), Var("T"))),
+            Let("int", "half", Bin("/", Var("D"), Num("2"))),
+            Let("long long", "row", Bin("-", i, Var("d"))),
+            Let("int", "pos", Bin("+", Bin("*", Var("t"), Var("D")), Var("d"))),
+            Let(
+                "long long",
+                "src",
+                Cond(
+                    Bin("<", Var("d"), half),
+                    Bin("+", row, Paren(Bin("+", Var("d"), half))),
+                    Bin("+", row, Paren(Bin("-", Var("d"), half))),
+                ),
+            ),
+            Let(
+                "float",
+                "sign",
+                Cond(Bin("<", Var("d"), half), Num("-1.f"), Num("1.f")),
+            ),
+            Store(
+                "out",
+                i,
+                Bin(
+                    "+",
+                    Bin("*", Load("x", i), cos_v),
+                    Bin("*", Paren(Bin("*", sign, Load("x", src))), sin_v),
+                ),
+            ),
+        ),
+    )
+

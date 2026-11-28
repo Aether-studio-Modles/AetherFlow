@@ -477,12 +477,14 @@ def _rope_tables(g: Graph, spec: LlamaSpec) -> Tuple[Value, Value]:
 
 
 def _rope(g: Graph, x: Value, cos: Value, sin: Value, spec: LlamaSpec) -> Value:
-    """HF ``apply_rotary_pos_emb``：前后两半配对旋转。"""
-    half = spec.head_dim // 2
-    first = g.slice(x, dim=-1, start=0, stop=half)
-    second = g.slice(x, dim=-1, start=half, stop=spec.head_dim)
-    rotated = g.concat(g.neg(second), first, axis=-1)
-    return g.add(g.mul(x, cos), g.mul(rotated, sin))
+    """HF ``apply_rotary_pos_emb``：前后两半配对旋转，交给融合算子。
+
+    从前是 ``slice ×2 + concat + neg + mul ×2 + add``，设备端要物化
+    ``rot(x)``、``x*cos``、``rot(x)*sin`` 三份 ``(B,H,T,D)``；``rope`` 把
+    它们收进一个内核（语义与原式逐字相同，见 ``ir.ops`` 的 reference）。
+    """
+    del spec  # 形状检查在 rope 的 infer 里做，不再需要在这里拆 half
+    return g.rope(x, cos, sin)
 
 
 def _repeat_kv(g: Graph, x: Value, spec: LlamaSpec) -> Value:

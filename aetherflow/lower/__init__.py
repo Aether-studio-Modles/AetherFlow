@@ -102,6 +102,7 @@ from .kernels import (
     scan_linear_chunk_sum_backward,
     scan_linear_last,
     silu_gate,
+    rope_apply,
     softmax_last,
 )
 
@@ -167,6 +168,7 @@ __all__ = [
     "layernorm_residual_last",
     "rmsnorm_last",
     "silu_gate",
+    "rope_apply",
     "batch_norm",
     "batch_norm_stats",
     "concat_copy",

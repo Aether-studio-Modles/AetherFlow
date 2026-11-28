@@ -548,6 +548,7 @@ class DeviceBackend(
         r.register("logsumexp", self._op_logsumexp)
         r.register("tril", self._op_tril)
         r.register("clamp", self._op_clamp)
+        r.register("rope", self._op_rope)
         r.register("mod", self._op_mod)
         r.register("sparse_linear", self._op_sparse_linear)
         r.register("sparse_linear_weight_grad", self._op_sparse_linear_weight_grad)
