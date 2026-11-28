@@ -102,6 +102,28 @@ tiny 200 步 loss 5.44 → 2.88，`--save` 存档可接 SFT）、`examples/llm/f
 回答段 loss 3.60 → 0.40；再挂 rank8、q/v 的 LoRA（0.09% 可训练）20 步，
 回答段 3.47 → 1.03，291 个基座参数一位都没动（DESIGN 5.359 / 5.360 / 5.361）。
 
+### 训练数据与监控
+
+token 流留在文件里，训练时按块 mmap 读取；多篇文档用 eos 拼接后按 `seq + 1` 切块，
+不产生 padding（DESIGN 5.367）：
+
+```python
+from aetherflow.train import PackedTokenDataset, TrainingMonitor, open_token_stream
+
+tokens = open_token_stream("corpus.u16")            # 也读 .npy；裸 .bin 必须显式 dtype
+dataset = PackedTokenDataset(tokens, seq=128, batch=4,
+                             vocab_size=151936, shuffle=True, seed=0)
+monitor = TrainingMonitor(tokens_per_step=4 * 128, total_steps=1000,
+                          log_every=10, path="train.jsonl")
+losses = trainer.run(dataset, epochs=1, on_step=monitor)   # 每 10 步一行
+```
+
+离线打包走 `write_packed_stream("corpus.u16", documents, seq=128, eos_id=151643)`
+（临时文件 + `os.replace` 原子替换；dtype 装不下最大 token 时报错，不回绕）。
+续训把 `dataset.state_dict()` 与权重一起存，换配置或换并行度恢复会被拒绝。
+DDP 下每个 rank 用 `dataset.shard(rank, world_size)`：同一轮的批号互不重叠、
+并集恰好是整轮。洗牌按 `seed + epoch` 重新置换，中途恢复逐位续上。
+
 ### 装外部权重
 
 ```python
@@ -217,6 +239,7 @@ OK（上一次的数字，本轮新增的 8 个 RoPE 与 18 个 HF 导出用例�
 | 算子 | IR 里 125 个算子；CUDA 承接 124 个（`fft` / `rfft` 走 cuFFT），HIP 承接 122 个（不含 FFT，本轮未复测）。其余里：`linear_i8` / `linear_i8_group` 由反量化与 GEMM 组合、`fake_quantize_i8` 由量化与反量化组合、`fake_quantize_i8_lsq` 前向同源、反向为 LSQ，剩下走自研内核；W8A8 的 `linear_i8a8` / `linear_i8a8_zp` 是 int8 读入、int32 累加的专用内核，5.309 / 5.323，后者的 bias 已融进 epilogue，5.329；QAT 假量化见 5.311，LSQ 见 5.312。非对称零点的四个算子都有设备内核：`quantize_i8_zp` / `dequantize_i8_zp`（5.322）与融合线性层 `linear_i8_zp`（反量化 + GEMM 组合）/ `linear_i8a8_zp`（5.323）；逐组反量化的 2 个 `*_group*` 算子已有设备内核（5.321），`linear_i8_group` 由它们与 GEMM 组合（5.329）；fp8 的逐组反量化 `dequantize_fp8_group` 有专用设备内核，`linear_fp8_group` 由它与 GEMM 组合，`linear_fp8a8_packed` 是两端 1 字节的专用内核（5.342）；4 bit（AWQ / GPTQ 形态）的 `pack_int4` / `unpack_int4` 是逐元素位操作，`dequantize_u4_group` 有专用内核、`linear_u4_group` 由它与 GEMM 组合（5.343）；bool 是完整的一等类型：比较 / `logical_and` / `logical_or` / `logical_not` / `where` / `cast` 双向（5.330）、`reduce_all` / `reduce_any`（5.341），`reduce_sum(bool)` 显式拒绝（计数请先 `cast` 到 f32）；5.349 补了 `sort` / `argmin` / `cumprod` / `flip` / `roll` / `logsumexp` 六个，除 `sort` 外都有设备内核（`argmin` 输出 i32、并列取首个；`logsumexp` 在 f32 里稳定化求值），`sort` 设备端刻意不承接——排序需要 bitonic 或库内核，不写 O(n²) 凑合实现；5.350 再补 `atan2` / `remainder` / `repeat_interleave`（`remainder` 是 floor 语义，设备侧走自加的 `af_rem`——`fmodf` 截断会导致异号时符号错；`repeat_interleave` 复用扁平搬运，反向是 reshape + 归约），5.351 补 `interpolate`：只做 4D NCHW 的 `nearest` / `bilinear`，坐标走整数分子/分母（不与浮点 scale 的边界抖动纠缠），`align_corners` 两种口径在构图期展开成两套内核，反向用 atomicAdd 累加（缩小与重复采样都会让多个输出格命中同一输入格），f16 / bf16 走同一套读写 helper；`bicubic` / 三线性 / `antialias` / `scale_factor` 构图期显式拒绝；`fft` / `rfft` 支持 `axes` 属性做多维变换（1–3 个末尾连续轴，`axes=None` 即原一维语义，5.354）；`sparse_linear` 的 cuSPARSE 可选路径承接 f16 / f32 值与 i32 索引（默认仍是自研核，5.355）；5.357 补 `sin` / `cos` 一元算子，让 RoPE 的位置表由 IR 自己算（不再把整张表当常量喂进来、把图按 seq_len 绑死），参考语义走 `_ieee_math`（`sin(inf)` 按 IEEE 返回 NaN 且宿主不打警告），设备端 `sinf` / `cosf`，反向只组合已有算子；5.365 再把 `rotate_half` 的 7 个节点（`slice`×2 + `concat` + `neg` + `mul`×2 + `add`）合成单个 `rope(x, cos, sin)`：内核按扁平下标配对、`cos` / `sin` 必须恰好等于 `x.shape[-2:]`，单层 `(1,14,128,64)` 的静态中间值 1.31 → 0.44 MiB；同一节里 `masked_lm_loss_indexed` 支持按 T 分块算 logsumexp（`chunk_steps`，V=151936 时静态峰值减半，损失逐位不变）；参考后端承接全部 |
 | 精度 | f32 全覆盖；f16 覆盖除 i8 语义算子（`quantize_*` / `dequantize_*` / `linear_i8*` / `fake_quantize_*`）与整数 `mod` 之外的设备端算子，它们的数据类型由语义决定；attention 为混合精度：存储半精度、累加 float）；**bf16** 覆盖逐元素 / 搬运 / 归约 / softmax / layernorm / matmul（32 个，`backends/cuda/backend.py` 的 `BF16_OPS`），设备侧是**真 16 位存储**——`uint16` 位模式，存取是纯位操作（不依赖 sm_80 的 `cvt`），GEMM 走 cuBLAS `CUDA_R_16BF`（A800 2048³ 实测 90.5 TFLOPS，f32 的 6.6×）；卷积 / 池化 / scan / sparse 的 bf16 尚未验证，明确拒绝；f64 / 复数部分承接；weight-only int8 权重（计算仍在 f32，见下） |
 | 自动微分 | 73 条 VJP 规则，反向图是可序列化、可执行的普通图；二阶导、激活重算、反向图裁剪 |
+| 训练数据 | `open_token_stream` 把 `.npy` 与裸二进制（`.u8` / `.u16` / `.u32` / `.i32`，`.bin` 必须显式 dtype）映射成 memmap，半截 token 与浮点 dtype 显式拒绝；`iter_packed_blocks` / `write_packed_stream` 按 `seq + 1` 跨文档拼接（eos 分隔、carry 不丢 token、尾部丢弃或 pad 补齐、dtype 装不下时报错而不回绕）；`PackedTokenDataset` 的洗牌按 `seed + epoch` 可复现、逐批校验词表上界与 int32 扁平下标溢出、`state_dict` 续训逐位接上；`WorkerShard` 按步长切分（批号不重叠、并集完整，换并行度拒绝旧存档）；`TrainingMonitor` 打印 EMA / 吞吐 / ETA 并逐条写 JSONL（DESIGN 5.367） |
 | 控制流 | `Conditional` / `WhileLoop` 表达为子图关系（每次判定回主机）；`DeviceWhileLoop` / `DeviceConditional` 把条件、分支各捕获一次、状态与输出常驻显存，但每次判定仍要读一次谓词（无 device-side 真分支，且实测不比宿主路径快，见 DESIGN 5.245 / 5.277）；循环级 IR（`LoopIR` / `LoopSplit`，5.332）：单图体的条件 + 体规范形态、循环不变量外提、JSON 往返，嵌套区域仍走 `WhileLoop`；推理解码循环接不进这套形态——判定在主机采样之后（5.278），但 decode 的**状态**可以常驻（5.279） |
 | 多卡 | 设备枚举 / 切换、跨卡拷贝、NCCL / RCCL 设备侧集合通信绑定（AllReduce / AllGather / ReduceScatter / Broadcast）、数据并行（5.331 起库可加载时**默认设备侧归约**：单进程多卡自动 `ncclCommInitAll`、每进程一卡自动 `ncclCommInitRank`；库缺失或显式 `collective="host"` 才经主机中转）、ZeRO-1/2/3 分片、GPipe / 1F1B 流水、张量并行（列 / 行并行 + attention 头切分，仅前向） |
 | 推理 | 固定块预填充、跨请求图缓存与权重驻留、前缀缓存、批量解码、**设备态解码**（`LMRunner(device_state=True)` / `ServingEngine(device_state=True)`：decode 状态常驻显存、每步只取回 logits，DESIGN 5.279～5.281；空闲 A800 24 层 81.2 → 8.2 ms/token，连续批处理 cap=8 时 66.1 → 491.6 tok/s）、束搜索、连续批处理、分块预填充（`ServingEngine(chunked_prefill=True)`：长 prompt 拆到多个解码步推进，已就绪的请求照常出 token，5.344）、采样面（top-p / 重复惩罚）、分页 KV cache + 增量注意力解码（含换出 / 换入、LRU 调度与共享前缀 `fork` / 写时复制：`PagedCacheManager` / `PagedDecodeScheduler`）、分页 KV 上的贪心生成闭环与自动前缀缓存（`PagedGenerator`：token 进 token 出，5.310 / 5.335）、落盘 / 跨进程前缀缓存（`DiskPrefixCache`，5.337/5.339）、贪心投机解码、OpenAI 兼容 HTTP 接口（`aetherflow.serve`：`/v1/completions`、`/v1/chat/completions`、SSE 流式） |

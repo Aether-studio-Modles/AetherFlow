@@ -52,9 +52,16 @@
   logits 最大绝对差 8.96e-5（相对 ~4.4e-6）。tied 按 `lm_head == embed.T` 数值判定，
   `attention_bias` 取 `spec.qkv_bias`；`lora=` 在导出副本上合并、不动参数容器，
   `merge_lora_inplace` 原地合并并把 `lora_b` 清零（重复调用幂等）。
-- **测试基线**：本地 3691 / 464 跳过、V100 3683 / 81 跳过，均 OK；WSL HIP
-  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE 与 18 个 HF 导出用例
-  未在 HIP 上复跑；ruff 通过。
+- **数据管道与训练日志**（5.367）：`open_token_stream` 只映射不读整份（`.npy` 用
+  `mmap_mode="r"`，裸二进制按后缀定 dtype，`.bin` 必须显式指定）；打包按 `seq + 1`
+  跨文档拼接，eos 插在文档之间，尾部不足一块时可选丢弃或 pad 补齐；
+  `PackedTokenDataset` 切块后仍是 memmap 视图，洗牌按 `seed + epoch` 重新置换，
+  续训存档在配置或并行度变化时拒绝而不是错位续跑；`TrainingMonitor` 用 0 起全局
+  步号回调，输出 EMA / 步耗时 / token 吞吐 / ETA 并逐条 append JSONL。
+  34 个用例（假时钟断言算出来的吞吐与 EMA，不等真时间）。
+- **测试基线**：本地 3725 / 464 跳过、V100 3683 / 81 跳过，均 OK；WSL HIP
+  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE、18 个 HF 导出与 34 个数据
+  管道用例未在 HIP 上复跑；ruff 通过。
 
 ### 已知限制
 

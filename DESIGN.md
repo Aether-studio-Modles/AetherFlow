@@ -23319,3 +23319,75 @@ logits 一侧是 AetherFlow CUDA 后端（cuBLAS f32），一侧是 HF 的 CPU �
 幂等性；`config.json` 字段、`max_position_embeddings` 不取 `seq`、tied 文件与
 config 一致、自定义 config 冲突报错、tokenizer 白名单复制。
 
+### 5.367　数据管道：mmap 上的打包 token 流、按步长分片与训练日志回调
+
+`DataLoader`（`train/data.py`）假设数据已经全在内存里：它持有的是一组 ndarray，
+每个 worker 自己一份。验证用的小语料还能凑合，换成 0.5B 规模就是错的——10 亿
+token 的 `uint16` 是 2 GB，多进程各拷一份先炸主机内存。这一步补上数据侧四件事，
+判据都是"不静默出错"。
+
+**mmap 读 token 流**（`open_token_stream`）。`.npy` 走
+`np.load(path, mmap_mode="r")`；裸二进制按后缀推 dtype（`.u8` / `.u16` / `.u32` /
+`.i32`，HF datasets 的常见形态），**`.bin` 必须显式 `dtype=`**——同一个后缀既
+可能是 uint16 也可能是 int32，猜错不会报错，只会在训练时把高频词当成稀有 id。
+文件字节数不是 itemsize 整数倍时直接拒绝：末尾那半截 token 读出来是垃圾，而
+"能读"会让这类错误一路走到 loss 曲线里。
+
+**packing**（`iter_packed_blocks` / `write_packed_stream`）。多篇文档先用 eos
+拼成一条 token 流，再按 `seq + 1` 切块：块的第 t 位预测第 t+1 位，块与块之间
+没有 padding。padding 位的 loss 通常被 mask 掉，等于每一步白算一截算力；而 eos
+让"上一篇结束了"成为模型可见的信号，不是把两段无关文本硬接起来。生成器只缓冲
+不到一块（`carry < seq+1`），一篇文档再长也不会整篇进内存；产出的块是副本，
+文档源复用缓冲不会让已经交出去的块变形。尾部不足一块时默认丢弃，给 `pad_id`
+才补满。离线入口 `write_packed_stream` 先写同目录临时文件再 `os.replace`，
+超出 dtype 上界的 token 当场报错而不是静默回绕成另一个 id。
+
+**可续训的块数据集**（`PackedTokenDataset`）。产出与 `examples/llm/pretrain.py`
+的 `_batch` 完全同构的三个数组：`tokens (B, seq)`、`targets (B, seq)`（扁平下标
+`(b*seq + t)*V + y`）、`mask (B, seq)`，可以直接喂给
+`masked_lm_loss_indexed` 与 `Trainer.run`。几条硬约束：
+
+- **切块只做一次 reshape**：memmap 的 `reshape` 是视图，每批只把
+  `B * (seq+1)` 个 token 读进内存；测试断言 `_blocks` 仍是 `np.memmap`，
+  而不是"读起来像 memmap"的拷贝。
+- **构造期就拒绝不可能的训练**：`B*T*V` 超过 int32 直接报错（扁平下标会静默
+  回绕成另一个 `(b, t)`，与 `lm_batch` 同一条理由）；token 不够一块、`pad_id`
+  不在词表里、`drop_last=False` 却没给 `pad_id`，都在构造时报。
+- **每批再查一次 token 值域**：越界时给出具体是 tokens 还是 targets、以及实际
+  范围。整份扫描会破坏 mmap 的初衷，逐批检查是廉价的折中。
+- **洗牌 / 续训**：每轮用 `seed + epoch` 生成独立置换；`state_dict()` 记轮次与
+  **已产出批数**，恢复后从下一批接上；配置（seed / batch / seq / 块数 / 是否
+  洗牌）不一致就拒绝——同一个游标指向另一批样本，静默恢复等于悄悄换了数据
+  顺序，这种错在 loss 曲线上看不出来。
+
+**多 worker 分片**（`WorkerShard`）。分配规则是
+`range(worker_index, num_batches, num_workers)`：同一轮所有 worker 共用
+`seed + epoch` 的同一份置换再按步长切，因此互不重叠、并集恰好是整轮（尾批不会
+漏）。续训位置按"本 worker 已产出的批数"记，`num_workers` / `worker_index`
+也进存档：换并行度后同一份游标指向不同数据，校验时直接拒绝。
+
+**没有做进程池预取**：训练侧的多 worker 在这里就是 DDP 的 rank；再叠一层进程池，
+要么用 pickle 把每批大块拷一遍（正好抵消 mmap 的收益），要么上共享内存 + 新的
+生命周期管理。0.5B 一步 226 ms，数据侧只是从 memmap 取几个块，瓶颈不在这里。
+写清楚不做，比给一个"看起来并行"的实现更有用。
+
+**训练日志回调**（`TrainingMonitor`）。`Trainer.run(on_step=...)` 的签名就是
+`(step, loss)`，监控只把观测变成一条人读日志 + 一行机读 JSON：
+
+- 损失取 `beta=0.9` 的 EMA（`beta=0` 即原始值），换批边界的抖动不会让曲线
+  忽高忽低；同时记 best。
+- 吞吐只在调用方给了 `tokens_per_step` 时才打印。按 `batch_size` 猜 token 数
+  会得到一个错的数字，比没有更糟；区间为 0 秒时干脆不显示，而不是打印
+  `1e13 tok/s` 这种由 `max(interval, 1e-12)` 造出来的噪声。
+- ETA 只在给了 `total_steps` 时输出，按本次运行的平均每步墙钟推算。
+- JSONL 逐条追加并 flush，进程被 kill 时最多丢最后一条；`clock` 可注入，
+  测试用假时钟断言数值，不真的等待。
+
+**验收**（`tests/test_train_data.py`，34 项）：npy / 裸二进制的 dtype 与半截
+字节拒绝、打包的 eos 与跨文档 carry、流式的惰性（拿到第一块时只读过第一篇
+文档）、补齐与丢弃、写文件往返与越界拒绝、`tokens/targets/mask` 的手算对拍、
+尾部丢弃、洗牌逐轮可复现、中途存档恢复后剩余批逐位相同、配置不一致拒绝且不改
+状态、memmap 视图、分片不重叠且并集完整、换并行度拒绝续训、监控的 EMA / 吞吐 /
+ETA / JSONL / 参数校验，以及与 `Trainer.run` 的对接。全量 **3725 / 464 跳过 OK**
+（较上一基线 +34），ruff 通过。
+
