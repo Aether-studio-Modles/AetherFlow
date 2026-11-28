@@ -23445,8 +23445,13 @@ HIP 侧产物是 ELF code object，直接按 bytes 存取，`rtc.Rtc().compile` 
 拒绝、目录不可写时静默放弃、`get_or_compile` 命中不调 `build`、禁用时每次编译且不落盘、
 裁剪的最旧优先与未超限 no-op、8 种环境变量取值与默认目录布局。全量 **3754 / 464 跳过
 OK**（较上一基线 +29），ruff 通过。打包侧：`python -m build` 成功，干净 venv 分别安装
-wheel 与 sdist 后从 `site-packages` 导入、跑通 add 图与 `LlamaSpec` 构造。CUDA / HIP 的
-缓存命中**尚未在真机上复验**（本机无 GPU、无 cupy），落盘层与后端接入点由离线测试
-与上游源码核对覆盖，真机验收留到下一次 V100 会话。
+wheel 与 sdist 后从 `site-packages` 导入、跑通 add 图与 `LlamaSpec` 构造。
+
+**真机验收**（V100，cupy 14.2.0）。同一张图（`matmul` → `silu` → `softmax` /
+`reduce_sum`）在两个独立进程里各跑一次，缓存目录先清空：第一次 0.472 s，第二次
+0.213 s。第二次启动前把 `cp.cuda.compiler.compile_using_nvrtc` 换成直接抛
+`AssertionError` 的替身——**仍然跑通**，说明编译确实没再发生；两次的输出**逐位相同**
+（`max abs = 0`）。命中的是 3 个内核的落盘产物（silu / softmax / reduce_sum，共 40 KB）。
+HIP 侧走的是同一套 `KernelCache`，但本机无 AMD 设备，未在真机上复验。
 
 

@@ -64,7 +64,9 @@
   开关、`AETHERFLOW_KERNEL_CACHE_DIR` 改目录），第二次启动不再编译；文件带
   magic + sha256 自校验、`os.replace` 原子写、256 MiB 按 mtime 裁剪，损坏或不可写
   一律退回现场编译。CUDA 侧改为显式 `compile_using_nvrtc` + `Module.load`
-  （即 `cuModuleLoadData`）。29 个用例。PyPI 分发名是 **`aetherflow-ai`**
+  （即 `cuModuleLoadData`）。29 个用例。V100 实测：同一张图两个进程，清空缓存后
+  0.472 s → 0.213 s；第二次把 `compile_using_nvrtc` 换成抛异常的替身仍跑通，
+  输出逐位相同（3 个内核、40 KB）。PyPI 分发名是 **`aetherflow-ai`**
   （`aetherflow` 已被无关项目占用），`import aetherflow` 不变；
   `python -m build` 产出的 sdist / wheel 已在干净 venv 里装过并跑通冒烟。
 - **测试基线**：本地 3754 / 464 跳过 OK（新增 29 个缓存用例）；V100 3683 / 81 跳过
@@ -80,8 +82,8 @@
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。
-- 内核缓存的命中路径只在离线测试里验证过；本机无 GPU / 无 cupy，真机上"第二次
-  进程启动不再调 NVRTC / hipRTC、数值不变"尚未复验。
+- 内核缓存在 V100 上验证过 CUDA 侧（命中不调 NVRTC、输出逐位相同）；HIP 侧走同一
+  套代码，但没有 AMD 机器，未在真机上复验。
 - PyPI 分发名是 `aetherflow-ai`（`aetherflow` 被无关项目占用）；发布前需在 PyPI
   为该分发名配置 trusted publisher，否则 `v*` tag 的 `publish` 作业会被拒绝。
 
