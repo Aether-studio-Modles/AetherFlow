@@ -120,6 +120,9 @@
 - 没有真正的 3D 并行：DP × PP 只验证了"两副本各跑流水 + 参数平均"的语义，
   TP × PP 只验证了前向；TP 无反向、PP 每段独占一卡、DP 与 TP 的分片名字空间
   未对齐。组合训练请按 `test_parallel_3d.py` 的边界使用，别指望 `Parallel3D`。
+- **不做 context parallel（5.373）**：缺 all-to-all / send-recv、IR 里的跨卡
+  online softmax 累积状态、以及反向环与通信重叠；"只切块不跨卡"不降显存峰值。
+  长上下文目前靠 RoPE 缩放 + 分块 fused attention + 梯度检查点。
 - tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
   494M（不影响前向与训练，后续可合并）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。

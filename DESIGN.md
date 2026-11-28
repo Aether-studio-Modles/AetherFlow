@@ -23723,4 +23723,49 @@ world=1 时逐位等于 dense。这条说明 TP 的切分可以**放进**一段�
 数组"这类实现错误）；TP 段 + dense 段与两段 dense 一致；TP world=1 逐位等于
 dense。全量 **3800 / 464 跳过 OK**（较上一基线 +4），ruff 通过。
 
+### 5.373　为什么不做 context parallel
+
+context parallel（CP）指沿**序列维**把一条样本切到多张卡上做注意力：Ulysses
+用 all-to-all 把 head 维与 seq 维互换后各卡算一段，Ring Attention 把 KV 块沿
+环传递、每张卡只持有本地 Q 块，用 online softmax 增量合并。它能训练的序列长度
+随卡数线性增长，但前置条件与本框架现有的三块基础设施都不匹配，所以这一轮明确
+不做，而不是做一个"能跑但不对"的版本。
+
+**缺的三样东西。**
+
+1. **通信原语**。现有集合通信只有 AllReduce / AllGather / ReduceScatter /
+   Broadcast，语义都是"整张量、全局同步"。Ulysses 要 all-to-all（按 head 与
+   seq 重排），Ring Attention 要 send / recv 的 P2P 流水（把 KV 块交给下一张
+   卡、同时从上一张卡收）。没有这两者，CP 的第一步就落不下地。
+2. **IR 里的跨卡归约状态**。单卡的 `fused_attention` 是分块 online softmax：
+   `running max` / `running sum` / `rescale` 全在内核寄存器里，对 IR 不可见。
+   CP 要求把这些状态**暴露到图上**——每处理一个 KV 块，都要用它修正本地的
+   部分结果，最后跨卡合并。要么给 attention 算子加"分块累积"的输入输出，
+   要么用 loop IR 表达"本地 Q × 环上 KV 块"的循环；两者都是 IR 语义扩展，
+   不是加一个后端内核能解决的。
+3. **反向与调度**。Ring Attention 的反向要沿环反向传 `dK` / `dV`，并对重算的
+   KV 块再做一次合并；它的收益又依赖"通信与计算重叠"（一边算本地块一边收
+   KV），而本框架的并行都是**单进程串行**——前向与反向的"并发"只是交换顺序
+   （见 5.190 的 1F1B 说明），没有线程或流去重叠 P2P。
+
+**为什么不做"只切块、不跨卡"的版本。** 把一条序列切成若干块在单卡上顺序跑
+attention，数值上没问题，但显存峰值不降：`(S, T)` 分数矩阵仍是整块，只是分
+几次算。真正的 CP 收益来自"每张卡只存本地 Q，KV 块流过去就丢"，这必须有
+P2P 与块级生命周期管理；做一个"看起来像 CP"的切块循环，只会让用户以为序列
+长度不再受显存限制。
+
+**现在能做什么。** 长上下文在这一层靠三件事：RoPE 缩放解决位置外推（5.370，
+yarn / llama3 / linear / dynamic 四种，与 HF 对拍）；`fused_attention` 的分块
+online softmax 不物化 `S × T` 分数矩阵；梯度检查点把激活换成重算。三者叠加
+能在单卡上把可用序列拉长一个量级，跨卡的序列切分留给将来。
+
+**如果要做，顺序是。** ① 后端补 all-to-all 与 send / recv，进 conformance，
+先与主机端参考实现逐位对拍；② 把 online softmax 的 `running max` / `running
+sum` / `rescale` 写成 IR 上的显式状态（或 loop IR 的循环携带量），在**单卡**
+上验证"分块累积 == 整段 attention"；③ 再接 CP 调度与反向环，用两张卡的
+小模型与单卡整段对拍。缺任何一步，CP 都只是把序列切开的错误实现。
+
+**验收。** 本轮没有代码改动：这一节只记录"不做"的理由与将来要补的能力。
+全量仍是 **3800 / 464 跳过 OK**。
+
 

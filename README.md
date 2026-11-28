@@ -103,6 +103,8 @@ RNN（RNN / LSTM / GRU）、多层 Transformer、Mamba block（`scan_linear`）�
 （LIF + 替代梯度 + 稀疏事件）、**Llama / Qwen2 系 decoder-only LLM**
 （`build_llama` + `LlamaSpec`，含 GQA、RoPE、qkv bias，以及 linear / dynamic /
 yarn / llama3 四种长上下文 RoPE 缩放与 HF 导出写回，DESIGN 5.370；
+**不做 context parallel**——缺 all-to-all / P2P、IR 里的跨卡 online softmax
+累积状态与反向环，理由与将来路线见 5.373；
 `LlamaSpec.qwen2_5_0_5b()`
 是 Qwen2.5-0.5B 的官方超参，参数名与 HF `state_dict` 同名，DESIGN 5.358）。
 
