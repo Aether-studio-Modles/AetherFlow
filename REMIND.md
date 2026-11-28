@@ -30,7 +30,12 @@
 - **跨卡一致性表**（5.362）：`run_conformance` 在参考 / CUDA / HIP 三后端各跑一遍
   （192 / 189 / 182 executed，0 failed）；顺带修掉 HIP 上 `topk` axis0 的
   `DeviceArray.transpose` 缺失。
-- **测试基线**：本地 3644 / 464 跳过、V100 3621 / 81 跳过、WSL HIP 3644 / 468
+- **真实 HF 词表**（5.363）：`BpeTokenizer.from_pretrained("Qwen2.5-0.5B/")` 直接读
+  `tokenizer.json` 与 `tokenizer_config.json`（eos / pad / `chat_template`）；
+  `Sequence[Split, ByteLevel]` 的预分词按白名单映射到参数化扫描器（GPT-2 /
+  Qwen2 / Llama-3 三条谱系），与 transformers 逐 id 对拍 36 条文本 0 差异；
+  `apply_chat_template` 只渲染 ChatML，其它 Jinja 模板显式拒绝。
+- **测试基线**：本地 3659 / 464 跳过、V100 3636 / 81 跳过、WSL HIP 3659 / 468
   跳过，均 OK；ruff 通过。
 
 ### 已知限制
@@ -493,9 +498,11 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   扁平 `(b*T+t)*V+y`。tiny 20 步回答段 5.93 → 2.82；`--init` 接
   `pretrain.py --save` 的存档；真实 Qwen2.5-0.5B（630.2M、V100、seq128 /
   batch1 / lr2e-5）20 步回答段 3.60 → 0.40（同一批），全段 5.71 → 3.97，
-  前 5 步 3.72 → 后 5 步 1.05（DESIGN 5.360）。Qwen 的 tokenizer 用 `Split`
+  前 5 步 3.72 → 后 5 步 1.05（DESIGN 5.360）。当时 Qwen 的 tokenizer 用 `Split`
   预分词、`BpeTokenizer` 明确拒绝，所以真实词表走 `--data-json` 交预编码
-  样本（`{"ids": [...], "answer_start": n}`）。
+  样本（`{"ids": [...], "answer_start": n}`）；5.363 起 `Split` 已支持，
+  `BpeTokenizer.from_pretrained` 可直接读 Qwen2.5 的 tokenizer.json，
+  `--data-json` 保留为长语料预编码入口。
 - 阶段 4（完成）：LoRA——`LoraSpec` / `lora_param_shapes` / `build_llama(lora=...)`
   在 target 投影上加 `(x@A@B)*alpha/rank`；冻结靠 `Trainer(trainable=...)` 把
   反向 `wrt` 与梯度字典收窄到 adapter，优化器只持 adapter（`prepare_step` 的
@@ -514,8 +521,14 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   `self.cp.transpose(out_perm, inv)`（DESIGN 5.362）。`_FakeDevices` 的分片 /
   合并用例显式 `collective="host"`：`collective_support` 只看库是否可加载，
   WSL 单卡上有 RCCL 会被默认拉到设备侧、真去 `ncclCommInitAll` 而失败。
-  全量测试：本地 3644 / 464 跳过、V100 3621 / 81 跳过、WSL HIP 3644 / 468
+  全量测试：本地 3659 / 464 跳过、V100 3636 / 81 跳过、WSL HIP 3659 / 468
   跳过，均 OK；ruff 通过。
+- 阶段 6（进行中）：对比主流训练框架的补缺，按 P0 → P1 → P2 逐项提交。
+  P0-1 真实 HF 词表（DESIGN 5.363）已完成；排队：P0-2 训练吞吐对标、
+  P0-3 融合算子（chunked cross-entropy / fused RMSNorm+residual / fused
+  RoPE / 梯度检查点）、P0-4 HF 导出（`save_pretrained` 基座 + LoRA 合并回
+  基座）、P0-5 数据管道与监控、P0-6 首次体验（内核 AOT 缓存 + PyPI）、
+  P0-7 弹性容错；之后 P1 开源名气材料与 P2 长期项。
 - 注意：`seq` 静态（无 `arange`），换长度要重建图；图内不做权重转置。
 - `lm_head` 与 `embed_tokens` 当前各占一份（tied 只在加载时填两份），所以 0.5B
   结构实测 630.2M 参数；训练期合并两份梯度尚未做。

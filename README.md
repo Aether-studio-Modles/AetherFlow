@@ -77,7 +77,8 @@ from aetherflow.serve import OpenAIService, serve
 推理服务：`serve(OpenAIService(ServingEngine(backend, params, spec, capacity=4)))`
 即得到 OpenAI 兼容的 `/v1/completions` / `/v1/chat/completions`（含 SSE 流式）；
 分词与模板默认取 `ByteTokenizer` / `ChatTemplate`，也可注入
-`BpeTokenizer.from_file("tokenizer.json")`（BPE 谱系）、
+`BpeTokenizer.from_pretrained("Qwen2.5-0.5B/")`（读 `tokenizer_config` 的
+eos / pad 与 `chat_template`，Qwen2.5 的 `Split` 预分词已支持）、
 `WordPieceTokenizer.from_file("vocab.txt")`（BERT 系）或
 `UnigramTokenizer.from_file("tokenizer.json")`（T5 系）与外部权重对齐词表。
 `api_key="sk-..."` 打开 Bearer 认证（`/healthz` 免认证），
@@ -136,9 +137,11 @@ Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K；IQ / TQ 系与 v1 头显式拒�
 ```python
 from aetherflow.models import BpeTokenizer, UnigramTokenizer, WordPieceTokenizer
 
-tok = BpeTokenizer.from_file("tokenizer.json")   # eos / pad 从 added token 推断，也可显式传
+# eos / pad / chat_template 取自 tokenizer_config.json（也接受 {"content": ...} 写法）
+tok = BpeTokenizer.from_pretrained("Qwen2.5-0.5B/")
 ids = tok.encode("你好，world")
 assert tok.decode(ids) == "你好，world"
+prompt = tok.apply_chat_template([("user", "你好")])   # ChatML，末尾补 assistant 前缀
 spec = tok.spec(d_model=768, steps=8)            # 与这份词表对齐的 LMSpec
 
 bert = WordPieceTokenizer.from_file("vocab.txt")  # BERT 系：行号即 id，eos 从 [SEP] 推断
@@ -148,13 +151,18 @@ t5 = UnigramTokenizer.from_file("tokenizer.json")  # T5 系：Viterbi + Metaspac
 assert t5.decode(t5.encode("hello world")) == "hello world"
 ```
 
-`BpeTokenizer` 只支持 ByteLevel BPE 谱系；`WordPieceTokenizer` 承接 BERT 系的
-`vocab.txt`（也可读 `tokenizer.json` 里 `model.type == "WordPiece"` 的形态）；
-`UnigramTokenizer` 承接 `model.type == "Unigram"`（Viterbi 切分、`byte_fallback`、
-`Metaspace` 预分词与 SentencePiece 的 `precompiled_charsmap`）。
-Llama-3 的 `Split` 预分词、SentencePiece 的 `.model` 二进制与其他自定义组件都会
-显式报错——忽略它们的切分规则等于换一份分词器，产出的 id 每个都合法但不是训练时
-那串（DESIGN 5.314 / 5.345 / 5.347）。
+`BpeTokenizer` 承接 ByteLevel BPE 谱系，以及 `Sequence[Split, ByteLevel]` 的形态
+（Qwen2 / Qwen2.5 与 Llama-3 的 `tokenizer.json`）：`Split.pattern` 按白名单映射到
+参数化扫描器（任意非换行前缀、数字逐片或 1～3 位、缩略语大小写、标点后吞换行），
+表外的 pattern 显式报错并回显原文。`post_processor` 只接受 ByteLevel，会插
+BOS / EOS 的 `TemplateProcessing` 与 `added token` 的 `single_word` 显式拒绝；
+`apply_chat_template` 只渲染 ChatML，其它 Jinja 模板显式拒绝。`WordPieceTokenizer`
+承接 BERT 系的 `vocab.txt`（也可读 `tokenizer.json` 里 `model.type == "WordPiece"`
+的形态）；`UnigramTokenizer` 承接 `model.type == "Unigram"`（Viterbi 切分、
+`byte_fallback`、`Metaspace` 预分词与 SentencePiece 的 `precompiled_charsmap`）。
+SentencePiece 的 `.model` 二进制与其他自定义组件都会显式报错——忽略它们的切分
+规则等于换一份分词器，产出的 id 每个都合法但不是训练时那串
+（DESIGN 5.314 / 5.345 / 5.347 / 5.363）。
 
 ### 自检
 
@@ -165,8 +173,8 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3644 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
-V100 真机 3621 个用例 / 81 跳过 / OK、WSL HIP（RX 7650 GRE）3644 个用例 / 468 跳过 / OK
+当前基线：**3659 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
+V100 真机 3636 个用例 / 81 跳过 / OK、WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 / OK
 （差值都是只在本地跳过的设备端测试）。
 
 跨卡一致性（`run_conformance`，192 个用例 / 124 个算子）：

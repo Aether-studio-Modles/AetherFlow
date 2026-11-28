@@ -1,4 +1,4 @@
-﻿# AetherFlow 设计与现状
+# AetherFlow 设计与现状
 
 > 状态：M0（语义 IR + 参考执行 + 优化框架）、M1（torch.export 导入）、M2 第一版（CUDA 后端）、
 > M3（设备驻留 / 首条融合 / 运行期计划 / 内存规划）、M4（IR 版本化、后端一致性套件、
@@ -23069,35 +23069,53 @@ CUDA 的 3 条 refused 是 `sort` 两个方向与 f64 的 `relu`；HIP 的 10 �
 FFT 的 7 条（没有 rocFFT 绑定）。全量测试：本地 3644 / 464 跳过、V100
 3621 / 81 跳过、WSL HIP 3644 / 468 跳过，均 OK。
 
+### 5.363 HF tokenizer.json 的 Split 预分词：不翻译正则，只认三条谱系
 
+**问题**：`BpeTokenizer` 自 5.314 起只接受 `pre_tokenizer` 为 null、ByteLevel 或
+ByteLevel 的 Sequence。Qwen2.5 的 `tokenizer.json` 把切分规则写在
+`Sequence[Split(pattern=Regex), ByteLevel(use_regex=false)]` 里，于是
+`from_file("tokenizer.json")` 直接拒绝——真实词表只能绕道 `--data-json`，
+"能载入权重、却不能用它自己的分词器"。
 
+**为什么不能近似**：`Split.pattern` 就是 HF 训练时的切分边界。Qwen2 的 pattern
+在字母前允许任意一个非换行非字母数字字符、数字逐个成片；Llama-3 把数字按 1～3 位
+一组；GPT-2 的 `?` 只允许一个空格前缀。丢掉 pattern 后每个 id 仍然合法，但序列
+不同，loss 与采样都会偏，而且不抛异常。
 
+**为什么不用 `re`**：pattern 用的是 `\p{L}` / `\p{N}`（Unicode 属性类），Python 的
+`re` 不支持；把它们展开成字符范围等于自己维护一份 Unicode 表，解释器一升就会漂。
+这里改走"白名单 + 参数化扫描器"：
 
+| 谱系 | 字母前缀 | 数字位数 | 缩略语 | 标点后吞换行 |
+|---|---|---|---|---|
+| GPT-2 | 一个空格 | 不限（`\p{N}+`） | 区分大小写 | 否 |
+| Qwen2 / Qwen2.5 | 任意非换行非字母数字 | 1（`\p{N}`） | 忽略大小写 | 是 |
+| Llama-3 | 同上 | 1～3（`\p{N}{1,3}`） | 忽略大小写 | 是 |
 
+扫描器逐分支还原 alternation 的顺序：缩略语 → `[前缀]?\p{L}+` → `\p{N}{1,n}` →
+` ?[^\s\p{L}\p{N}]+[\r\n]*` → `\s*[\r\n]+` → `\s+(?!\S)` / `\s+`。最后两条的
+"留一个空白给下一个片段"是正则回溯的结果：`\s+(?!\S)` 贪婪吃空白后断言后面不是
+非空白，失败时回溯一个字符，于是 `"a  b"` 切成 `["a", " ", " b"]`，`" b"` 的
+空格再并入字母串；`\s*[\r\n]+` 同理只吃到最后一个换行。表外的 pattern 拒绝并
+回显原文。
 
+**同一处收紧的三件事**（都属于"不静默"）：
 
+- `post_processor` 只接受 ByteLevel。`TemplateProcessing` 会在首尾插 BOS / EOS，
+  忽略它等于 encode 少 token；要特殊 token 就在外部拼。
+- `added token` 的 `single_word=true`：本实现按原文整体匹配，会越过词边界。
+- `added token` 的 `normalized=false` 且含非 ASCII：HF 在 normalize 之前匹配，
+  本实现在之后匹配，NFC 会改变两者的等价类；纯 ASCII 不受影响，放行。
 
+**配置与模板**：新增 `from_pretrained(directory)`，从 `tokenizer_config.json` 读
+eos / pad（裸字符串与 `{"content": ...}` 两种写法）和 `chat_template`；
+`apply_chat_template` 只渲染 ChatML ——
+`<|im_start|>role\ncontent<|im_end|>\n`，末尾按 `add_generation_prompt` 补
+`<|im_start|>assistant\n`。其它 Jinja 模板显式拒绝：不完整的 Jinja 解释器会安静地
+产出与 HF 不同的 prompt，而 prompt 的每个字节都进 loss。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+**验收**：V100 上用 `transformers.AutoTokenizer` 与本地实现各跑 36 条文本，
+逐 id 比较 0 差异（英文 / 中文 / 阿拉伯语带变音符号 / 泰米尔语 / 韩日 / emoji /
+全角与阿拉伯-印度数字 / 零宽与软连字符 / NFC 组合符 / 全角空格 / `\r\n` / 制表符 /
+连续空格 / 代码缩进 / 特殊 token 相邻 / 三种引号），ChatML 渲染结果逐字节相同；
+vocab 151665、eos = pad = 151643。新增 15 条单测钉住切分、拒绝面与配置读取。
