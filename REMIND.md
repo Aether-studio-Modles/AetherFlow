@@ -28,15 +28,25 @@
   Qwen2.5-0.5B 上 rank8 / alpha16 / q、v：0.54M adapter（0.09%），回答段
   3.47 → 1.03，291 个基座参数逐位不变。adapter 存成 npz，未做合并回基座的导出。
 - **跨卡一致性表**（5.362）：`run_conformance` 在参考 / CUDA / HIP 三后端各跑一遍
-  （192 / 189 / 182 executed，0 failed）；顺带修掉 HIP 上 `topk` axis0 的
-  `DeviceArray.transpose` 缺失。
+  （193 / 190 / 182 executed，0 failed；HIP 是本轮前的数字，新增 RoPE 用例后应为
+  183）；顺带修掉 HIP 上 `topk` axis0 的 `DeviceArray.transpose` 缺失。
 - **真实 HF 词表**（5.363）：`BpeTokenizer.from_pretrained("Qwen2.5-0.5B/")` 直接读
   `tokenizer.json` 与 `tokenizer_config.json`（eos / pad / `chat_template`）；
   `Sequence[Split, ByteLevel]` 的预分词按白名单映射到参数化扫描器（GPT-2 /
   Qwen2 / Llama-3 三条谱系），与 transformers 逐 id 对拍 36 条文本 0 差异；
   `apply_chat_template` 只渲染 ChatML，其它 Jinja 模板显式拒绝。
-- **测试基线**：本地 3659 / 464 跳过、V100 3636 / 81 跳过、WSL HIP 3659 / 468
-  跳过，均 OK；ruff 通过。
+- **0.5B 一步的同机对照**（5.364）：V100 上同一份权重、同一批 token、f32，
+  Qwen2.5-0.5B（seq 128 / batch 1）一步 226.4 ms（4.42 step/s、565 tok/s），
+  torch eager 128.8 ms（7.76 step/s、994 tok/s）；损失 11.941039 两侧相对差 0，
+  抽检参数最大绝对差 ≤1.7e-9，算的是同一件事。**吞吐落后 1.76×**，差距尚未
+  逐算子分解，如实发布，不做优劣包装。
+- **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
+  logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
+  的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
+  1.31 → 0.44 MiB，`cos` / `sin` 必须恰好等于 `x.shape[-2:]`。
+- **测试基线**：本地 3673 / 464 跳过、V100 3665 / 81 跳过，均 OK；WSL HIP
+  3659 / 468 跳过是上一次的数字，本轮新增的 8 个 RoPE 用例未在 HIP 上复跑；
+  ruff 通过。
 
 ### 已知限制
 
