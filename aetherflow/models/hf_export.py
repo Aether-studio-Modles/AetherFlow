@@ -226,14 +226,19 @@ def hf_config(
     *,
     model_type: str = "qwen2",
     architectures: Optional[Sequence[str]] = None,
-    max_position_embeddings: int = 32768,
+    max_position_embeddings: Optional[int] = None,
     tie_word_embeddings: bool = False,
 ) -> Dict[str, object]:
     """从 ``LlamaSpec`` 生成 ``config.json`` 的内容。
 
-    ``max_position_embeddings`` 默认 32768（Qwen2.5 的官方值），**不取**
-    ``spec.seq``：``seq`` 是本仓库建图时的静态长度，与模型能接受的最大位置
-    无关；写成 ``seq`` 会让导出的模型在外部只能生成 128 个 token。
+    ``max_position_embeddings`` 默认取 ``spec.max_position_embeddings``，两者都
+    没给时用 32768（Qwen2.5 的官方值），**不取** ``spec.seq``：``seq`` 是本仓库
+    建图时的静态长度，与模型能接受的最大位置无关；写成 ``seq`` 会让导出的模型
+    在外部只能生成 128 个 token。
+
+    ``rope_scaling`` 由 ``spec.rope_scaling`` 生成（``None`` 时照 HF 写 null）：
+    缩放只改频率表，但**必须写进 config**，否则加载侧按原始窗口建表，导出的
+    权重在长上下文上立刻失效。
 
     ``attention_bias`` 直接取 ``spec.qkv_bias``。Qwen2 的注意力层是否带 bias
     由这个字段决定（不是按 ``model_type`` 硬编码），写错时 HF 会按"没有 bias"
@@ -247,6 +252,8 @@ def hf_config(
                 "要么改用已知类型，要么显式给 architectures"
             )
         architectures = _ARCHITECTURES[model_type]
+    if max_position_embeddings is None:
+        max_position_embeddings = spec.max_position_embeddings or 32768
     return {
         "architectures": list(architectures),
         "model_type": model_type,
@@ -260,6 +267,9 @@ def hf_config(
         "max_position_embeddings": int(max_position_embeddings),
         "rms_norm_eps": spec.norm_eps,
         "rope_theta": spec.rope_theta,
+        "rope_scaling": (
+            spec.rope_scaling.to_hf() if spec.rope_scaling is not None else None
+        ),
         "attention_bias": spec.qkv_bias,
         "attention_dropout": 0.0,
         "tie_word_embeddings": bool(tie_word_embeddings),
@@ -311,7 +321,7 @@ def save_pretrained(
     config: Optional[Mapping[str, object]] = None,
     model_type: str = "qwen2",
     architectures: Optional[Sequence[str]] = None,
-    max_position_embeddings: int = 32768,
+    max_position_embeddings: Optional[int] = None,
     tie_word_embeddings: Optional[bool] = None,
     tokenizer_dir=None,
     filename: str = "model.safetensors",

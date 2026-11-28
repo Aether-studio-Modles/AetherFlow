@@ -27,6 +27,7 @@ import numpy as np
 from aetherflow.models import (
     LlamaSpec,
     LoraSpec,
+    RopeScaling,
     hf_config,
     llama_hf_tensors,
     llama_param_shapes,
@@ -318,6 +319,31 @@ class TestSavePretrained(unittest.TestCase):
         config = hf_config(spec)
         self.assertEqual(config["max_position_embeddings"], 32768)
         self.assertNotEqual(config["max_position_embeddings"], spec.seq)
+
+    def test_rope_scaling_and_spec_window_emitted(self):
+        spec = _small(
+            max_position_embeddings=32768,
+            rope_scaling=RopeScaling(
+                "yarn", 4.0, original_max_position_embeddings=8192
+            ),
+        )
+        config = hf_config(spec)
+        self.assertEqual(config["max_position_embeddings"], 32768)
+        self.assertEqual(
+            config["rope_scaling"],
+            {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 8192,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+            },
+        )
+        self.assertEqual(
+            hf_config(spec, max_position_embeddings=4096)["max_position_embeddings"],
+            4096,
+        )
+        self.assertIsNone(hf_config(_small())["rope_scaling"])
 
     def test_tied_file_and_config_agree(self):
         spec = _small()

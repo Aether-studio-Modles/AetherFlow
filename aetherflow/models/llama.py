@@ -18,7 +18,9 @@ IR 图，而不是靠新增算子。当前覆盖的结构（Qwen2.5-0.5B 与 Lla
 - RoPE：与 HF 的 ``rotate_half`` 完全一致——把 head_dim 的**前后两半**配对
   （不是相邻两维配对）：``rot = cat(-x2, x1)``，``out = x * cos + rot * sin``；
   频率表 ``freqs = outer(position, inv_freq)``，``inv_freq = theta^(-2i/d)``，
-  ``emb = cat(freqs, freqs)``。
+  ``emb = cat(freqs, freqs)``。配 ``rope_scaling`` 时只换 ``inv_freq`` 这张表
+  （``linear`` / ``dynamic`` / ``yarn`` / ``llama3``），图结构与后端不变；
+  ``longrope`` 需要逐维的短/长因子表，显式拒绝。
 - attention：``softmax(q·k^T * scale + mask) · v``，``scale`` 默认 ``head_dim**-0.5``；
   mask 是加性偏置（见 ``causal_mask_bias``）。
 - SwiGLU：``down(silu(gate(x)) * up(x))``。
@@ -67,6 +69,7 @@ if TYPE_CHECKING:  # 只为类型注解：weights 会反过来导入本包的运
 __all__ = [
     "LlamaSpec",
     "LoraSpec",
+    "RopeScaling",
     "build_llama",
     "load_llama_weights",
     "llama_inv_freq",
@@ -74,6 +77,145 @@ __all__ = [
     "llama_param_transposes",
     "lora_param_shapes",
 ]
+
+
+_ROPE_SCALINGS: FrozenSet[str] = frozenset({"linear", "dynamic", "yarn", "llama3"})
+
+
+@dataclass(frozen=True)
+class RopeScaling:
+    """RoPE 的上下文扩展配置，对应 HF ``config.rope_scaling``。
+
+    四种类型都只改**频率表**（外加 yarn 的注意力缩放），不改图结构：表本来就是
+    主机侧算好的常量，所以它们在任意后端上都能生效，不需要新增算子。
+
+    - ``linear``：``inv_freq / factor``，等价于把位置整体压缩；
+    - ``dynamic``：长度超过原始窗口时按比例放大 base，窗口内与原表逐位相同；
+    - ``yarn``：按"每转多少圈"把维度分成外推段与插值段，在中间做线性过渡；
+    - ``llama3``：按波长把维度分成低频（除以 factor）、中频（平滑过渡）与高频
+      （不动）三段。
+
+        ``longrope`` **不做**：它给每个维度维护"短上下文 / 长上下文"两张独立因子表，
+    再按当前长度在两者之间切换——语义上已经不是一条 ``inv_freq`` 曲线。没有真实
+    权重可对拍之前不实现，比"看起来能跑"更诚实。
+
+    只保留 HF 4.46 ``modeling_rope_utils`` 真正参与计算的键。社区配置里的
+    ``truncate`` / ``mscale`` / ``mscale_all_dim`` 在该版本里不被读取，这里也不读：
+    猜一套"看起来更完整"的口径，只会让数值与 transformers 对不上。
+    """
+
+    kind: str
+    factor: float = 1.0
+    original_max_position_embeddings: Optional[int] = None
+    beta_fast: float = 32.0
+    beta_slow: float = 1.0
+    low_freq_factor: float = 1.0
+    high_freq_factor: float = 4.0
+    attention_factor: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in _ROPE_SCALINGS:
+            raise ValueError(
+                f"未知的 RoPE 缩放 {self.kind!r}；支持 {sorted(_ROPE_SCALINGS)}。"
+                "longrope 需要逐维的短/长因子表，尚未实现"
+            )
+        if isinstance(self.factor, bool) or not isinstance(self.factor, (int, float)):
+            raise TypeError(f"factor 必须是数值，得到 {self.factor!r}")
+        if self.factor <= 0:
+            raise ValueError(f"factor 必须为正，得到 {self.factor}")
+        window = self.original_max_position_embeddings
+        if window is not None and (isinstance(window, bool) or not isinstance(window, int)):
+            raise TypeError(f"original_max_position_embeddings 必须是整数，得到 {window!r}")
+        if window is not None and window <= 0:
+            raise ValueError(f"original_max_position_embeddings 必须为正，得到 {window}")
+        if self.kind == "yarn":
+            if not 0 < self.beta_slow < self.beta_fast:
+                raise ValueError(
+                    f"yarn 要求 0 < beta_slow < beta_fast，得到 "
+                    f"beta_slow={self.beta_slow} / beta_fast={self.beta_fast}"
+                )
+            if self.attention_factor is not None and self.attention_factor <= 0:
+                raise ValueError(f"attention_factor 必须为正，得到 {self.attention_factor}")
+        if self.kind == "llama3":
+            if not 0 < self.low_freq_factor < self.high_freq_factor:
+                raise ValueError(
+                    f"llama3 要求 0 < low_freq_factor < high_freq_factor，得到 "
+                    f"{self.low_freq_factor} / {self.high_freq_factor}"
+                )
+
+    @property
+    def attention_scale(self) -> float:
+        """乘到 ``cos`` / ``sin`` 上的系数，与 HF ``_compute_yarn_parameters`` 一致。
+
+        只有 yarn 不是 1：未显式给 ``attention_factor`` 时取 ``0.1 * log(factor) + 1``。
+        注意 HF 4.46 的 yarn **不读** ``mscale`` / ``mscale_all_dim``（那是社区实现与
+        更早版本的写法），所以这里也不读——两套口径同时存在时，对齐正在用的那一套。
+        """
+        if self.kind != "yarn":
+            return 1.0
+        if self.attention_factor is not None:
+            return float(self.attention_factor)
+        return float(0.1 * np.log(self.factor) + 1.0)
+
+    @classmethod
+    def from_hf(cls, config: Mapping) -> "RopeScaling":
+        """HF ``config.rope_scaling`` dict → :class:`RopeScaling`。
+
+        新版 transformers 把 ``type`` 改名成 ``rope_type``，两者都读。这里**不**
+        校验多余键：HF 的配置里会同时留着两套键，逐键白名单只会制造无意义的失败。
+        """
+        if not isinstance(config, Mapping):
+            raise TypeError(
+                f"rope_scaling 必须是 dict，得到 {type(config).__name__}；"
+                "from_hf_config 会替你把字典转成 RopeScaling"
+            )
+        kind = config.get("rope_type", config.get("type"))
+        if kind is None:
+            raise ValueError(
+                f"rope_scaling 缺少 type / rope_type：{dict(config)!r}"
+            )
+        kind = str(kind)
+        if kind == "longrope":
+            raise ValueError(
+                "longrope 需要逐维的短/长因子表，当前不支持；"
+                "改用 yarn 或 linear，或自己把配置改成这两种之一"
+            )
+        window = config.get("original_max_position_embeddings")
+        attention = config.get("attention_factor")
+        return cls(
+            kind=kind,
+            factor=float(config.get("factor", 1.0)),
+            original_max_position_embeddings=int(window) if window is not None else None,
+            beta_fast=float(config.get("beta_fast", 32.0)),
+            beta_slow=float(config.get("beta_slow", 1.0)),
+            low_freq_factor=float(config.get("low_freq_factor", 1.0)),
+            high_freq_factor=float(config.get("high_freq_factor", 4.0)),
+            attention_factor=float(attention) if attention is not None else None,
+        )
+
+    def to_hf(self) -> Dict[str, object]:
+        """写回 HF 的 ``config.rope_scaling``（:meth:`from_hf` 的逆向）。
+
+        只写该类型真正会用到的键：把 ``llama3`` 用不到的 ``beta_fast`` 也写进
+        去，会让导出的 config 看起来"支持一切"，而实际取值由另一个类型决定。
+        """
+        config: Dict[str, object] = {
+            "rope_type": self.kind,
+            "factor": float(self.factor),
+        }
+        if self.original_max_position_embeddings is not None:
+            config["original_max_position_embeddings"] = int(
+                self.original_max_position_embeddings
+            )
+        if self.kind == "yarn":
+            config["beta_fast"] = float(self.beta_fast)
+            config["beta_slow"] = float(self.beta_slow)
+            if self.attention_factor is not None:
+                config["attention_factor"] = float(self.attention_factor)
+        elif self.kind == "llama3":
+            config["low_freq_factor"] = float(self.low_freq_factor)
+            config["high_freq_factor"] = float(self.high_freq_factor)
+        return config
 
 
 @dataclass(frozen=True)
@@ -94,6 +236,8 @@ class LlamaSpec:
     batch: Dim = "B"
     norm_eps: float = 1e-6
     rope_theta: float = 1e6
+    rope_scaling: Optional[RopeScaling] = None
+    max_position_embeddings: Optional[int] = None
     qkv_bias: bool = False
     causal: bool = True
     scale: Optional[float] = None
@@ -126,6 +270,33 @@ class LlamaSpec:
             )
         if self.scale is not None and not self.scale > 0:
             raise ValueError(f"scale 必须为正，得到 {self.scale}")
+        if self.rope_scaling is not None and not isinstance(self.rope_scaling, RopeScaling):
+            raise TypeError(
+                f"rope_scaling 必须是 RopeScaling，得到 {type(self.rope_scaling).__name__}；"
+                "从 HF 配置构造请用 LlamaSpec.from_hf_config"
+            )
+        window = self.max_position_embeddings
+        if window is not None and (
+            isinstance(window, bool) or not isinstance(window, int) or window <= 0
+        ):
+            raise ValueError(f"max_position_embeddings 必须是正整数，得到 {window!r}")
+        if self.rope_scaling is not None and self.rope_scaling.kind in ("dynamic", "llama3"):
+            if self.rope_scaling.kind == "llama3":
+                if self.rope_scaling.original_max_position_embeddings is None:
+                    raise ValueError(
+                        "llama3 缩放必须给 RopeScaling(original_max_position_embeddings=...)："
+                        "HF 的 _compute_llama3_parameters 只从这个键取原始窗口，"
+                        "max_position_embeddings 在 llama3 配置里是扩展后的长度"
+                    )
+            elif (
+                self.rope_scaling.original_max_position_embeddings is None
+                and window is None
+            ):
+                raise ValueError(
+                    "dynamic 缩放需要原始训练窗口：请给 "
+                    "LlamaSpec(max_position_embeddings=...) 或 "
+                    "RopeScaling(original_max_position_embeddings=...)"
+                )
 
     @property
     def head_dim(self) -> int:
@@ -192,6 +363,16 @@ class LlamaSpec:
             batch=batch,
             norm_eps=float(config.get("rms_norm_eps", 1e-6)),
             rope_theta=float(config.get("rope_theta", 1e4)),
+            rope_scaling=(
+                RopeScaling.from_hf(config["rope_scaling"])
+                if config.get("rope_scaling")
+                else None
+            ),
+            max_position_embeddings=(
+                int(config["max_position_embeddings"])
+                if config.get("max_position_embeddings")
+                else None
+            ),
             qkv_bias=qkv_bias,
         )
         base.update(overrides)
@@ -248,14 +429,116 @@ class LoraSpec:
         return self.alpha / self.rank
 
 
-def llama_inv_freq(spec: LlamaSpec) -> np.ndarray:
-    """RoPE 的逆频率 ``theta^(-2i/head_dim)``，长度 ``head_dim / 2``。
+def llama_inv_freq(spec: LlamaSpec, *, seq: Optional[int] = None) -> np.ndarray:
+    """RoPE 的逆频率，长度 ``head_dim / 2``，float32。
 
-    与 HF 的 ``Qwen2RotaryEmbedding`` 一致：``i`` 取 ``0, 2, 4, ...``。
+    无缩放时就是 ``theta^(-2i/head_dim)``，与 HF 的 ``Qwen2RotaryEmbedding``
+    一致（``i`` 取 ``0, 2, 4, ...``）。配了 :class:`RopeScaling` 时按 HF 4.46 的
+    ``modeling_rope_utils`` 逐条复刻：``linear`` 整体乘 ``1/factor``；``dynamic``
+    在长度超过原始窗口时放大 base（NTK）；``yarn`` 把维度分成外推段与插值段并
+    线性过渡；``llama3`` 按波长分三段。四条分支都只改这张表，图结构与后端不变。
+
+    ``seq`` 只被 ``dynamic`` 用到（与 HF 一样取 ``max(seq, 原始窗口)``，窗口内
+    退化成原表）；不给时用 ``spec.seq``。**中间计算全部用 float64**：缩放因子
+    动辄 1e-4 量级，f32 先把 base 抬高再取幂会丢有效位。
+
     单独暴露出来是为了让对拍脚本能在主机上复算同一张表，而不是"相信构建器"。
     """
-    index = np.arange(0, spec.head_dim, 2, dtype=np.float64)
-    return (1.0 / (spec.rope_theta ** (index / spec.head_dim))).astype(np.float32)
+    if seq is not None and (isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0):
+        raise ValueError(f"seq 必须是正整数，得到 {seq!r}")
+    scaling = spec.rope_scaling
+    dim = spec.head_dim
+    index = np.arange(0, dim, 2, dtype=np.float64)
+    exponent = index / dim
+    theta = float(spec.rope_theta)
+
+    if scaling is None:
+        inv = 1.0 / theta ** exponent
+    elif scaling.kind == "linear":
+        inv = 1.0 / theta ** exponent / scaling.factor
+    elif scaling.kind == "dynamic":
+        window = _rope_window(spec)
+        length = max(seq if seq is not None else spec.seq, window)
+        base = theta * (
+            (scaling.factor * length / window) - (scaling.factor - 1.0)
+        ) ** (dim / (dim - 2))
+        inv = 1.0 / base ** exponent
+    elif scaling.kind == "yarn":
+        window = _rope_window(spec)
+        pos_freqs = theta ** exponent
+        extrapolation = 1.0 / pos_freqs
+        interpolation = 1.0 / (scaling.factor * pos_freqs)
+        low, high = _yarn_correction_range(scaling, dim, theta, window)
+        if low == high:
+            high += 0.001  # HF 的防零除处理，位置与它一致
+        ramp = np.clip((np.arange(dim // 2, dtype=np.float64) - low) / (high - low), 0.0, 1.0)
+        inv = interpolation * ramp + extrapolation * (1.0 - ramp)
+    else:  # llama3
+        window = _rope_window(spec)
+        inv = 1.0 / theta ** exponent
+        wavelen = 2.0 * np.pi / inv
+        low_wavelen = window / scaling.low_freq_factor
+        high_wavelen = window / scaling.high_freq_factor
+        smooth = np.clip(
+            (window / wavelen - scaling.low_freq_factor)
+            / (scaling.high_freq_factor - scaling.low_freq_factor),
+            0.0,
+            1.0,
+        )
+        scaled = inv / scaling.factor
+        inv = np.where(
+            wavelen < high_wavelen,
+            inv,
+            np.where(wavelen > low_wavelen, scaled, smooth * inv + (1.0 - smooth) * scaled),
+        )
+    return np.asarray(inv, dtype=np.float32)
+
+
+def _rope_window(spec: LlamaSpec) -> int:
+    """RoPE 缩放使用的原始训练窗口，窗口来源按 HF 4.46 的各函数分别取。
+
+    - ``dynamic`` / ``yarn``：HF 读 ``config.max_position_embeddings``（源码里留着
+      "use the new original_max_position_embeddings" 的 TODO），没给时才回落到
+      ``rope_scaling.original_max_position_embeddings``；
+    - ``llama3``：HF 的 ``_compute_llama3_parameters`` **只**读
+      ``rope_scaling["original_max_position_embeddings"]``——llama3 配置里的
+      ``max_position_embeddings`` 是扩展后的总长度，拿它当窗口会把三段式分段
+      全部推到错误的波长上。
+
+    两套来源不一致时按"正在用的那个版本"取，而不是把两者混成一个更"合理"的
+    优先级：这块本来就容易在版本间漂移，对不上时数值差不会报错。
+    """
+    scaling = spec.rope_scaling
+    if scaling is not None and scaling.kind == "llama3":
+        window = scaling.original_max_position_embeddings
+        if window is None:  # LlamaSpec 已提前拒绝，这里只防直接调用
+            raise ValueError("llama3 缩放要求 RopeScaling(original_max_position_embeddings=...)")
+        return window
+    if spec.max_position_embeddings is not None:
+        return spec.max_position_embeddings
+    if scaling is not None and scaling.original_max_position_embeddings is not None:
+        return scaling.original_max_position_embeddings
+    raise ValueError(
+        f"{scaling.kind if scaling else '未配置'} 缩放需要原始训练窗口：请给 "
+        "LlamaSpec(max_position_embeddings=...) 或 "
+        "RopeScaling(original_max_position_embeddings=...)"
+    )
+
+
+def _yarn_correction_range(
+    scaling: RopeScaling, dim: int, theta: float, window: int
+) -> Tuple[float, float]:
+    """yarn 的外推/插值分段边界（维度下标，已夹在 ``[0, dim - 1]``）。
+
+    与 HF 的 ``find_correction_range`` 逐字一致：用"该维度在原始窗口内转多少圈"
+    反解维度下标，``beta_fast`` 决定外侧边界、``beta_slow`` 决定内侧。
+    """
+    def correction_dim(num_rotations: float) -> float:
+        return (dim * np.log(window / (num_rotations * 2.0 * np.pi))) / (2.0 * np.log(theta))
+
+    low = np.floor(correction_dim(scaling.beta_fast))
+    high = np.ceil(correction_dim(scaling.beta_slow))
+    return max(float(low), 0.0), min(float(high), float(dim - 1))
 
 
 def llama_param_shapes(
@@ -463,6 +746,11 @@ def _rope_tables(g: Graph, spec: LlamaSpec) -> Tuple[Value, Value]:
     图：这样 sin/cos 算子的语义、精度与后端实现都要在同一次前向里被真的用到，
     而不是"构建器在 numpy 里算完、后端缺这两个算子也发现不了"。
 
+    RoPE 缩放在这里体现为两件事：``inv_freq`` 换一张表（见 :func:`llama_inv_freq`），
+    以及 yarn 的 ``attention_scale`` 乘到 ``cos`` / ``sin`` 上（与 HF 把
+    ``emb.cos() * attention_scaling`` 对齐）。两者都是主机侧常量，所以任何后端
+    都自动生效，不需要新增算子。
+
     表只建一次、全层复用（24 层共享同一对 Value，CSE 之外的手工复用）。
     """
     half = spec.head_dim // 2
@@ -473,7 +761,12 @@ def _rope_tables(g: Graph, spec: LlamaSpec) -> Tuple[Value, Value]:
         g.constant(data=freqs, shape=(spec.seq, half)),
         axis=-1,
     )
-    return g.cos(emb), g.sin(emb)
+    cos, sin = g.cos(emb), g.sin(emb)
+    scale = spec.rope_scaling.attention_scale if spec.rope_scaling else 1.0
+    if scale != 1.0:
+        constant = g.constant(data=np.asarray(scale, dtype=np.float32), shape=())
+        cos, sin = g.mul(cos, constant), g.mul(sin, constant)
+    return cos, sin
 
 
 def _rope(g: Graph, x: Value, cos: Value, sin: Value, spec: LlamaSpec) -> Value:

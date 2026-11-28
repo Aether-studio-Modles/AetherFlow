@@ -52,6 +52,7 @@ from .hf_export import (
 from .llama import (
     LlamaSpec,
     LoraSpec,
+    RopeScaling,
     build_llama,
     llama_inv_freq,
     llama_param_shapes,
@@ -210,6 +211,7 @@ __all__ = [
     "greedy_draft",
     "LlamaSpec",
     "LoraSpec",
+    "RopeScaling",
     "build_llama",
     "load_llama_weights",
     "llama_inv_freq",

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 import numpy as np
@@ -16,6 +17,7 @@ from aetherflow.backends.reference_backend import ReferenceBackend
 from aetherflow.ir.types import f32
 from aetherflow.models.llama import (
     LlamaSpec,
+    RopeScaling,
     build_llama,
     llama_inv_freq,
     llama_param_shapes,
@@ -78,6 +80,74 @@ def _attention(q, k, v, scale, mask):
     return np.einsum("bhqk,bhkd->bhqd", probs, v)
 
 
+def _reference_inv_freq(spec: LlamaSpec, seq=None) -> np.ndarray:
+    """按 HF 4.46 ``modeling_rope_utils`` 手写的频率表（float64，不复用构建器）。"""
+    dim = spec.head_dim
+    theta = float(spec.rope_theta)
+    index = np.arange(0, dim, 2, dtype=np.float64)
+    inv = 1.0 / theta ** (index / dim)
+    scaling = spec.rope_scaling
+    if scaling is None:
+        return inv
+
+    window = (
+        scaling.original_max_position_embeddings
+        if scaling.kind == "llama3"
+        else (spec.max_position_embeddings or scaling.original_max_position_embeddings)
+    )
+    if scaling.kind == "linear":
+        return inv / scaling.factor
+
+    if scaling.kind == "dynamic":
+        length = max(seq if seq is not None else spec.seq, window)
+        base = theta * (
+            (scaling.factor * length / window) - (scaling.factor - 1.0)
+        ) ** (dim / (dim - 2))
+        return 1.0 / base ** (index / dim)
+
+    if scaling.kind == "yarn":
+        def correction_dim(rotations):
+            return (dim * math.log(window / (rotations * 2.0 * math.pi))) / (
+                2.0 * math.log(theta)
+            )
+
+        low = max(math.floor(correction_dim(scaling.beta_fast)), 0)
+        high = min(math.ceil(correction_dim(scaling.beta_slow)), dim - 1)
+        if low == high:
+            high += 0.001
+        ramp = np.clip(
+            (np.arange(dim // 2, dtype=np.float64) - low) / (high - low), 0.0, 1.0
+        )
+        pos = theta ** (index / dim)
+        return (1.0 / (scaling.factor * pos)) * ramp + (1.0 / pos) * (1.0 - ramp)
+
+    # llama3：按波长三分段，逐元素写，与 HF 的循环版本一一对应
+    low_wavelen = window / scaling.low_freq_factor
+    high_wavelen = window / scaling.high_freq_factor
+    out = np.empty_like(inv)
+    for i, freq in enumerate(inv):
+        wavelen = 2.0 * math.pi / freq
+        if wavelen < high_wavelen:
+            out[i] = freq
+        elif wavelen > low_wavelen:
+            out[i] = freq / scaling.factor
+        else:
+            smooth = (window / wavelen - scaling.low_freq_factor) / (
+                scaling.high_freq_factor - scaling.low_freq_factor
+            )
+            out[i] = (1.0 - smooth) * freq / scaling.factor + smooth * freq
+    return out
+
+
+def _reference_attention_scale(spec: LlamaSpec) -> float:
+    scaling = spec.rope_scaling
+    if scaling is None or scaling.kind != "yarn":
+        return 1.0
+    if scaling.attention_factor is not None:
+        return float(scaling.attention_factor)
+    return 0.1 * math.log(scaling.factor) + 1.0
+
+
 def reference_forward(spec: LlamaSpec, params: dict, tokens: np.ndarray) -> np.ndarray:
     """HF 口径的独立实现（float64）。"""
     hd = spec.head_dim
@@ -88,10 +158,11 @@ def reference_forward(spec: LlamaSpec, params: dict, tokens: np.ndarray) -> np.n
     x = params["model.embed_tokens.weight"][tokens].astype(np.float64)
 
     pos = np.arange(spec.seq, dtype=np.float64)[:, None]
-    inv = llama_inv_freq(spec).astype(np.float64)[None, :]
+    inv = _reference_inv_freq(spec).astype(np.float64)[None, :]
     freqs = pos * inv
     emb = np.concatenate([freqs, freqs], axis=-1)
-    cos, sin = np.cos(emb), np.sin(emb)
+    table_scale = _reference_attention_scale(spec)
+    cos, sin = np.cos(emb) * table_scale, np.sin(emb) * table_scale
 
     mask = causal_mask_bias(spec.seq) if spec.causal else None
     scale = spec.attn_scale
@@ -260,6 +331,139 @@ class TestForward(unittest.TestCase):
         got = ReferenceBackend().execute(graph, {**params, "tokens": tokens})["logits"]
         want = reference_forward(spec, params, tokens)
         np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+
+
+class TestRopeScaling(unittest.TestCase):
+    """缩放只改频率表：与 HF 口径的独立实现对拍，并验证图真的用上了它。"""
+
+    def test_linear_factor_one_is_identity(self):
+        plain = _small()
+        scaled = _small(rope_scaling=RopeScaling("linear", 1.0))
+        np.testing.assert_array_equal(llama_inv_freq(scaled), llama_inv_freq(plain))
+
+    def test_matches_independent_reference_for_each_kind(self):
+        cases = (
+            ("linear", 8.0, 8, 8192),
+            ("dynamic", 4.0, 32, 8),
+            ("yarn", 4.0, 8, 8192),
+            ("llama3", 8.0, 8, 8192),
+        )
+        for kind, factor, seq, window in cases:
+            with self.subTest(kind=kind):
+                if kind == "llama3":
+                    scaling = RopeScaling(
+                        "llama3", factor, original_max_position_embeddings=window
+                    )
+                    max_pos = window * 16  # 扩展后的长度，不应被当成原始窗口
+                else:
+                    scaling = RopeScaling(kind, factor)
+                    max_pos = window
+                spec = _small(rope_scaling=scaling, max_position_embeddings=max_pos)
+                got = llama_inv_freq(spec, seq=seq)
+                want = _reference_inv_freq(spec, seq=seq)
+                np.testing.assert_allclose(
+                    got, want.astype(np.float32), rtol=1e-6, atol=0.0
+                )
+
+    def test_dynamic_stays_put_inside_window(self):
+        plain = _small()
+        scaled = _small(
+            rope_scaling=RopeScaling("dynamic", 4.0),
+            max_position_embeddings=16,
+        )
+        np.testing.assert_array_equal(llama_inv_freq(scaled), llama_inv_freq(plain))
+        outside = llama_inv_freq(scaled, seq=64)
+        self.assertGreater(np.abs(outside - llama_inv_freq(plain)).max(), 1e-3)
+
+    def test_yarn_attention_scale_matches_hf(self):
+        self.assertAlmostEqual(
+            RopeScaling("yarn", 4.0).attention_scale, 0.1 * math.log(4.0) + 1.0
+        )
+        self.assertEqual(
+            RopeScaling("yarn", 4.0, attention_factor=1.75).attention_scale, 1.75
+        )
+        self.assertEqual(RopeScaling("linear", 4.0).attention_scale, 1.0)
+
+    def test_forward_matches_reference_with_scaling(self):
+        cases = (
+            ("linear", RopeScaling("linear", 4.0), 8192),
+            ("dynamic", RopeScaling("dynamic", 2.0), 4),
+            ("yarn", RopeScaling("yarn", 4.0), 8192),
+            (
+                "llama3",
+                RopeScaling("llama3", 8.0, original_max_position_embeddings=8192),
+                131072,
+            ),
+        )
+        for kind, scaling, window in cases:
+            with self.subTest(kind=kind):
+                spec = _small(rope_scaling=scaling, max_position_embeddings=window)
+                params = _random_params(spec, seed=11)
+                tokens = np.random.default_rng(12).integers(
+                    0, spec.vocab_size, size=(2, spec.seq)
+                ).astype(np.int32)
+                graph, _ = build_llama(spec)
+                got = ReferenceBackend().execute(
+                    graph, {**params, "tokens": tokens}
+                )["logits"]
+                want = reference_forward(spec, params, tokens)
+                np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+
+    def test_longrope_and_unknown_kinds_rejected(self):
+        with self.assertRaisesRegex(ValueError, "longrope"):
+            RopeScaling("longrope", 4.0)
+        with self.assertRaisesRegex(ValueError, "longrope"):
+            RopeScaling.from_hf({"type": "longrope", "factor": 4.0})
+        with self.assertRaisesRegex(ValueError, "未知的 RoPE 缩放"):
+            RopeScaling("ntk", 4.0)
+
+    def test_dynamic_and_llama3_require_a_window(self):
+        with self.assertRaisesRegex(ValueError, "原始训练窗口"):
+            _small(rope_scaling=RopeScaling("dynamic", 4.0))
+        with self.assertRaisesRegex(ValueError, "llama3 缩放必须给"):
+            _small(
+                rope_scaling=RopeScaling("llama3", 8.0),
+                max_position_embeddings=131072,
+            )
+
+    def test_spec_rejects_plain_dict(self):
+        with self.assertRaisesRegex(TypeError, "from_hf_config"):
+            LlamaSpec(rope_scaling={"type": "linear", "factor": 2.0})
+
+    def test_from_hf_config_reads_scaling_and_window(self):
+        config = {
+            "vocab_size": 97,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 64,
+            "max_position_embeddings": 32768,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 8192,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "truncate": False,
+            },
+        }
+        spec = LlamaSpec.from_hf_config(config, seq=8, batch=2, qkv_bias=True)
+        self.assertEqual(spec.max_position_embeddings, 32768)
+        self.assertEqual(
+            spec.rope_scaling,
+            RopeScaling(
+                "yarn",
+                4.0,
+                original_max_position_embeddings=8192,
+                beta_fast=32.0,
+                beta_slow=1.0,
+            ),
+        )
+
+        config["rope_scaling"] = {"type": "linear", "factor": 2.0}
+        legacy = LlamaSpec.from_hf_config(config, seq=8)
+        self.assertEqual(legacy.rope_scaling, RopeScaling("linear", 2.0))
 
 
 class TestLoadWeights(unittest.TestCase):
