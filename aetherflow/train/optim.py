@@ -28,6 +28,21 @@ def _host_copy(arr) -> np.ndarray:
     return np.array(to_host(arr), copy=True)
 
 
+def _fused_adam_ok(param, grad, m, v) -> bool:
+    """融合内核的前提：四者是同一种 f32 连续数组。
+
+    内核按扁平下标同时读写参数、梯度与两个矩，任何一项不是连续 f32 都会
+    写错位置或读错类型。检查放在这里而不是内核里：不满足时静默退回逐元素
+    路径，调用方不必知道有融合这回事。
+    """
+    f32 = np.dtype(np.float32)
+    for arr in (param, grad, m, v):
+        if np.dtype(arr.dtype) != f32 or not arr.flags.c_contiguous:
+            return False
+    return True
+
+
+
 class Optimizer:
     """优化器基类：负责参数表校验与步数计数。"""
 
@@ -414,6 +429,21 @@ class Adam(Optimizer):
             v = xp.zeros_like(param)
             self._m[name] = m
             self._v[name] = v
+
+        # 设备容器可以提供 ``adam_update``：一次内核完成这一步的全部算术。
+        # 逐元素走 ufunc 时，一个参数要发十几次小内核，launch 开销在小模型
+        # 上能占到单步的百分之几；融合后每个参数只剩一次。
+        fused = getattr(xp, "adam_update", None)
+        if fused is not None and _fused_adam_ok(param, g, m, v):
+            t = self.step_count + 1
+            fused(
+                param, g, m, v,
+                float(self.lr), float(self.beta1), float(self.beta2),
+                float(self.eps), float(self.weight_decay),
+                float(1.0 - math.pow(self.beta1, t)),
+                float(1.0 - math.pow(self.beta2, t)),
+            )
+            return
 
         m *= self.beta1
         m += (1.0 - self.beta1) * g

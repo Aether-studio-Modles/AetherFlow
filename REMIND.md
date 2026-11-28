@@ -1297,6 +1297,42 @@ err 2.4e-7~3.8e-6。
 
 ---
 
+## 融合 Adam：一个参数一次内核（5.360，2026-11-28）
+
+**动机**：`Adam._update` 是纯 ufunc 组合，一次参数更新要发十几次小内核
+（wd 乘加、两矩各两次、偏差修正、开方、除法、减参数）。参数小的时候
+launch 开销压过算力，小模型单步能占到百分之几；天数上 2M f32 的元素级
+A/B 里，逐元素路径 1.643 ms，而同样数据量的一次融合内核只要 0.132 ms。
+
+**协议**：容器模块可选提供
+
+```python
+adam_update(param, grad, m, v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)
+```
+
+原地更新 param / m / v。`bc1` / `bc2` 是这一步的偏差修正分母（`1-beta^t`），
+由训练层算好传入——`t` 属于优化器状态，不该让内核猜。`_update` 用
+`getattr(xp, "adam_update", None)` 探测，再用 `_fused_adam_ok` 检查四者
+同 dtype、f32、连续；任何一项不满足就**静默退回**原逐元素路径。numpy
+没有这个函数，主机态行为完全不变（`test_train` / `test_resume` /
+`test_sharded` 96 项通过）。
+
+**天数实测**（MR-V100，2M f32，含 weight_decay=1e-2）：
+
+| 路径 | 每步耗时 |
+|---|---|
+| 逐元素 ufunc | 1.643 ms |
+| 融合内核 | 0.132 ms（**12.4×**） |
+
+精度：10 步后参数 max_abs = 2.98e-8（f32 舍入级，来自编译器的 FMA 收缩）；
+Trainer 5 步设备态与主机态 loss 完全相同、参数差 0.0。
+
+**未做**：CUDA / HIP 侧没有注册 `adam_update`（cupy 模块是第三方的，不能
+直接挂函数；要吃得做一层模块代理，收益与风险不划算）。天数内核在
+`aetherflow_iluvatar/iluvatar_af/runtime.py`，签名与上面一致。
+
+---
+
 ## 版本记录
 
 | 版本 | 日期 | 摘要 |
