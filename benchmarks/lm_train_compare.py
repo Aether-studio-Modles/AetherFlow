@@ -2,11 +2,17 @@
 
 与 ``framework_compare`` 的关系：那一份比的是算子与小型整图，这一份比的是
 **真实 LLM 训练流程**——同一套 Qwen2.5-0.5B 结构（GQA / RoPE / SwiGLU /
-RMSNorm）、同一份参数、同一批 token、同一精度 f32，先对拍损失与若干梯度，
+RMSNorm）、同一份参数、同一批 token，先对拍损失与若干梯度，
 再测「前向 + 交叉熵 + 反向 + Adam 更新」的步耗时、吞吐与峰值显存。
 
 口径：
 
+* **默认 f32**，两侧都不开 TF32，逐项严格对拍。``--dtype f16`` 切换成混合
+  精度口径：AetherFlow 走 ``Autocast`` + ``master_weights`` + ``GradScaler``
+  （参数以 f16 驻留、在 f32 主副本上更新），torch 侧用 ``autocast``；两侧
+  的 softmax / 交叉熵仍按 f32 算。f16 只比损失（容差 5e-3），梯度对拍由
+  ``tests/test_amp.py`` 覆盖——两边的降精度点无法逐位对齐，硬比梯度只会
+  得到"差一点"的噪声。
 * **step/s 与 tokens/s** 都按一步完整训练算（含优化器更新与一次损失取值）。
   两侧每步都会等一次设备同步，否则测到的是提交时间。
 * **显存不并列**。torch 侧报 ``max_memory_allocated``（实测峰值）；
@@ -31,6 +37,10 @@ RMSNorm）、同一份参数、同一批 token、同一精度 f32，先对拍损
     # 两边同时驻留显存不够时，分两个进程各测一侧（此时是隔离测量，非交替）
     python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only aetherflow
     python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only torch
+    # 混合精度口径（f16）。注意：V100 + seq=128/batch=1 实测两侧都更慢，
+    # 见 docs/BENCHMARKS.md——小形状填不满 tensor core，打开前先按自己的
+    # batch/seq 复测。
+    python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --dtype f16
 
 只依赖 numpy 与 torch；没有 torch 时打印跳过并以 0 退出。
 """
@@ -38,6 +48,7 @@ RMSNorm）、同一份参数、同一批 token、同一精度 f32，先对拍损
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
@@ -52,7 +63,7 @@ from aetherflow.models import (
     llama_inv_freq,
     masked_lm_loss_indexed,
 )
-from aetherflow.train import Adam, ParameterStore, Trainer
+from aetherflow.train import Adam, GradScaler, ParameterStore, Trainer
 from benchmarks.framework_compare import _measure_interleaved
 
 # 数值对拍时抽查的梯度：覆盖首层、末层、norm 与注意力投影，形状都很小。
@@ -70,6 +81,9 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seq", type=int, default=None, help="上下文长度（默认 presets 各自值）")
     parser.add_argument("--batch", type=int, default=None, help="批大小")
     parser.add_argument("--lr", type=float, default=1e-5, help="Adam 学习率")
+    parser.add_argument("--dtype", choices=("f32", "f16"), default="f32",
+                        help="计算精度：f32（默认，与 torch 严格对拍）或 f16"
+                             "（混合精度，参数 f32 主副本 + f16 驻留，走 tensor core）")
     parser.add_argument("--device", default="auto", help="cuda / cpu / auto（默认）")
     parser.add_argument("--rounds", type=int, default=3, help="每侧测量轮数")
     parser.add_argument("--burst", type=int, default=3, help="每轮连续步数")
@@ -226,13 +240,25 @@ def _torch_logits(params: Mapping[str, object], tokens, spec: LlamaSpec, tables)
 
 
 def _torch_loss(params, batch: Mapping[str, np.ndarray], spec: LlamaSpec,
-                torch, tables):
+                torch, tables, autocast: bool = False):
     import torch.nn.functional as F
 
     tokens = torch.from_numpy(batch["tokens"].copy()).long().to(
         next(iter(params.values())).device
     )
-    logits = _torch_logits(params, tokens, spec, tables)
+    # f16 口径与 AetherFlow 的 Autocast 对齐：矩阵乘走 tensor core，损失
+    # 计算（softmax / reduce）仍在 f32。用 autocast 而不是把参数转成 half，
+    # 保持 f32 主副本，与 ``master_weights=True`` 是同一种语义。
+    context = (
+        torch.autocast("cuda", dtype=torch.float16)
+        if autocast
+        else contextlib.nullcontext()
+    )
+    with context:
+        logits = _torch_logits(params, tokens, spec, tables)
+    # 交叉熵在 autocast 之外按 f32 算：AetherFlow 的 Autocast pass 把
+    # softmax / reduce 固定在 f32，两侧的损失口径才会一致。
+    logits = logits.float()
     flat = batch["targets"].astype(np.int64)
     # 扁平标签还原成 0..V-1 的类别下标（与 masked_lm_loss_indexed 同一编码）。
     labels = flat % spec.vocab_size
@@ -246,17 +272,25 @@ def _torch_loss(params, batch: Mapping[str, np.ndarray], spec: LlamaSpec,
 
 
 def _check(backend, graph, store, bwd, wrt_names, batch, spec, torch, tables,
-           params_t) -> None:
-    """先对拍损失与若干梯度；不一致就直接失败，不出耗时数字。"""
-    print("数值对拍（同一份参数、同一批 token、f32）")
+           params_t, autocast: bool = False) -> None:
+    """先对拍损失与若干梯度；不一致就直接失败，不出耗时数字。
+
+    f16 口径下两侧都只能近似相等（tensor core 的累加次序、autocast 的
+    降精度点不同），容差从 f32 的 2e-3 / 2e-2 放宽到 5e-3 / 5e-2：
+    仍然能抓住"算错"，但不会因为末位差异误报。
+    """
+    rel_tol = 5e-3 if autocast else 2e-3
+    grad_tol = 5e-2 if autocast else 2e-2
+    tag = "f16" if autocast else "f32"
+    print(f"数值对拍（同一份参数、同一批 token、{tag}）")
     reference = backend.execute(graph, store.feed(batch))["loss"]
-    torch_loss = _torch_loss(params_t, batch, spec, torch, tables)
+    torch_loss = _torch_loss(params_t, batch, spec, torch, tables, autocast)
     torch_loss.backward()
     got = np.asarray(reference, dtype=np.float64)
     want = float(torch_loss.detach().cpu())
     rel = abs(got - want) / max(abs(want), 1e-12)
     print(f"  损失  aetherflow {got:.6f} / torch {want:.6f}  相对差 {rel:.2e}")
-    if rel > 2e-3:
+    if rel > rel_tol:
         raise SystemExit(f"损失与 torch 不一致（相对差 {rel:.2e}），不进入计时")
 
     grads = backend.execute(
@@ -272,10 +306,34 @@ def _check(backend, graph, store, bwd, wrt_names, batch, spec, torch, tables,
         scale = max(float(np.max(np.abs(expected))), 1e-12)
         diff = float(np.max(np.abs(actual - expected)))
         print(f"  {name}  最大绝对差 {diff:.2e}（梯度最大 {scale:.2e}）")
-        if diff > 2e-2 * scale + 1e-8:
+        if diff > grad_tol * scale + 1e-8:
             raise SystemExit(f"梯度 {name} 与 torch 不一致（{diff:.2e}）")
     for param in params_t.values():
         param.grad = None
+
+
+def _check_f16(trainer, batch, spec, torch, tables, params_t) -> None:
+    """f16 口径的入口检查：训练路径的损失 vs torch autocast 的损失。
+
+    只比损失，不做梯度探针：f16 的梯度对拍由 ``tests/test_amp.py`` 与
+    ``tests/test_train_combinations.py`` 覆盖（那里有逐项容差断言），
+    benchmark 只需要确认"同一份参数下两侧损失还在同一量级"。
+
+    ``trainer.step`` 用的是真实训练路径（Autocast + master weights +
+    GradScaler），比在 f32 图上手工比对更能代表 f16 的实际行为。
+    """
+    with torch.no_grad():
+        want32 = float(_torch_loss(params_t, batch, spec, torch, tables, False))
+        want = float(_torch_loss(params_t, batch, spec, torch, tables, True))
+    got = float(trainer.step(batch))
+    rel = abs(got - want) / max(abs(want), 1e-12)
+    rel32 = abs(want - want32) / max(abs(want32), 1e-12)
+    print("数值对拍（同一份参数、同一批 token、f16）")
+    print(f"  损失  aetherflow(f16) {got:.6f} / torch(f16) {want:.6f} "
+          f"/ torch(f32) {want32:.6f}")
+    print(f"  相对差 vs torch(f16) {rel:.2e}；torch f16 本身偏离 f32 {rel32:.2e}")
+    if rel > 5e-3:
+        raise SystemExit(f"f16 损失与 torch 不一致（相对差 {rel:.2e}），不进入计时")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -295,6 +353,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             torch.backends.cudnn.allow_tf32 = False
 
     spec = _spec(args)
+    use_f16 = args.dtype == "f16"
+    if use_f16 and not device.startswith("cuda"):
+        raise SystemExit("--dtype f16 需要 CUDA 设备：CPU 后端只支持 f32/bf16")
     graph, store = _graph(spec)
     batch = _batch(spec)
     n_params = sum(int(np.prod(store[name].shape)) for name in store.names)
@@ -318,15 +379,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"preset={args.preset} 设备={device} torch={torch.__version__} "
           f"参数={n_params / 1e6:.1f}M 每步 token={tokens_per_step} "
-          f"seq={spec.seq} batch={spec.batch} f32")
+          f"seq={spec.seq} batch={spec.batch} {args.dtype}")
 
     params_t = _torch_params(store, torch, device)
     tables = _torch_tables(spec, torch, device)
     wrt = [v for v in graph.inputs if v.name in store]
     bwd = backward(graph, wrt=wrt, active=["loss"])
-    if not args.no_check:
-        _check(backend, graph, store, bwd, [v.name for v in wrt], batch,
-               spec, torch, tables, params_t)
 
     trainer = None
     if args.only in ("both", "aetherflow"):
@@ -338,7 +396,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             backend=backend,
             output="loss",
             device_state=False if args.no_device_state else None,
+            mixed_precision="f16" if use_f16 else None,
+            master_weights=use_f16,
+            scaler=GradScaler() if use_f16 else None,
         )
+    if not args.no_check:
+        if use_f16 and trainer is not None:
+            _check_f16(trainer, batch, spec, torch, tables, params_t)
+        elif not use_f16:
+            _check(backend, graph, store, bwd, [v.name for v in wrt], batch,
+                   spec, torch, tables, params_t)
+        else:
+            print("跳过对拍：--only torch 在 f16 下没有 AetherFlow 侧可对比；"
+                  "要验证 f16 训练路径请跑 --only aetherflow 或不加 --only")
     optimizer = None
     if args.only in ("both", "torch"):
         optimizer = torch.optim.Adam(list(params_t.values()), lr=args.lr)
@@ -354,7 +424,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sync_af()
 
     def torch_step():
-        loss = _torch_loss(params_t, batch, spec, torch, tables)
+        loss = _torch_loss(params_t, batch, spec, torch, tables, use_f16)
         loss.backward()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
