@@ -1594,6 +1594,16 @@ tag `v0.2.0` 那次 run 里「正确性（Python 3.10）」红、3.11 / 3.12 绿
 **已恢复**：同日晚 `git push origin main`（`d255943..c23c8ec`）与 `v0.2.0` tag
 均推送成功，本节以下内容作为当时的故障记录保留。
 
+**再次中断（同日稍后）**：CI 3.10 修复的两个提交（`6797a8d` / `6998976`）只落到
+gitee；GitHub 侧连续三次 `Connection was reset` / `port 443 after 21000 ms`，
+`ls-remote` 也连不上，本地因此 `ahead 2`。恢复后补推：
+
+```bash
+git -C g:\Cloumi\aetherflow push origin main
+```
+
+推上去之后再确认 tag run 的「正确性（Python 3.10）」转绿。
+
 本机到 `github.com:443` 的连接被重置（`Failed to connect ... port 443 after
 21080 ms`），系统代理开关是关的（`ProxyEnable=0`，配置里写着 `127.0.0.1:7890`
 但该端口没有监听），常见代理端口（7890 / 7897 / 1080 / 10808 / 8080 / 20171）
