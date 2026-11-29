@@ -72,13 +72,20 @@ class _LinearMixin:
         # Tensor Core；HIP 没有声明 bf16 支持面，这个分支到不了。
         f16 = a.dtype == cp.float16
         bf16 = a.dtype == cp.uint16
-        if not batch_shape:
+        # 批量维全为 1 时退化成普通二维 GEMM。StridedBatched 在 batch=1 下走
+        # 另一套算法选择，实测比二维 Sgemm 慢；更要紧的是三维视角会让反向的
+        # 转置无法被 GEMM 的转置位吸收，只能物化一份拷贝。
+        unit_batch = bool(batch_shape) and all(int(d) == 1 for d in batch_shape)
+        if not batch_shape or unit_batch:
+            a2 = a if a.ndim == 2 else a.reshape(m, k)
+            b2 = b if b.ndim == 2 else b.reshape(k, n)
+            out2 = out if not batch_shape else out.reshape(m, n)
             if f16:
-                blas.hgemm(a, b, out)
+                blas.hgemm(a2, b2, out2)
             elif bf16:
-                blas.bgemm(a, b, out)
+                blas.bgemm(a2, b2, out2)
             else:
-                blas.sgemm(a, b, out)
+                blas.sgemm(a2, b2, out2)
             return out
 
         batch = int(np.prod(batch_shape))

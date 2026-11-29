@@ -29,6 +29,39 @@ from .device_shared import (
 )
 
 
+def _is_unit_batch_matrix(vtype) -> bool:
+    """静态、各维为正、前导维全为 1 的矩阵类型（可当二维矩阵折叠）。
+
+    前导维必须全为 1：只有这样 ``reshape(-1, last)`` 才不改变元素对应关系，
+    GEMM 的转置位才与真实布局等价。``(1, 14, ...)`` 这种真正的批量维度
+    不在范围内，仍走批量路径。
+    """
+    if not vtype.is_static:
+        return False
+    shape = tuple(int(d) for d in vtype.shape)
+    return (
+        len(shape) >= 2
+        and all(d > 0 for d in shape)
+        and all(d == 1 for d in shape[:-2])
+        and vtype.dtype in (DType.F32, DType.F16, DType.BF16)
+    )
+
+
+def _is_flat_2d_transpose(node: Node) -> bool:
+    """转置是否只交换最后两维、前导维全为 1（等价一次二维转置）。"""
+    perm = tuple(int(p) for p in node.attrs["perm"])
+    if len(perm) < 2 or perm[:-2] != tuple(range(len(perm) - 2)):
+        return False
+    if perm[-2:] != (len(perm) - 1, len(perm) - 2):
+        return False
+    vtype = node.inputs[0].type
+    # 符号维（``'B'`` 之类）在构建期无法判定，一律不折叠。
+    if not vtype.is_static:
+        return False
+    shape = tuple(int(d) for d in vtype.shape)
+    return all(d == 1 for d in shape[:-2])
+
+
 class _PlanMixin:
     """执行计划：把内核函数预绑定到执行组，逐元素链与 conv 后融合的静态展开。"""
 
@@ -518,7 +551,14 @@ class _PlanMixin:
         return self._merge_transpose_matmul(graph, groups)
 
     def _merge_transpose_matmul(self, graph, groups):
-        """只合并相邻、单消费者的二维转置；其他布局与 HIP 保持原路径。"""
+        """只合并相邻、单消费者的二维转置；其他布局与 HIP 保持原路径。
+
+        "二维转置"包括**前导维全为 1**的写法：训练图里的激活常是
+        ``(1, seq, hidden)``，反向的 ``dW = Xᵀ @ dY`` 因此会生成
+        ``perm=(0, 2, 1)`` 的三维转置。它在数值上就是一次二维转置，
+        折叠进 GEMM 的转置位与 ``(1, 0)`` 完全等价——不折叠的话，0.5B
+        反向会多出上百个只为搬运数据的 transpose 内核。
+        """
         if not getattr(self, "GEMM_TRANSPOSE", False):
             return groups
         users = {}
@@ -537,14 +577,11 @@ class _PlanMixin:
                     node = prev[0]
                     if not (
                         len(prev) == 1 and node.op.name == "transpose"
-                        and tuple(node.attrs["perm"]) == (1, 0)
+                        and _is_flat_2d_transpose(node)
                         and node.output.id in wanted
                         and node.output.id not in outputs
                         and users.get(node.output.id) == [matmul]
-                        and all(v.type.is_static and len(v.type.shape) == 2
-                                and all(int(d) > 0 for d in v.type.shape)
-                                and v.type.dtype in (DType.F32, DType.F16, DType.BF16)
-                                for v in matmul.inputs)
+                        and all(_is_unit_batch_matrix(v.type) for v in matmul.inputs)
                     ):
                         break
                     selected.insert(0, merged.pop()[0])
@@ -561,20 +598,27 @@ class _PlanMixin:
         sources = tuple(positions.get(value.id) for value in matmul.inputs)
         shape = tuple(int(d) for d in matmul.output.type.shape)
 
+        def flatten(arr):
+            """前导维全为 1 时压成二维（连续数组上是零拷贝视图）。"""
+            return arr if arr.ndim == 2 else arr.reshape(-1, int(arr.shape[-1]))
+
         def call(args):
             arrays = [args[-1][i] if pos is None else args[pos][0]
                       for i, pos in enumerate(sources)]
-            if any(a.ndim != 2 or not a.flags.c_contiguous for a in arrays):
+            if any(not a.flags.c_contiguous for a in arrays):
                 return None
             a, b = arrays
             if a.dtype != b.dtype or a.dtype not in (
                 self.cp.float32, self.cp.float16, self.cp.uint16
             ):
                 return None
+            a, b = flatten(a), flatten(b)
             out = self.cp.empty(shape, dtype=a.dtype)
             blas = self._cublas()
             blas.set_stream(self.current_stream_ptr())
-            blas.gemm_transposed(a, b, out, sources[0] is not None, sources[1] is not None)
+            # out 与 flatten(out) 是同一块内存的两个视图，GEMM 写后者即可。
+            blas.gemm_transposed(a, b, flatten(out), sources[0] is not None,
+                                 sources[1] is not None)
             return out
 
         return call
