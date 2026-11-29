@@ -1516,6 +1516,22 @@ Python float 当 float64、int 当 int32，签名错位会让后面每个参数�
 
 ---
 
+## 发布通道（2026-11-29）
+
+本机到 `github.com:443` 的连接被重置（`Failed to connect ... port 443 after
+21080 ms`），系统代理开关是关的（`ProxyEnable=0`，配置里写着 `127.0.0.1:7890`
+但该端口没有监听），常见代理端口（7890 / 7897 / 1080 / 10808 / 8080 / 20171）
+全部不通。所以在 GitHub 恢复前，提交只能落到 gitee：
+
+- 推送：`git push gitee main`（同一份 main 的镜像）。
+- 远端验证：`git fetch https://gitee.com/xy--yd/AetherFlow.git main -q &&
+  git reset --hard FETCH_HEAD -q`（远端 `/root/af_perf` 就用这条，不要用
+  `git fetch origin`）。
+- 恢复后补推：`git push origin main`；本地领先几个提交以 `git status -sb`
+  的 `ahead N` 为准，不要凭记忆。
+
+---
+
 ## 版本记录
 
 | 版本 | 日期 | 摘要 |
