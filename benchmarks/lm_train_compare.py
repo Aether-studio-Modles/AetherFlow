@@ -38,7 +38,7 @@ RMSNorm）、同一份参数、同一批 token，先对拍损失与若干梯度�
     python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only aetherflow
     python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --only torch
     # 混合精度口径（f16）。注意：V100 + seq=128/batch=1 实测两侧都更慢，
-    # 见 docs/BENCHMARKS.md——小形状填不满 tensor core，打开前先按自己的
+    # 见 BENCHMARKS.md——小形状填不满 tensor core，打开前先按自己的
     # batch/seq 复测。
     python -m benchmarks.lm_train_compare --preset qwen2.5-0.5b --device cuda --dtype f16
 
