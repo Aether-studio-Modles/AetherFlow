@@ -1544,7 +1544,30 @@ batch / 长 seq 必须重测。
 
 ---
 
+## 首发（2026-11-29）
+
+v0.2.0 已作为首个公开版本发布：
+
+- **PyPI**：`aetherflow-ai==0.2.0` 已上传（`aetherflow_ai-0.2.0-py3-none-any.whl` +
+  `sdist`），`twine check` 两项 PASSED，`https://pypi.org/pypi/aetherflow-ai/json`
+  返回 `version=0.2.0`、`requires_python=>=3.10`。
+- **tag**：annotated `v0.2.0` 指向 `c23c8ec`，已推送到 GitHub 与 gitee。
+- **凭证**：PyPI token 由用户本人写入 `~/.pypirc`（`[pypi]` 段，`__token__`），
+  值不在仓库里；该 token 曾在对话中出现，发布后应吊销并换成只授权
+  `aetherflow-ai` 的 token。
+- **CI**：tag 推送会触发 `publish` 作业。它走 OIDC trusted publishing，
+  未在 PyPI 配 pending publisher 时该作业会失败；已上传的 0.2.0 不受影响，
+  配好后 rerun 即通过（`skip-existing: true` 让重复上传变成 no-op）。
+- **发布说明**：中英双版在 `dist/RELEASE_NOTES_v0.2.0.md`（`dist/` 已忽略），
+  供 GitHub / Gitee 的 Release 页面粘贴——本机 git 凭证不能建 Release，
+  需要额外 token。
+
+---
+
 ## 发布通道（2026-11-29）
+
+**已恢复**：同日晚 `git push origin main`（`d255943..c23c8ec`）与 `v0.2.0` tag
+均推送成功，本节以下内容作为当时的故障记录保留。
 
 本机到 `github.com:443` 的连接被重置（`Failed to connect ... port 443 after
 21080 ms`），系统代理开关是关的（`ProxyEnable=0`，配置里写着 `127.0.0.1:7890`
@@ -1564,5 +1587,5 @@ batch / 长 seq 必须重测。
 
 | 版本 | 日期 | 摘要 |
 |---|---|---|
-| v0.2.0 | 2026-11-28 | LLM 训练主线：Llama / Qwen2 结构、从零预训练、全参 SFT、LoRA；跨卡一致性表 |
-| v0.1.0 | 2026-11-20 | 首个版本：IR / 参考执行器 / 自动微分 / 训练与推理闭环 / CUDA 与 HIP 后端 / 一致性套件 |
+| v0.2.0 | 2026-11-29 | **首个公开版本**：已发布到 PyPI（`aetherflow-ai`）并打 tag；LLM 训练主线（Llama / Qwen2、从零预训练、全参 SFT、LoRA）；跨卡一致性表 |
+| v0.1.0 | 2026-11-20 | 内部里程碑（未打 tag、未发布）：IR / 参考执行器 / 自动微分 / 训练与推理闭环 / CUDA 与 HIP 后端 / 一致性套件 |
