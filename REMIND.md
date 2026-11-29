@@ -1564,6 +1564,31 @@ v0.2.0 已作为首个公开版本发布：
 
 ---
 
+## CI 的 3.10 门禁（2026-11-29）
+
+tag `v0.2.0` 那次 run 里「正确性（Python 3.10）」红、3.11 / 3.12 绿，失败步骤是
+「单元测试（带覆盖率）」。Actions 日志匿名读不到（`/actions/jobs/{id}/logs`
+返回 403，check-run 的 `output` 为空），改在 V100（Linux，Python 3.10.12）上复现：
+
+- 干净 venv 只装 `numpy`，跑 `python -m unittest discover -s tests -t .` →
+  3806 个用例全绿。**与代码、测试无关**，之前 `8deed61` 修的两处只是另一件事。
+- 按 CI 原样装上 `coverage` 再跑，立刻报
+  `Can't read 'pyproject.toml' without TOML support. Install with [toml] extra`
+  并以非零码退出。
+
+根因：`pyproject.toml` 里有 `[tool.coverage]`，coverage 读它需要 TOML 解析器。
+3.11+ 用 stdlib `tomllib`，3.10 没有，必须装 `tomli`；CI 装的是裸 `coverage`，
+所以在 3.10 上必红、3.11 / 3.12 必绿。修复是把 `cpu` job 的依赖改成
+`python -m pip install numpy "coverage[toml]"`——`tomli` 这一依赖只在 <3.11
+生效，3.11 / 3.12 不会多装东西。改完在 V100 上按同一命令复跑：3806 个用例 OK，
+`coverage report` 正常出表。
+
+教训：**门禁命令与门禁环境要在最低支持版本上先跑一遍**。本地 Windows 3.10
+早先也报过同一句 `Can't read 'pyproject.toml'`，当时被当成"pip 太旧"绕过，
+其实那是根因本身。
+
+---
+
 ## 发布通道（2026-11-29）
 
 **已恢复**：同日晚 `git push origin main`（`d255943..c23c8ec`）与 `v0.2.0` tag
