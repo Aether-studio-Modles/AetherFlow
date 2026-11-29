@@ -1587,6 +1587,9 @@ tag `v0.2.0` 那次 run 里「正确性（Python 3.10）」红、3.11 / 3.12 绿
 早先也报过同一句 `Can't read 'pyproject.toml'`，当时被当成"pip 太旧"绕过，
 其实那是根因本身。
 
+修复推上去后，`d53febb` 的 run 里「正确性（Python 3.10 / 3.11 / 3.12）」三个
+作业全部 success，tag 以来的 CI 红灯清零。
+
 ---
 
 ## 发布通道（2026-11-29）
@@ -1594,15 +1597,22 @@ tag `v0.2.0` 那次 run 里「正确性（Python 3.10）」红、3.11 / 3.12 绿
 **已恢复**：同日晚 `git push origin main`（`d255943..c23c8ec`）与 `v0.2.0` tag
 均推送成功，本节以下内容作为当时的故障记录保留。
 
-**再次中断（同日稍后）**：CI 3.10 修复的两个提交（`6797a8d` / `6998976`）只落到
-gitee；GitHub 侧连续三次 `Connection was reset` / `port 443 after 21000 ms`，
-`ls-remote` 也连不上，本地因此 `ahead 2`。恢复后补推：
+**再次中断后已恢复（同日稍后）**：CI 3.10 修复的三个提交（`6797a8d` /
+`6998976` / `d53febb`）先只落到 gitee——GitHub 侧连续 `Connection was reset` /
+`port 443 after 21000 ms`。排查结果：本机 DNS 把 `github.com` 解析到
+`20.6.7.17`（该 IP 在当前网络不可达），而 `github.com:22` 与
+`ssh.github.com:443` 可连、`140.82.112.4:443` 也可连；但本机 SSH key 未注册到
+GitHub（`Permission denied (publickey)`），所以只剩 HTTPS。
+
+开代理后一条命令即通（**不要把代理写进全局配置**，梯子关掉后会让所有远端操作失败）：
 
 ```bash
-git -C g:\Cloumi\aetherflow push origin main
+git -C g:\Cloumi\aetherflow -c http.proxy=http://127.0.0.1:7890 push origin main
 ```
 
-推上去之后再确认 tag run 的「正确性（Python 3.10）」转绿。
+代理端口从注册表读 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet
+Settings` 的 `ProxyServer`（本次为 `127.0.0.1:7890`），再用 `netstat` 确认在
+LISTENING 上；git 不读系统代理，必须显式注入。
 
 本机到 `github.com:443` 的连接被重置（`Failed to connect ... port 443 after
 21080 ms`），系统代理开关是关的（`ProxyEnable=0`，配置里写着 `127.0.0.1:7890`
