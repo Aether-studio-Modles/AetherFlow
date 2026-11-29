@@ -38,6 +38,84 @@ def register_array_module(matches, module) -> None:
     _REGISTERED.append((matches, module))
 
 
+_ADAM_SOURCE = r"""
+extern "C" __global__ void adam_update(
+    float* p, const float* g, float* m, float* v,
+    float lr, float b1, float b2, float eps, float wd,
+    float bc1, float bc2, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float gg = g[i] + wd * p[i];
+    float mm = b1 * m[i] + (1.0f - b1) * gg;
+    float vv = b2 * v[i] + (1.0f - b2) * gg * gg;
+    m[i] = mm;
+    v[i] = vv;
+    p[i] -= lr * (mm / bc1) / (sqrtf(vv / bc2) + eps);
+  }
+}
+"""
+
+_CUPY_ADAM_KERNEL = None
+
+
+class _CupyOps:
+    """``cupy`` 的薄代理：只额外提供 ``adam_update``，其余属性原样转发。
+
+    为什么要代理：优化器用 ``getattr(xp, "adam_update")`` 探测融合入口
+    （见 ``optim.py`` 的 ``Adam._update``），而 ``cupy`` 模块本身没有这一项，
+    于是 CUDA 上的 Adam 一直退回"每参数十几次 ufunc"的逐元素路径。0.5B
+    实测 109.9 ms 对 19.2 ms，占单步三分之一。
+
+    不直接给 ``cupy`` 模块打属性：那会污染同进程里别人的 cupy 命名空间，
+    而这里需要的只是训练层自己看到的那一面。
+    """
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        import cupy
+
+        return getattr(cupy, name)
+
+    def adam_update(
+        self,
+        param,
+        grad,
+        m,
+        v,
+        lr: float,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        weight_decay: float,
+        bc1: float,
+        bc2: float,
+    ) -> None:
+        """一次内核完成 m / v / 参数的更新，与逐元素公式逐项等价。"""
+        global _CUPY_ADAM_KERNEL
+        if _CUPY_ADAM_KERNEL is None:
+            import cupy
+
+            _CUPY_ADAM_KERNEL = cupy.RawKernel(_ADAM_SOURCE, "adam_update")
+        n = int(param.size)
+        # 标量必须显式用 numpy 标量：cupy 把 Python float 当 float64、Python
+        # int 当 int32 传，而内核签名是 4 字节 float 与 8 字节 long，类型
+        # 错位会让后面的每个参数整体偏移，结果是一整片 NaN。
+        f32 = np.float32
+        _CUPY_ADAM_KERNEL(
+            ((n + 255) // 256,),
+            (256,),
+            (
+                param, grad, m, v,
+                f32(lr), f32(beta1), f32(beta2), f32(eps),
+                f32(weight_decay), f32(bc1), f32(bc2), np.int64(n),
+            ),
+        )
+
+
+_CUPY_OPS = _CupyOps()
+
+
 def array_module(arr) -> Any:
     """``arr`` 所属的数组模块：numpy、cupy、HIP 运行时或已注册的硬件包。
 
@@ -49,9 +127,7 @@ def array_module(arr) -> Any:
     module = type(arr).__module__
     root = module.split(".", 1)[0]
     if root == "cupy":
-        import cupy
-
-        return cupy
+        return _CUPY_OPS
     if module.startswith("aetherflow.backends.hip"):
         from ..backends.hip import runtime
 

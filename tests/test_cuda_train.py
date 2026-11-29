@@ -330,3 +330,54 @@ class TestTrainOnCuda(unittest.TestCase):
         ref = Trainer(g, store2, SGD(store2.arrays(), lr=0.01))
         self.assertFalse(ref.device_state)
 
+
+@unittest.skipUnless(CUDA_AVAILABLE, "需要 cupy 与 CUDA 设备")
+class TestCupyAdamFusion(unittest.TestCase):
+    """融合 Adam 内核与逐元素公式逐项对拍。
+
+    为什么要有这一条：``array_module`` 对 cupy 数组返回的是代理对象，融合
+    入口只有这一条启用路径。内核一旦把下标、bias correction 或
+    weight decay 的取值顺序写错，逐元素路径不会再被执行到，只能靠这里
+    兜住。数值判据取 f32 的 1e-5 量级，而不是逐位——内核对 m、v、参数的
+    读写顺序与 numpy 表达式不同，差异只来自乘加与除法/开方的舍入。
+    """
+
+    def test_fused_matches_elementwise(self):
+        import cupy as cp
+
+        from aetherflow.train._arrays import array_module
+
+        xp = array_module(cp.zeros(1, dtype=cp.float32))
+        rng = np.random.default_rng(0)
+        base = rng.normal(size=(16, 8)).astype(np.float32)
+        grad = rng.normal(size=(16, 8)).astype(np.float32)
+        param = cp.asarray(base)
+        g = cp.asarray(grad)
+        m = cp.zeros_like(param)
+        v = cp.zeros_like(param)
+        lr, b1, b2, eps, wd = 1e-2, 0.9, 0.999, 1e-8, 0.01
+        bc1, bc2 = 1.0 - b1, 1.0 - b2
+
+        xp.adam_update(param, g, m, v, lr, b1, b2, eps, wd, bc1, bc2)
+
+        gg = grad + wd * base
+        ref_m = b1 * np.zeros_like(base) + (1.0 - b1) * gg
+        ref_v = b2 * np.zeros_like(base) + (1.0 - b2) * gg * gg
+        ref_p = base - lr * (ref_m / bc1) / (np.sqrt(ref_v / bc2) + eps)
+
+        np.testing.assert_allclose(cp.asnumpy(param), ref_p, rtol=2e-5, atol=1e-8)
+        np.testing.assert_allclose(cp.asnumpy(m), ref_m, rtol=2e-5, atol=1e-8)
+        np.testing.assert_allclose(cp.asnumpy(v), ref_v, rtol=2e-5, atol=1e-8)
+
+    def test_proxy_forwards_cupy_namespace(self):
+        """代理只补 adam_update：其余属性必须仍是 cupy 本人。"""
+        import cupy as cp
+
+        from aetherflow.train._arrays import array_module
+
+        xp = array_module(cp.zeros(3, dtype=cp.float32))
+        self.assertIs(xp.ndarray, cp.ndarray)
+        self.assertIs(xp.asarray, cp.asarray)
+        self.assertIs(xp.float32, cp.float32)
+        self.assertTrue(hasattr(xp, "adam_update"))
+
