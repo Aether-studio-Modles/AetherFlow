@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
+from typing import List, Optional
 
 _CUBLAS_OP_N = 0
 _CUBLAS_OP_T = 1
@@ -62,6 +64,32 @@ class CublasError(RuntimeError):
 
 
 def _load_library() -> ctypes.CDLL:
+    """选一份 cuBLAS 加载。
+
+    **为什么 pip 的 ``nvidia-cublas-cu12`` 排在系统库前面**：两者是同一个
+    主版本但实现不同。V100（sm_70）上系统 CUDA 12.4 的 ``libcublas`` 把
+    f32 GEMM 分派到通用的 ``magma_sgemmEx`` 内核（8.8 TFLOPS），pip 的 12.6
+    走 ``volta_sgemm`` 专用内核（12.4 TFLOPS）。整步训练的差距是 189 ms
+    对 116 ms——不是几毫秒的噪声。同一台机器上 torch 快，正是因为它按
+    wheel 的 RPATH 先加载了 pip 那一份。这里跟着选同一份，避免"装了 torch
+    才快、只用 cupy 就慢"这种不可解释的差异。
+
+    顺序由 ``AETHERFLOW_CUBLAS_LIB`` 显式覆盖；否则 pip 包目录优先，再退回
+    ``find_library`` 与发行版命名。覆盖值加载失败直接报错，不回退：写错
+    路径却悄悄用了另一份库，会让"为什么还是慢"变成一个无从下手的谜。
+    """
+    override = os.environ.get("AETHERFLOW_CUBLAS_LIB")
+    if override:
+        try:
+            return ctypes.CDLL(override)
+        except OSError as exc:
+            raise OSError(
+                f"AETHERFLOW_CUBLAS_LIB={override!r} 无法加载：{exc}"
+            ) from exc
+    for directory in _pip_library_dirs():
+        lib = _load_from_dir(directory)
+        if lib is not None:
+            return lib
     names = []
     found = ctypes.util.find_library("cublas")
     if found:
@@ -74,6 +102,70 @@ def _load_library() -> ctypes.CDLL:
         except OSError as exc:  # 换下一个候选名
             tried.append(f"{name}: {exc}")
     raise OSError("找不到 cuBLAS 动态库，尝试过：\n  " + "\n  ".join(tried))
+
+
+def _pip_library_dirs() -> List[str]:
+    """pip 版 CUDA 库所在的候选目录，按可信度排序并去重。
+
+    不 ``import nvidia.cublas``：那是个只有 ``lib/`` 的 namespace 包，import
+    它没有副作用但也没有必要——``find_spec`` 足够拿到路径，而且不要求包
+    提供 ``__init__.py``。之后再用 ``site`` 的安装根兜一次，覆盖
+    ``find_spec`` 因为 ``nvidia/`` 是 namespace 而解析不到的情况。
+    """
+    dirs: List[str] = []
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("nvidia.cublas")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None:
+        dirs.extend(
+            os.path.join(str(path), "lib")
+            for path in spec.submodule_search_locations or ()
+        )
+    try:
+        import site
+
+        roots = list(site.getsitepackages())
+        user = site.getusersitepackages()
+        roots.extend([user] if isinstance(user, str) else list(user))
+        dirs.extend(
+            os.path.join(root, "nvidia", "cublas", "lib") for root in roots
+        )
+    except (ImportError, AttributeError):
+        pass
+    unique: List[str] = []
+    for path in dirs:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
+def _load_from_dir(directory: str) -> Optional[ctypes.CDLL]:
+    """从指定目录按绝对路径加载 cuBLAS；该目录没有这份库时返回 ``None``。
+
+    先把同目录的 ``libcublasLt`` 钉住：``libcublas.so.12`` 依赖它，而系统
+    里可能已经有一份被别的库加载过的 Lt。只用绝对路径加载主库、让动态
+    链接器按 RPATH 找 Lt 时，两者可能来自不同版本。Lt 预加载失败不致命
+    （少见：发行版把它并进主库），主库仍会按自己的 RPATH 找。
+    """
+    windows = os.name == "nt"
+    name = "cublas64_12.dll" if windows else "libcublas.so.12"
+    path = os.path.join(directory, name)
+    if not os.path.exists(path):
+        return None
+    lt_name = "cublasLt64_12.dll" if windows else "libcublasLt.so.12"
+    lt_path = os.path.join(directory, lt_name)
+    if os.path.exists(lt_path):
+        try:
+            ctypes.CDLL(lt_path, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+        except OSError:
+            pass
+    try:
+        return ctypes.CDLL(path)
+    except OSError:
+        return None
 
 
 def _ptr(array) -> ctypes.c_void_p:
