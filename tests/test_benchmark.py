@@ -456,6 +456,10 @@ class TestLMTrainCompare(unittest.TestCase):
             )
 
     def test_torch_parameters_are_independent_copies(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("没有安装 torch")
         bench, torch, spec, graph, store, batch, params, tables = self._setup()
         before = {name: store[name].copy() for name in store.names}
         with torch.no_grad():
@@ -465,6 +469,10 @@ class TestLMTrainCompare(unittest.TestCase):
             np.testing.assert_array_equal(store[name], before[name])
 
     def test_cli_runs_end_to_end_on_cpu(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            torch = None
         from benchmarks.lm_train_compare import main
 
         buf = StringIO()
@@ -474,7 +482,11 @@ class TestLMTrainCompare(unittest.TestCase):
                 "--burst", "1", "--warmup", "0", "--seq", "8", "--batch", "2",
             ])
         self.assertEqual(code, 0)
-        self.assertIn("aetherflow", buf.getvalue())
+        if torch is None:
+            # CI 的 cpu 作业只装 numpy：此时脚本应干净地跳过而不是报错。
+            self.assertIn("跳过", buf.getvalue())
+        else:
+            self.assertIn("aetherflow", buf.getvalue())
 
 
 if __name__ == "__main__":
