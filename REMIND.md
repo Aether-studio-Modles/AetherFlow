@@ -43,6 +43,13 @@
   更早一版在另一台 V100 上得到 226.4 对 128.8 ms（落后 1.76×），真因是进程加载了
   系统 CUDA 12.4 的 `libcublas`（f32 GEMM 走通用的 `magma_sgemmEx`）；现在优先加载
   pip wheel 的 12.6，走 `volta_sgemm`。两台实例的 torch 数字本身也不同，不能跨机相除。
+- **一步耗时的内核分解**（5.375）：修复后用 nsys 采 4 步，kernel 合计 109.7 ms/步
+  （计时 123.3 是插桩放大约 6.6 ms）。构成为 GEMM 53.9（46%）、逐元素/归约/搬运
+  27.9（24%）、Adam 18.4（16%）、attention+softmax 9.1（8%）、框架侧约 7.0（6%）。
+  搬运 4.3 ms 逐项定位到 q/k/v 布局转置、`repeat_kv` 扩头、ctx 回写、RoPE 反向的
+  slice/concat 与 `lm_head` 分块拼接；单次拷贝 3.5 µs 里约 2.5 µs 是固定开销，
+  改成 stride 视图的收益上限约 2 ms 且可能被非合并访存抵消，因此先不做。试过的
+  `sum_to` reshape 简化在执行图里没有效果（转置已被 5.374 的折叠吃掉），已 revert。
 - **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
