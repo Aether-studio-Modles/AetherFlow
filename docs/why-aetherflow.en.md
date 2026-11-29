@@ -81,15 +81,25 @@ Every claim gets correctness evidence before it gets a number:
 - every optimization ships with an ablation that turns the fusion off and proves
   bitwise equality.
 
-This is why the numbers here are often unflattering: a training step of 0.5B is
-**1.76× slower** than torch eager. We keep the number and label it "the gap has
-not yet been decomposed per operator" instead of switching to a friendlier
-measurement protocol. The next step is to split the step into forward / backward /
-optimizer and then per node, and only then choose where to work — cuBLASLt
-algorithm selection, epilogue fusion in backward, and vectorization of the
-elementwise kernels are all candidates; no measurement, no patch.
+This is why the numbers were unflattering for a while: the first 0.5B training
+step was **1.76× slower** than torch eager. We kept that number, labelled it "the
+gap has not yet been decomposed per operator", and then decomposed it — first in
+phases (forward / backward / optimizer), then per node with nsys. Almost all of
+the gap was in GEMM, and the reason was not our code: the process loaded the
+system CUDA 12.4 `libcublas`, which dispatches f32 GEMM to the generic
+`magma_sgemmEx`; torch loaded the pip 12.6 build via its wheel RPATH and got the
+`volta_sgemm` kernels. On the same V100 that is 8.8 vs 12.4 TFLOPS, and 189 vs
+116 ms for the whole step. After making library loading prefer the pip directory,
+the step dropped to 116.7 ms against 151.4 ms for torch eager on that machine
+(DESIGN 5.374).
 
-The scale this produces: 127 IR operators, 3800 tests (464 skipped locally, ruff
+So the order here is: a number first, then a decomposition, and only then code —
+and the cause is often "we loaded the wrong build of someone else's library",
+not "our kernels are too slow". cuBLASLt algorithm selection, epilogue fusion in
+backward, and vectorization of the elementwise kernels are still candidates; no
+measurement, no patch.
+
+The scale this produces: 127 IR operators, 3806 tests (466 skipped locally, ruff
 clean); the reference backend covers all 196 conformance cases, CUDA covers 126
 operators with 3 refusals declared by capability, HIP covers 121 with 10 refusals
 (including FFT, which has no rocFFT binding).
@@ -106,10 +116,13 @@ from "hand-written kernels beat cuBLAS":
 | `transformer_block` graph replay (HIP) | 5.90 → 0.83 ms | Dozens of kernel launches collapse into one |
 | Startup (kernel cache hit) | 0.472 → 0.213 s | Compilation artifacts are persisted per toolchain version |
 
-Conversely, GEMM peak throughput, wide-channel 3×3 convolutions, and full-step
-training at 0.5B scale are not where AetherFlow wins. The 1.4–3.7× gap on
-convolutions in BENCHMARKS comes from exactly this: host cost is no longer the
-bottleneck, and what remains is the GEMM itself.
+Conversely, GEMM peak throughput and wide-channel 3×3 convolutions are still not
+where AetherFlow wins: the 1.4–3.7× gap on convolutions in BENCHMARKS comes from
+exactly this — host cost is no longer the bottleneck, and what remains is the GEMM
+itself. Full-step training at 0.5B is now 1.30× faster, but that gain comes from
+graph replay collapsing torch eager's per-operator dispatch; both sides run the
+same GEMM kernels. The distinction matters — do not read it as "our GEMM is
+faster".
 
 ## What we do not do
 

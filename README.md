@@ -283,10 +283,17 @@ Python 派发、接口内部复制及同步；训练暂不支持 `--compile`。�
 
 0.5B 规模另走 `benchmarks/lm_train_compare.py`（Qwen2.5-0.5B 结构、630.2M 参数、
 seq 128 / batch 1、f32，前向 + 交叉熵 + 反向 + Adam）。V100-SXM2-32GB 上
-2026-11-28 实测：AetherFlow 226.4 ms/步（4.42 step/s、565 tok/s），torch eager
-128.8 ms/步（7.76 step/s、994 tok/s）——损失 11.941039 两侧相对差 0、抽检参数
-最大绝对差 ≤1.7e-9，算的是同一件事；吞吐这一项 AetherFlow **落后 1.76×**，
-差距尚未逐算子分解，如实列出（DESIGN 5.364）。
+2026-11-29 实测：AetherFlow 116.7 ms/步（8.57 step/s、1097 tok/s），torch eager
+151.4 ms/步（6.61 step/s、846 tok/s）——损失 11.941039 两侧相对差 0、抽检参数
+最大绝对差 ≤1.7e-9，算的是同一件事；吞吐这一项 AetherFlow **快 1.30×**
+（DESIGN 5.374）。
+
+这个反超不等于"自研内核比 cuBLAS 快"：GEMM 两边跑的是同一份 cuBLAS 的同一批
+内核，差别在 torch eager 的逐算子 Python 派发，被 AetherFlow 的图重放压掉了。
+更早一版曾在另一台 V100 上得到 AetherFlow 226.4 / torch 128.8 ms（落后 1.76×），
+那一版加载到了系统 CUDA 12.4 的 `libcublas`，f32 GEMM 被分派到通用的
+`magma_sgemmEx`；现在优先加载 pip wheel 的 12.6，走 `volta_sgemm` 专用内核。
+两台实例的 torch 数字本身也不同（128.8 对 151.4），跨机数字不能相除。
 
 A800-SXM4-40GB（CUDA 12.9 / cupy 14.2 / `graph_mode="off"`，单位 ms）：
 

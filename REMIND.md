@@ -35,11 +35,14 @@
   `Sequence[Split, ByteLevel]` 的预分词按白名单映射到参数化扫描器（GPT-2 /
   Qwen2 / Llama-3 三条谱系），与 transformers 逐 id 对拍 36 条文本 0 差异；
   `apply_chat_template` 只渲染 ChatML，其它 Jinja 模板显式拒绝。
-- **0.5B 一步的同机对照**（5.364）：V100 上同一份权重、同一批 token、f32，
-  Qwen2.5-0.5B（seq 128 / batch 1）一步 226.4 ms（4.42 step/s、565 tok/s），
-  torch eager 128.8 ms（7.76 step/s、994 tok/s）；损失 11.941039 两侧相对差 0，
-  抽检参数最大绝对差 ≤1.7e-9，算的是同一件事。**吞吐落后 1.76×**，差距尚未
-  逐算子分解，如实发布，不做优劣包装。
+- **0.5B 一步的同机对照**（5.364，5.374 修正）：V100 上同一份权重、同一批 token、
+  f32，Qwen2.5-0.5B（seq 128 / batch 1）一步 116.7 ms（8.57 step/s、1097 tok/s），
+  torch eager 151.4 ms（6.61 step/s、846 tok/s）；损失 11.941039 两侧相对差 0，
+  抽检参数最大绝对差 ≤1.7e-9，算的是同一件事。**吞吐快 1.30×**——GEMM 两边是
+  同一批 cuBLAS 内核，收益来自图重放压掉 torch eager 的逐算子派发。
+  更早一版在另一台 V100 上得到 226.4 对 128.8 ms（落后 1.76×），真因是进程加载了
+  系统 CUDA 12.4 的 `libcublas`（f32 GEMM 走通用的 `magma_sgemmEx`）；现在优先加载
+  pip wheel 的 12.6，走 `volta_sgemm`。两台实例的 torch 数字本身也不同，不能跨机相除。
 - **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
@@ -613,9 +616,9 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
   跳过，均 OK；ruff 通过。
 - 阶段 6（进行中）：对比主流训练框架的补缺，按 P0 → P1 → P2 逐项提交。
   P0-1 真实 HF 词表（DESIGN 5.363）已完成；P0-2 训练吞吐对标（DESIGN 5.364）
-  已完成：V100 0.5B f32 上 AetherFlow 4.42 step/s（226.4 ms/步、565 tok/s）
-  对 torch eager 7.76 step/s（128.8 ms/步、994 tok/s），损失与参数逐位对齐；
-  差距尚未逐算子分解，先发布真实数字，不做优劣包装。P0-3 融合算子已完成
+  已完成，5.374 修正了当时的 1.76× 落后：真因是进程加载了系统 CUDA 12.4 的
+  `libcublas`，f32 GEMM 落到通用的 `magma_sgemmEx`；改为优先加载 pip wheel 的
+  12.6 后，同一张 V100 上整步 116.7 ms 对 torch eager 151.4 ms（1.30× 快）。P0-3 融合算子已完成
   （5.365）：chunked cross-entropy 与 fused RoPE；fused RMSNorm+residual 卡在
   IR 的 `Value` 单输出模型上（一个节点只能有一个输出），梯度检查点确认由已有的
   激活重算覆盖（5.75 / 5.88），不新增。P0-4 HF 导出已完成（5.366）：V100 上
@@ -641,12 +644,25 @@ HSA_ENABLE_DXG_DETECTION=1 python -m unittest discover -s tests -t .
 
 **V100 远端环境（2026-11-28 更新）**
 
-- 入口：移动 `ssh root@223.109.239.36 -p 24124`；电信
-  `ssh vipuser@180.127.11.177 -p 24124`（密码 `Ahg4EeNo`，`sudo` 同密码；
-  vipuser 不能直接写 `/root`，用 `echo 密码 | sudo -S ...`）。旧端口 24432 已失效。
-- 代码：`/root/afv3`，非 git 仓库，把工作区打成 tar（排除 `.git` /
-  `__pycache__` / `build`）后 sftp 上传、`tar xzf ... -C /root/afv3` 覆盖同步
-  （包约 2 MB）。移动入口的 root 无法 sftp 写 `/tmp`，改上传到 `/root/`。
+- 入口（2026-11-29 新开实例）：移动 `ssh root@223.109.239.36 -p 24520`；电信
+  `ssh root@180.127.11.177 -p 24520`（用户 `root`，密码 `eiN3eiw7`）。上一台
+  实例（端口 24124、用户 vipuser、密码 `Ahg4EeNo`）已释放。
+- 代码：`/root/af_perf`，**git 仓库**，`origin` 指 GitHub，直接
+  `git fetch origin && git reset --hard origin/main` 同步。不要在远端手改代码：
+  改动会被下一次 reset 吞掉，先在本地提交再拉。跑 `benchmarks/` 下的脚本要
+  `PYTHONPATH=/root/af_perf`；Python 是 `/root/tvenv/bin/python`（3.10.12）。
+- 卡：Tesla V100-SXM2-32GB（PG503-216）、驱动 550.127.05、`clocks.max.sm` 1530
+  MHz；`nvidia-smi -lgc 1530,1530` 可锁频、`-rgc` 复位。`--query-gpu` 只查单字段
+  （`clocks.sm` 可以，`clocks.sm,power.draw` 会报错）。
+- nsys / ncu 在 `/usr/local/cuda/bin/`（2023.4.4）。CUDA Graph 内的 kernel 要加
+  `--cuda-graph-trace=node` 才展开；配合
+  `--capture-range=cudaProfilerApi --capture-range-end=stop` 与脚本里的
+  `ctypes.CDLL("libcudart.so.12").cudaProfilerStart()`。
+- **cuBLAS 版本会改变 f32 GEMM 的内核分派（5.374）**：系统 CUDA 12.4 的
+  `libcublas` 在 V100 上走通用的 `magma_sgemmEx`（8.8 TFLOPS），pip wheel 的 12.6
+  走 `volta_sgemm`（12.4 TFLOPS），整步 189 对 116 ms。torch 进程快是因为它按
+  wheel 的 RPATH 先加载了后者。现在 `cublas.py` 优先加载 pip 目录；遇到"同一份
+  代码换个进程就慢一倍"，先看 `/proc/self/maps` 里的 `libcublas`，别先怀疑内核。
 - 模型：`/root/models/Qwen2.5-0.5B/`（`config.json` + `model.safetensors` 988 MB
   bf16 + `tokenizer.json`）。
 - Python 3.10 + numpy 2.2.6 + cupy-cuda12x 14.2.0 + **torch 2.13.0+cu126**（2026-11-28
@@ -1458,8 +1474,12 @@ adam_update(param, grad, m, v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)
 精度：10 步后参数 max_abs = 2.98e-8（f32 舍入级，来自编译器的 FMA 收缩）；
 Trainer 5 步设备态与主机态 loss 完全相同、参数差 0.0。
 
-**未做**：CUDA / HIP 侧没有注册 `adam_update`（cupy 模块是第三方的，不能
-直接挂函数；要吃得做一层模块代理，收益与风险不划算）。天数内核在
+**CUDA 侧已接上（2026-11-29）**：`array_module` 对 cupy 数组返回薄代理
+`_CupyOps`，只补 `adam_update`，其余属性经 `__getattr__` 转发给 cupy 本身——
+直接给 cupy 模块挂属性会污染同进程里别人的命名空间。0.5B 一步 109.9 → 19.2 ms。
+`RawKernel` 的标量必须显式传 numpy 标量（`np.float32` / `np.int64`）：cupy 把
+Python float 当 float64、int 当 int32，签名错位会让后面每个参数整体偏移，结果
+是一整片 NaN。HIP 侧仍未接（hipRTC 下 `RawKernel` 未验证）。天数内核在
 `aetherflow_iluvatar/iluvatar_af/runtime.py`，签名与上面一致。
 
 ---

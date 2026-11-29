@@ -23155,6 +23155,11 @@ cuDNN/torch 的 TF32 开关，谁都没有精度捷径。
 都在 0.4% 内，不是单次抖动造成的差。**这张表不把 AetherFlow 写成赢家**：0.5B 上
 它慢 1.76×，这是要如实发布的现状。
 
+> **5.374 已修正这一节。** 差距的根因不是内核或图调度，而是进程加载到了系统
+> CUDA 12.4 的 `libcublas`（f32 GEMM 走通用的 `magma_sgemmEx`）。改为优先加载
+> pip wheel 的 12.6 后，同一张 V100 上整步 116.7 ms，同机 torch eager 151.4 ms。
+> 下面的数字与"慢 1.76×"保留为历史记录。
+
 **显存**（两种口径，不并列比较，理由见 5.251 与 5.288）：
 
 - torch 实测峰值 `max_memory_allocated`：12055 MiB（eager 反向把中间值全留着）；
@@ -23767,5 +23772,90 @@ sum` / `rescale` 写成 IR 上的显式状态（或 loop IR 的循环携带量�
 
 **验收。** 本轮没有代码改动：这一节只记录"不做"的理由与将来要补的能力。
 全量仍是 **3800 / 464 跳过 OK**。
+
+### 5.374　整步慢 1.76× 的真因：加载了哪一份 cuBLAS
+
+**现象**。5.364 那张表里，0.5B 一步 AetherFlow 226.4 ms、torch eager 128.8 ms。
+按 5.364 自己定的规矩，先分解再动手。分解的结果与"我们的内核不够快"无关：
+差距几乎全部来自 **f32 GEMM 落到了哪个内核**。
+
+**逐节点看**。同一份代码、同一批 token，nsys 采 4 步（CUDA Graph 内 kernel 用
+`--cuda-graph-trace=node` 展开）：
+
+| 项 | 系统库（修复前） | pip 库（torch 进程） |
+|---|---|---|
+| sgemm 合计 / 4 步 | 509 ms（1848+676+676 次 `magma_sgemmEx`） | 212 ms（`volta_sgemm` 系列） |
+| `ew_bcast` | 35.72 ms | 35.81 ms |
+| `attention_fwd` | 35.51 ms | 35.56 ms |
+| `ew_bin` | 18.85 ms | 18.55 ms |
+| `reduce_sum_last` | 17.79 ms | — |
+| `cupy_copy` | 13.92 ms | 13.90 ms |
+| `adam` | 73.90 ms | 73.95 ms |
+
+非 GEMM 那几行两边逐项相同——差异不在我们的内核，也不在图调度，只在一类 kernel。
+
+**根因**。`/proc/self/maps` 显示：只用 cupy 的进程加载的是
+`/usr/local/cuda-12.4/targets/x86_64-linux/lib/libcublas.so.12.4.2.65`，torch 进程
+加载的是 `/root/tvenv/.../nvidia/cublas/lib/libcublas.so.12`（12.6）。前者在
+V100（sm_70）上把 f32 GEMM 分派给通用的 `magma_sgemmEx`，后者给
+`volta_sgemm_128x32_nn` 这类架构专用 tile。
+
+最小复现（单次 4096³ f32 GEMM，同一进程内切换预加载的库）：
+
+| 加载方式 | 时间 | 算力 |
+|---|---|---|
+| 系统 CUDA 12.4 | 15.628 ms | 8.79 TFLOPS |
+| 预加载 wheel 12.6 | 11.120 ms | 12.36 TFLOPS |
+| 同进程已 `import torch` | 10.238 ms | 13.42 TFLOPS |
+
+第三条不是"torch 有魔法"——它只是已经把 12.6 拉进了进程。早前"`import torch`
+让 Graph replay 快一倍"的结论是错的，真正变的是库。
+
+**排除过的**（每项都保持 189.0 ms 左右）：锁频 `nvidia-smi -lgc 1530,1530`
+（仍 189.0）、cuBLAS workspace 8 / 32 MB（189.0）、
+`cudaSetDeviceFlags(cudaDeviceScheduleSpin)`（189.2）、捕获前 eager 预热
+（189.0）、`CUBLAS_WORKSPACE_CONFIG=:4096:8`（189.2）、`import torch` 带来的
+环境变量（无差异）。这些都不是原因，列出来是为了说明"为什么最后才怀疑库"。
+
+**修复**。`aetherflow/backends/cuda/cublas.py` 的加载顺序改成：
+
+1. `AETHERFLOW_CUBLAS_LIB` 显式指定——加载失败直接抛错，**不回退**。写错路径却
+   悄悄用了另一份库，会让同一个问题重新变成无从下手的谜；
+2. pip 包目录：`importlib.util.find_spec("nvidia.cublas")` 的
+   `submodule_search_locations` 各拼 `lib`，再用 `site.getsitepackages()` /
+   `getusersitepackages()` 兜一次（`nvidia/` 是 namespace 包，`find_spec` 可能
+   解析不到）；加载主库前先把同目录的 `libcublasLt.so.12` 钉住，避免 Lt 来自
+   另一个版本；
+3. 原来的 `find_library("cublas")` 与发行版命名候选。
+
+不用 `import nvidia.cublas`：那是个只有 `lib/` 的 namespace 包，import 它没有
+副作用也没必要。
+
+**验收**。
+
+- 单脚本 on/off（`MODE=plain` 前后各跑一次同一份 `train_bench`）：189.0 →
+  **116.5 ms**，5 个样本全是 116.5；`/proc/self/maps` 确认主库与 Lt 都来自 pip 目录。
+- 官方基准（`--rounds 5 --burst 3 --warmup 3`，both 交替）：**AetherFlow 116.7
+  ms/步（8.57 step/s、1097 tok/s），torch eager 151.4 ms/步（6.61 step/s、
+  846 tok/s）**；损失 11.941039 两侧相对差 0，抽检参数最大绝对差 ≤1.7e-9。
+- 本地 3806 用例 OK（466 跳过）、ruff 通过；新增 `tests/test_cublas.py` 钉住
+  "覆盖值报错含路径""pip 目录先于系统查找""目录去重"三条。
+
+**1.30× 这个数字怎么读**。GEMM 两边现在是同一批内核，剩下的差异来自 torch eager
+每个算子都要走一次 Python 派发，而 AetherFlow 用图重放把它压掉。所以这是 5.288
+那类"把派发压掉"的收益，不是"自研 GEMM 更快"。另外新旧两台实例的 torch 数字也
+不同（128.8 对 151.4），跨机不能相除——BENCHMARKS 3.1 已按两台机器分行列出。
+
+**同一轮另外两处**（与本条一起测的，各自独立提交）：
+
+- **batch=1 的 matmul 退回二维 GEMM**。`StridedBatched` 在 batch=1 下走另一套
+  算法选择，实测比普通 `Sgemm` 慢；同时三维视角让反向的转置无法被 GEMM 的转置位
+  吸收。
+- **前导维全为 1 的三维转置折叠进 GEMM**。训练图里的激活是 `(1, seq, hidden)`，
+  `dW = Xᵀ @ dY` 会生成 `perm=(0, 2, 1)` 的三维转置。它数值上就是一次二维转置，
+  不折叠的话 0.5B 反向会多出上百个只为搬运数据的 transpose 内核。
+- **Adam 融合**（早前完成的优化，此处一并记数）：`array_module` 对 cupy 数组
+  返回薄代理并补 `adam_update`，一次内核完成 m / v / 参数更新，109.9 → 19.2 ms。
+  代理不污染 `cupy` 模块本身。
 
 
