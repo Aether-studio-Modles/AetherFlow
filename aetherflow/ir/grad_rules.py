@@ -128,21 +128,15 @@ def sum_to(b, g, target_shape: Sequence[int]):
         return g
 
     if all(isinstance(d, int) for d in gs) and all(isinstance(d, int) for d in ts):
-        lnum = _prod(gs[:lead])
-        if lnum == 1:
-            # 前导维全为 1：沿它们求和就是"原值"，因此只需去掉这些长度 1 的
-            # 维，reshape 即可。转置到末尾那一步只为把多个前导维合并成一个
-            # 可归约的轴，这里没有可归约的东西，白白物化一次整张量（训练图
-            # 里激活是 ``(1, seq, hidden)``，反向的 ``sum_to`` 因此每层都拷
-            # 一份几百万元素的副本，见 DESIGN 5.375）。
-            return b.add_node("reshape", [g], {"shape": list(ts)})
         # 多出来的前导维整体求和：转置到 (目标维..., 前导维...)，二维化后归约。
         r = len(gs)
         perm = list(range(lead, r)) + list(range(lead))
         g = b.add_node("transpose", [g], {"perm": perm})
         knum = _prod(ts)
-        g = b.add_node("reshape", [g], {"shape": [knum, lnum]})
-        g = b.add_node("reduce_sum", [g], {"axis": -1, "keepdims": False})
+        lnum = _prod(gs[:lead])
+        if lnum != 1:
+            g = b.add_node("reshape", [g], {"shape": [knum, lnum]})
+            g = b.add_node("reduce_sum", [g], {"axis": -1, "keepdims": False})
         return b.add_node("reshape", [g], {"shape": list(ts)})
 
     r = len(gs)
