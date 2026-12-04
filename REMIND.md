@@ -1858,6 +1858,68 @@ LISTENING 上；git 不读系统代理，必须显式注入。
 
 ---
 
+## 融合反向 `fused_selective_scan_backward`（2026-12-04）
+
+**动机**：前向融合后只剩 `fused_selective_scan` 12 ms 级，但反向仍是组合图，
+固定成本 300 ms+。目标是把「重算 + 伴随」收进内核，只保留一次 h 的 HBM 往返。
+
+**结构**（两个内核 + 一个打包输出）：
+
+- 主内核 `fused_selective_scan_backward_source(states)`：线程铺法与前向一致
+  （一个线程一条 `(row, d)` 链）。阶段 1 正向重算 `h` 落 `hbuf`；阶段 2 倒扫，
+  `dh_t = dy_t·C_t + a_{t+1}·dh_{t+1}`，直接读写 `dhbuf[t+1]`，寄存器里只留
+  `anext[n]` / `dAl[n]`，同时写 `dx` / `ddt` / `dh0`，并把 `dA` / `dD` 原子累加。
+- 归约内核 `fused_selective_scan_backward_reduce_source(states)`：`dC`/`dB` 要沿
+  `d` 求和，另铺 `(t, row, lane)`，一个线程读 `d` 的一段，累加后原子写回。
+- **打包单输出**：IR 节点只允许一个输出，所以按
+  `dx | ddt | dA | dB | dC | dD | dh0` 拼成一维，VJP 里用
+  `slice(dim=0) + reshape` 拆成 7 个梯度。段长与总长由
+  `_fused_scan_bwd_layout` 统一算，算子 infer / 参考实现 / 设备层三处必须一致。
+
+**真机性能**（RX 7650 GRE / gfx1102，T=1024, B=4, D=1024, N=16, f32）：
+
+| 版本 | 反向耗时 | 备注 |
+|---|---|---|
+| 组合图反向 | ~320–350 ms | 基线 |
+| 融合反向（首版） | ~200–248 ms | 只快 ~35% |
+| 融合反向（归约修好） | **~70 ms** | 主内核 8.5 ms + 归约 5.6 ms |
+
+**关键踩坑（按影响排序）**：
+
+1. **归约内核慢 25 倍的真因**：`states` 写成运行期 `Scalar` 时，内层
+   `for (n < states)` 不展开，`float dc[16]` / `db[16]` 被动态索引打到
+   **local memory**，一次归约 150 ms。把循环边界改成编译期字面量
+   （`ns = Num(str(states))`）后降到 5.6 ms。**凡是模板参数能定死的循环，
+   边界就用字面量，不要用同名 Scalar**。
+2. `Bin` 渲染不加括号：复合操作数必须手动 `Paren`；`Cond`（三元）同样要外层
+   `Paren`，否则 `x * cond ? a : b` 优先级错。
+3. `hp` 的时间步长是 `elems * states`，不是 `states`；取相邻 t 时必须
+   `hp ± elems*states + n`。
+4. `ddt` 段偏移是 `seg = elems * steps`，不是 `elems`。
+5. `_flat_loop(count=...)` 的 `count` 名必须在 params 里有对应 `Scalar`，否则
+   渲染出未定义变量（`work` 那次）。
+6. IR 单输出限制是硬约束，不要试图让算子返回多输出。
+
+**WSL 真机运行模板**（本机 WSL 有 GPU，走 DXG 直通；细节见
+`g:/Cloumi/Nucleus/ARCHITECTURE.md`）：
+
+```bash
+wsl -e sh -c "export HSA_ENABLE_DXG_DETECTION=1; \
+  export HSA_OVERRIDE_GFX_VERSION=11.0.0; \
+  export PYTHONPATH=/mnt/g/Cloumi/aetherflow; \
+  cd /mnt/g/Cloumi/aetherflow && python3 <script>"
+```
+
+- 漏掉 `HSA_ENABLE_DXG_DETECTION=1` → `hipInit 失败（code=100）`。
+- HIP 后端没有 `be.synchronize()`；用
+  `from aetherflow.backends.hip import runtime as hip_runtime; hip_runtime.synchronize()`。
+- 计时脚本里 numpy 输入要先 `cp.ascontiguousarray` 成设备数组，否则内核参数
+  打包报 `内核参数类型不支持：ndarray`。
+- 不要把复合命令交给 `Select-Object -First N`，会提前关管道让 wsl 进程 exit -1；
+  用 `grep` / `tail` 在 wsl 内过滤。
+
+---
+
 ## 版本记录
 
 | 版本 | 日期 | 摘要 |

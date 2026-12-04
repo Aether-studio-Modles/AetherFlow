@@ -58,6 +58,8 @@ from ...lower.kernels import (
     layernorm_residual_last,
     lif_seq,
     fused_selective_scan,
+    fused_selective_scan_backward,
+    fused_selective_scan_backward_reduce,
     logsumexp_axis,
     maxpool2d,
     maxpool2d_backward,
@@ -2618,6 +2620,20 @@ def fused_selective_scan_source(states: int = 16) -> Kernel:
     生成；调用方的内核缓存键必须带上它。HIP 同样通过 ``__getattr__`` 复用。
     """
     return fused_selective_scan(states)
+
+
+def fused_selective_scan_backward_source(states: int = 16) -> Kernel:
+    """selective scan 融合反向主内核的 L2 描述（倒扫 + 逐元素梯度）。
+
+    与前向同一套线程铺法（一个 ``(row, d)`` 链），``states`` 是线程私有数组
+    长度、编译期常量，缓存键必须带上它。
+    """
+    return fused_selective_scan_backward(states)
+
+
+def fused_selective_scan_backward_reduce_source(states: int = 16) -> Kernel:
+    """selective scan 融合反向的 ``dC`` / ``dB`` 归约内核（沿 ``d`` 求和）。"""
+    return fused_selective_scan_backward_reduce(states)
 
 
 def scan_linear_backward_template() -> str:

@@ -147,6 +147,147 @@ class _ScanMixin:
         )
         return out
 
+    def _op_fused_selective_scan_backward(self, node, args, attrs):
+        """selective scan 的融合反向：两个内核，一个打包输出。
+
+        主内核用与前向相同的线程铺法（一个线程一条 ``(row, d)`` 链），正扫
+        重算 ``h`` 落 ``hbuf``，再倒扫伴随，把 ``dx`` / ``ddt`` / ``dh0`` 直接
+        写进打包输出、把 ``dA`` / ``dD`` 原子累加进去。``dC`` / ``dB`` 要沿
+        ``d`` 求和，另起一个按 ``(t, row, lane)`` 铺的归约内核。
+
+        打包顺序为 ``dx | ddt | dA | dB | dC | dD | dh0``，与 IR 参考实现
+        一致；``dA`` / ``dD`` 是原子目标，输出必须预先清零。
+        """
+        cp = self.cp
+        x, dt, A, B, C, D_skip, h0, dy = args
+        if x.ndim < 2:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan_backward 至少需要 "
+                f"(T, d) 两维，得到 {x.shape}"
+            )
+        if A.ndim != 2:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan_backward 的 A 应为二维 "
+                f"(d, n)，得到 {A.shape}"
+            )
+        steps = int(x.shape[0])
+        dims = int(x.shape[-1])
+        states = int(A.shape[-1])
+        if steps < 1 or dims < 1 or states < 1:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan_backward 需要正的 T / d / n，"
+                f"得到 x={x.shape}、A={A.shape}"
+            )
+        if tuple(int(v) for v in dt.shape) != tuple(int(v) for v in x.shape):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan_backward 的 dt 应与 x 同形 "
+                f"{tuple(x.shape)}，得到 {tuple(dt.shape)}"
+            )
+        if tuple(int(v) for v in dy.shape) != tuple(int(v) for v in x.shape):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan_backward 的 dy 应与 x 同形 "
+                f"{tuple(x.shape)}，得到 {tuple(dy.shape)}"
+            )
+        x = self._contig(x)
+        dt = cp.ascontiguousarray(dt)
+        A = cp.ascontiguousarray(A)
+        B = cp.ascontiguousarray(B)
+        C = cp.ascontiguousarray(C)
+        D_skip = cp.ascontiguousarray(D_skip)
+        h0 = cp.ascontiguousarray(h0)
+        dy = cp.ascontiguousarray(dy)
+        elems = int(x.size) // steps
+        rows = elems // dims
+        seg = elems * steps
+        dA_off = 2 * seg
+        dB_off = dA_off + dims * states
+        dC_off = dB_off + steps * rows * states
+        dD_off = dC_off + steps * rows * states
+        dh0_off = dD_off + dims
+        total = dh0_off + rows * dims * states
+        if elems == 0 or rows == 0:
+            return cp.zeros(total, dtype=x.dtype)
+        # 预清零只覆盖原子累加段（dA|dB|dC|dD，约 0.6MB）；dx/ddt/dh0 每个
+        # 元素都会被主内核写满，用 empty 省掉一整块 33MB 的 memset。
+        out = cp.empty(total, dtype=x.dtype)
+        out[dA_off : dD_off + dims] = 0
+
+        hbuf = cp.empty(elems * steps * states, dtype=x.dtype)
+        dhbuf = cp.empty(elems * steps * states, dtype=x.dtype)
+
+        main = self._kernel(
+            ("fused_selective_scan_backward", self._kind(x), states),
+            lambda: self.codegen.render(
+                self.codegen.fused_selective_scan_backward_source(states), x.dtype
+            ),
+            "fused_selective_scan_backward",
+        )
+        block, grid = self._grid("fused_selective_scan_backward", elems)
+        main(
+            (grid,),
+            (block,),
+            (
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D_skip,
+                h0,
+                dy,
+                hbuf,
+                dhbuf,
+                out,
+                np.int64(steps),
+                np.int64(elems),
+                np.int64(seg),
+                np.int64(rows),
+                np.int64(dims),
+                np.int64(states),
+                np.int64(dA_off),
+                np.int64(dD_off),
+                np.int64(dh0_off),
+            ),
+        )
+
+        lanes = 1
+        for cand in (8, 4, 2):
+            if dims % cand == 0:
+                lanes = cand
+                break
+        work = steps * rows * lanes
+        reduce = self._kernel(
+            ("fused_selective_scan_backward_reduce", self._kind(x), states),
+            lambda: self.codegen.render(
+                self.codegen.fused_selective_scan_backward_reduce_source(states),
+                x.dtype,
+            ),
+            "fused_selective_scan_backward_reduce",
+        )
+        block, grid = self._grid("fused_selective_scan_backward_reduce", work)
+        reduce(
+            (grid,),
+            (block,),
+            (
+                hbuf,
+                dhbuf,
+                dy,
+                dt,
+                x,
+                out,
+                np.int64(work),
+                np.int64(steps),
+                np.int64(elems),
+                np.int64(rows),
+                np.int64(dims),
+                np.int64(states),
+                np.int64(lanes),
+                np.int64(dB_off),
+                np.int64(dC_off),
+            ),
+        )
+        return out
+
     # ------------------------------------------------------------------
     # 前缀和 / 三角掩码（分块 SSM 的块内权重）
     # ------------------------------------------------------------------

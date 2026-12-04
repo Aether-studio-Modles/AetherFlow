@@ -643,25 +643,19 @@ def _scan_linear(ctx):
 
 @vjp("fused_selective_scan")
 def _fused_selective_scan(ctx):
-    """整段 selective scan 的反向：把前向重新组合出来，再沿用线性递归的伴随。
+    """整段 selective scan 的反向：一次融合算子算完全部 7 项梯度。
 
-    反向图里先重建 ``a = exp(dt*A)``、``b = dt*B*x``、``h = scan_linear(a,b,h0)``
-    ——它们本身就是已交付的 PORTABLE 节点，不需要新的反向原语。随后::
+    反向需要 ``h`` 与时序伴随 ``dh``，融合核心里都留在寄存器／线程内推进：
+    正扫重算 ``h`` 落一份 ``hbuf``，倒扫按
+    ``dh_t = dy_t·C_t + a_{t+1}·dh_{t+1}`` 递推，顺手算出
+    ``dC`` / ``da`` / ``du`` / ``dx`` / ``ddt`` / ``dA`` / ``dD`` / ``dh0``。
+    两次扫描都只有一个线程走一条 ``(row, d)`` 链，没有 ``(T, ..., d, n)``
+    的中间张量落 HBM。
 
-        dh_y  = h ⊙ dy ⊙ C          # y = Σ_n h_n C_n 的伴随
-        dh    = scan_linear_backward(a, dh_y)
-        dC    = Σ_d dh_y
-        da    = dh ⊙ h_prev         # h_{-1} = h0，pad + slice 平移
-        dh0   = a_0 ⊙ dh_0
-        du    = da ⊙ a              # d exp(u) = exp(u) du，u = dt*A
-        db    = dh                  # b 只线性进入递推
-        dx    = db ⊙ dt ⊙ B + dy ⊙ D
-        ddt   = du ⊙ A + db ⊙ B ⊙ x
-        dA    = Σ du ⊙ dt           # 归约到 (d, n)
-
-    前向把 h 留在寄存器里不落 HBM，反向则显式重建它——与 Mamba 训练期的
-    "重算换显存"同一个取舍；代价是反向多一次 scan_linear，换来反向图仍然
-    只有 PORTABLE 节点、能被任意后端执行。
+    单节点只能有一个输出，所以算子返回按
+    ``dx | ddt | dA | dB | dC | dD | dh0`` 打包的一维张量；这里按段
+    ``slice`` + ``reshape`` 拆回各自的形状。各段长度全部来自静态形状，
+    与 ``_ref_fused_selective_scan_backward`` 的拼接顺序一一对应。
     """
     b, g = ctx.b, ctx.g
     x, dt, A, B, C, D_skip, h0 = (ctx.input(i) for i in range(7))
@@ -672,74 +666,30 @@ def _fused_selective_scan(ctx):
     if steps < 1:
         raise NoGradientError(f"fused_selective_scan 的时间维必须 >= 1，得到 {steps}")
 
-    def rs(value, shape):
-        return b.add_node("reshape", [value], {"shape": list(shape)})
-
-    def red(value, axis):
-        return b.add_node("reduce_sum", [value], {"axis": axis, "keepdims": False})
-
-    x_ext = rs(x, (*xshape, 1))
-    dt_ext = rs(dt, (*xshape, 1))
-    dy_ext = rs(g, (*xshape, 1))
-    bc_shape = (steps, *lead, 1, n)
-    B_ext = rs(B, bc_shape)
-    C_ext = rs(C, bc_shape)
-
-    a = b.add_node("exp", [b.add_node("mul", [dt_ext, A])])
-    bval = b.add_node("mul", [b.add_node("mul", [dt_ext, B_ext]), x_ext])
-    h = b.add_node("scan_linear", [a, bval, h0])
-
-    # y = Σ_n h_n C_n：对 h 的伴随是 dy ⊙ C，对 C 的伴随是 dy ⊙ h——
-    # 两者不是同一个张量，别把 dh_y 直接拿去归约成 dC。
-    dh_y = b.add_node("mul", [dy_ext, C_ext])
-    dC = red(b.add_node("mul", [h, dy_ext]), -2)
-    dh = b.add_node("scan_linear_backward", [a, dh_y])
-
-    # h_prev = [h0, h_0, ..., h_{T-2}]，与 scan_linear 的反向同一手法。
+    packed = b.add_node(
+        "fused_selective_scan_backward", [x, dt, A, B, C, D_skip, h0, g]
+    )
+    elems = _prod(xshape) // steps
+    rows = elems // d
+    seg = elems * steps
+    bc_shape = (*xshape[:-1], n)
     tail = (*lead, d, n)
-    shifted = b.add_node(
-        "slice",
-        [b.add_node("pad", [h], {"dim": 0, "before": 1, "after": 0})],
-        {"dim": 0, "start": 0, "stop": steps},
-    )
-    init = b.add_node(
-        "pad",
-        [rs(h0, (1, *tail))],
-        {"dim": 0, "before": 0, "after": steps - 1},
-    )
-    h_prev = b.add_node("add", [shifted, init])
-    da = b.add_node("mul", [dh, h_prev])
-    dh0 = rs(
-        b.add_node(
-            "mul",
-            [
-                b.add_node("slice", [dh], {"dim": 0, "start": 0, "stop": 1}),
-                b.add_node("slice", [a], {"dim": 0, "start": 0, "stop": 1}),
-            ],
-        ),
-        tail,
-    )
 
-    du = b.add_node("mul", [da, a])
-    ddt = red(b.add_node("mul", [du, A]), -1)
-    dA = sum_to(b, b.add_node("mul", [du, dt_ext]), (d, n))
+    def take(offset: int, count: int, shape: Tuple[int, ...]):
+        piece = b.add_node(
+            "slice",
+            [packed],
+            {"dim": 0, "start": offset, "stop": offset + count},
+        )
+        return b.add_node("reshape", [piece], {"shape": list(shape)})
 
-    dx = b.add_node(
-        "add",
-        [
-            red(b.add_node("mul", [b.add_node("mul", [dh, dt_ext]), B_ext]), -1),
-            sum_to(b, b.add_node("mul", [g, D_skip]), xshape),
-        ],
-    )
-    ddt = b.add_node(
-        "add",
-        [
-            ddt,
-            red(b.add_node("mul", [b.add_node("mul", [dh, B_ext]), x_ext]), -1),
-        ],
-    )
-    dB = red(b.add_node("mul", [b.add_node("mul", [dh, dt_ext]), x_ext]), -2)
-    dD = sum_to(b, b.add_node("mul", [g, x]), (d,))
+    dx = take(0, seg, xshape)
+    ddt = take(seg, seg, xshape)
+    dA = take(2 * seg, d * n, (d, n))
+    dB = take(2 * seg + d * n, steps * rows * n, bc_shape)
+    dC = take(2 * seg + d * n + steps * rows * n, steps * rows * n, bc_shape)
+    dD = take(2 * seg + d * n + 2 * steps * rows * n, d, (d,))
+    dh0 = take(2 * seg + d * n + 2 * steps * rows * n + d, rows * d * n, tail)
     return (dx, ddt, dA, dB, dC, dD, dh0)
 
 

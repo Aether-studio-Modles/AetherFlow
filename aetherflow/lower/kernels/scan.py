@@ -5,10 +5,12 @@ from __future__ import annotations
 from ..kernel import (
     ArrayDecl,
     Assign,
+    AtomicAdd,
     Bin,
     Call,
     Cond,
     For,
+    If,
     Index,
     Kernel,
     Let,
@@ -1205,5 +1207,694 @@ def fused_selective_scan(states: int) -> Kernel:
             index="i",
             count="elems",
             stride="stride",
+        ),
+    )
+
+
+def fused_selective_scan_backward(states: int) -> Kernel:
+    """selective scan 的融合反向：重算 h、倒扫伴随、一次写回全部梯度。
+
+    线程铺法和前向一致——一个线程负责一条 ``(row, d)`` 链。整段分两阶段：
+
+    1. **正扫重算 h**，把每一步的 ``states`` 个分量写进 ``hbuf``。前向不落
+       ``(T, ..., D, N)`` 的中间量，反向要 ``h_{t-1}`` 就只能这样换一次显存。
+    2. **倒扫伴随**，``dh_t = dy_t·C_t + a_{t+1}·dh_{t+1}``，随后逐项求
+       ``da = dh_t·h_{t-1}``、``du = da·a_t``，直接写出 ``dx`` / ``ddt`` /
+       ``dh0``，并把 ``du·dt``（dA）与 ``dy·x``（dD）累加在线程里，最后
+       atomic 一次。``dC`` / ``dB`` 要沿 ``d`` 归约，交给
+       :func:`fused_selective_scan_backward_reduce`。
+
+    为什么要融合：组合图把 ``a`` / ``b`` / ``h`` / ``h_prev`` / ``da`` / ``du``
+    各写一份 ``(T, ..., D, N)``，T=1024 / B=4 / D=1024 / N=16 时单层反向
+    超过 1.6 GB 的中间量；融合后只有 ``hbuf``（正扫写、倒扫读）和 ``dhbuf``
+    （倒扫写、归约读）两份，其余全在寄存器里。
+
+    输出是一段打包缓冲（单节点只能有一个输出），各段偏移由调用方按下面的
+    顺序给出 ``dA_off`` / ``dD_off`` / ``dh0_off``：``dx``（``elems*steps``）、
+    ``ddt``（同）、``dA``（``d*states``）、``dB``（``steps*rows*states``）、
+    ``dC``（同）、``dD``（``d``）、``dh0``（``rows*d*states``）。``dx`` / ``ddt``
+    在这里直接写；``dA`` / ``dD`` 是 atomic 目标，调用方必须先清零。
+    """
+    if isinstance(states, bool) or not isinstance(states, int) or states <= 0:
+        raise ValueError(
+            f"fused_selective_scan_backward 的 states 必须是正整数，得到 {states!r}"
+        )
+
+    i = Var("i")
+    # 64 位除法在 GPU 上走软件路径、很贵；di / row 只依赖线程号，提到
+    # 循环外算一次，两个阶段的内层循环直接复用。
+    d = Var("di")
+    r = Var("row")
+
+    def xp_at(t):
+        # (t, i) 在 (T, elems) 里的位置；t 可能是 t-1 这类复合式，先括起来
+        return Bin("+", Paren(Bin("*", Paren(t), Var("elems"))), i)
+
+    def hp_at(t):
+        # (t, i) 在 (T, elems, states) 里的起点：x / dt / hbuf 三者同形
+        return Paren(Bin("*", Paren(xp_at(t)), Var("states")))
+
+    def nb_at(t):
+        # 每个 (t, row) 在 B / C 的 (T, rows, states) 里的起点
+        return Bin(
+            "+",
+            Paren(
+                Bin(
+                    "*",
+                    Paren(t),
+                    Paren(Bin("*", Var("rows"), Var("states"))),
+                )
+            ),
+            Paren(Bin("*", r, Var("states"))),
+        )
+
+    def a_at(n):
+        return Load(
+            "A", Bin("+", Paren(Bin("*", Paren(d), Var("states"))), n)
+        )
+
+    def b_at(n):
+        return Load("B", Bin("+", Var("nb"), n))
+
+    def c_at(n):
+        return Load("C", Bin("+", Var("nb"), n))
+
+    def init_zero():
+        return (
+            Assign(Index("anext", Var("n")), Num("0.f")),
+            Assign(Index("dAl", Var("n")), Num("0.f")),
+        )
+
+    return Kernel(
+        name="fused_selective_scan_backward",
+        params=(
+            Tensor("x"),
+            Tensor("dt"),
+            Tensor("A"),
+            Tensor("B"),
+            Tensor("C"),
+            Tensor("Dk"),
+            Tensor("h0"),
+            Tensor("dy"),
+            Tensor("hbuf", read_only=False),
+            Tensor("dhbuf", read_only=False),
+            Tensor("out", read_only=False),
+            Scalar("long long", "steps"),
+            Scalar("long long", "elems"),
+            Scalar("long long", "seg"),
+            Scalar("long long", "rows"),
+            Scalar("long long", "dims"),
+            Scalar("long long", "states"),
+            Scalar("long long", "dA_off"),
+            Scalar("long long", "dD_off"),
+            Scalar("long long", "dh0_off"),
+        ),
+        body=_flat_loop(
+            (
+                Let("const long long", "di", Bin("%", i, Var("dims"))),
+                Let("const long long", "row", Bin("/", i, Var("dims"))),
+                # ---- 阶段 1：正扫重算 h，落 hbuf ----
+                ArrayDecl("float", "h", states, None),
+                For(
+                    "n",
+                    Num("0"),
+                    Var("states"),
+                    Num("1"),
+                    (
+                        Assign(
+                            Index("h", Var("n")),
+                            Load(
+                                "h0",
+                                Bin(
+                                    "+",
+                                    Paren(Bin("*", i, Var("states"))),
+                                    Var("n"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    incr="++",
+                ),
+                For(
+                    "t",
+                    Num("0"),
+                    Var("steps"),
+                    Num("1"),
+                    (
+                        Let("const long long", "xp", xp_at(Var("t"))),
+                        Let("const float", "xv", Load("x", Var("xp"))),
+                        Let("const float", "dtv", Load("dt", Var("xp"))),
+                        Let("const long long", "nb", nb_at(Var("t"))),
+                        Let("const long long", "hp", hp_at(Var("t"))),
+                        For(
+                            "n",
+                            Num("0"),
+                            Var("states"),
+                            Num("1"),
+                            (
+                                Let(
+                                    "const float",
+                                    "av",
+                                    Call(
+                                        "expf",
+                                        (
+                                            Bin(
+                                                "*",
+                                                Var("dtv"),
+                                                a_at(Var("n")),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                Assign(
+                                    Index("h", Var("n")),
+                                    Bin(
+                                        "+",
+                                        Bin(
+                                            "*", Var("av"), Index("h", Var("n"))
+                                        ),
+                                        Bin(
+                                            "*",
+                                            Paren(
+                                                Bin(
+                                                    "*", Var("dtv"), b_at(Var("n"))
+                                                )
+                                            ),
+                                            Var("xv"),
+                                        ),
+                                    ),
+                                ),
+                                Store(
+                                    "hbuf",
+                                    Bin("+", Var("hp"), Var("n")),
+                                    Index("h", Var("n")),
+                                ),
+                            ),
+                            incr="++",
+                        ),
+                    ),
+                    incr="++",
+                ),
+                # ---- 阶段 2：倒扫伴随 ----
+                ArrayDecl("float", "anext", states, None),
+                ArrayDecl("float", "dAl", states, None),
+                Let("float", "dDl", Num("0.f")),
+                For(
+                    "n",
+                    Num("0"),
+                    Var("states"),
+                    Num("1"),
+                    init_zero(),
+                    incr="++",
+                ),
+                For(
+                    "t",
+                    Bin("-", Var("steps"), Num("1")),
+                    Num("0"),
+                    Num("1"),
+                    (
+                        Let("const long long", "xp", xp_at(Var("t"))),
+                        Let("const float", "xv", Load("x", Var("xp"))),
+                        Let("const float", "dtv", Load("dt", Var("xp"))),
+                        Let("const float", "dyv", Load("dy", Var("xp"))),
+                        Let("const long long", "nb", nb_at(Var("t"))),
+                        Let("const long long", "hp", hp_at(Var("t"))),
+                        Let("float", "ddt_acc", Num("0.f")),
+                        Let("float", "dx_acc", Num("0.f")),
+                        For(
+                            "n",
+                            Num("0"),
+                            Var("states"),
+                            Num("1"),
+                            (
+                                Let(
+                                    "const float",
+                                    "av",
+                                    Call(
+                                        "expf",
+                                        (
+                                            Bin(
+                                                "*",
+                                                Var("dtv"),
+                                                a_at(Var("n")),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                # dh_t = dy·C + a_{t+1}·dh_{t+1}
+                                # dh_{t+1} 直接取 dhbuf[t+1]，省掉寄存器数组
+                                Let(
+                                    "const float",
+                                    "ndh",
+                                    Bin(
+                                        "+",
+                                        Bin(
+                                            "*", Var("dyv"), c_at(Var("n"))
+                                        ),
+                                        Bin(
+                                            "*",
+                                            Index("anext", Var("n")),
+                                            Paren(
+                                                Cond(
+                                                    Paren(
+                                                        Bin(
+                                                            "<",
+                                                            Var("t"),
+                                                            Bin(
+                                                                "-",
+                                                                Var("steps"),
+                                                                Num("1"),
+                                                            ),
+                                                        )
+                                                    ),
+                                                    Load(
+                                                        "dhbuf",
+                                                        Bin(
+                                                            "+",
+                                                            Bin(
+                                                                "+",
+                                                                Var("hp"),
+                                                                Paren(
+                                                                    Bin(
+                                                                        "*",
+                                                                        Var(
+                                                                            "elems"
+                                                                        ),
+                                                                        Var(
+                                                                            "states"
+                                                                        ),
+                                                                    )
+                                                                ),
+                                                            ),
+                                                            Var("n"),
+                                                        ),
+                                                    ),
+                                                    Num("0.f"),
+                                                )
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                # du = dh·h_{t-1}·a_t
+                                Let(
+                                    "const float",
+                                    "du",
+                                    Bin(
+                                        "*",
+                                        Bin(
+                                            "*",
+                                            Var("ndh"),
+                                            Paren(
+                                                Cond(
+                                                    Paren(
+                                                        Bin(
+                                                            ">",
+                                                            Var("t"),
+                                                            Num("0"),
+                                                        )
+                                                    ),
+                                                    Load(
+                                                        "hbuf",
+                                                        Bin(
+                                                            "+",
+                                                            Bin(
+                                                                "-",
+                                                                Var("hp"),
+                                                                Paren(
+                                                                    Bin(
+                                                                        "*",
+                                                                        Var(
+                                                                            "elems"
+                                                                        ),
+                                                                        Var(
+                                                                            "states"
+                                                                        ),
+                                                                    )
+                                                                ),
+                                                            ),
+                                                            Var("n"),
+                                                        ),
+                                                    ),
+                                                    Load(
+                                                        "h0",
+                                                        Bin(
+                                                            "+",
+                                                            Paren(
+                                                                Bin(
+                                                                    "*",
+                                                                    i,
+                                                                    Var("states"),
+                                                                )
+                                                            ),
+                                                            Var("n"),
+                                                        ),
+                                                    ),
+                                                )
+                                            ),
+                                        ),
+                                        Var("av"),
+                                    ),
+                                ),
+                                Assign(
+                                    Index("dAl", Var("n")),
+                                    Bin(
+                                        "+",
+                                        Index("dAl", Var("n")),
+                                        Bin("*", Var("du"), Var("dtv")),
+                                    ),
+                                ),
+                                Assign(
+                                    Var("ddt_acc"),
+                                    Bin(
+                                        "+",
+                                        Var("ddt_acc"),
+                                        Bin(
+                                            "+",
+                                            Bin(
+                                                "*", Var("du"), a_at(Var("n"))
+                                            ),
+                                            Bin(
+                                                "*",
+                                                Bin(
+                                                    "*",
+                                                    Var("ndh"),
+                                                    b_at(Var("n")),
+                                                ),
+                                                Var("xv"),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                Assign(
+                                    Var("dx_acc"),
+                                    Bin(
+                                        "+",
+                                        Var("dx_acc"),
+                                        Bin(
+                                            "*",
+                                            Bin("*", Var("ndh"), Var("dtv")),
+                                            b_at(Var("n")),
+                                        ),
+                                    ),
+                                ),
+                                Assign(
+                                    Index("anext", Var("n")), Var("av")
+                                ),
+                                Store(
+                                    "dhbuf",
+                                    Bin("+", Var("hp"), Var("n")),
+                                    Var("ndh"),
+                                ),
+                                # dh0 = a_0·dh_0，只有 t=0 这一步写
+                                If(
+                                    Paren(Bin("==", Var("t"), Num("0"))),
+                                    (
+                                        Store(
+                                            "out",
+                                            Bin(
+                                                "+",
+                                                Var("dh0_off"),
+                                                Bin(
+                                                    "+",
+                                                    Paren(
+                                                        Bin(
+                                                            "*",
+                                                            i,
+                                                            Var("states"),
+                                                        )
+                                                    ),
+                                                    Var("n"),
+                                                ),
+                                            ),
+                                            Bin("*", Var("av"), Var("ndh")),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            incr="++",
+                        ),
+                        Assign(
+                            Var("dx_acc"),
+                            Bin(
+                                "+",
+                                Var("dx_acc"),
+                                Bin("*", Var("dyv"), Load("Dk", d)),
+                            ),
+                        ),
+                        Store("out", Var("xp"), Var("dx_acc")),
+                        Store(
+                            "out",
+                            Bin("+", Var("seg"), Var("xp")),
+                            Var("ddt_acc"),
+                        ),
+                        Assign(
+                            Var("dDl"),
+                            Bin("+", Var("dDl"), Bin("*", Var("dyv"), Var("xv"))),
+                        ),
+                    ),
+                    cmp=">=",
+                    incr="--",
+                ),
+                # dA / dD 是每个 (row, d) 线程只贡献一次，归约用 atomic 足够
+                For(
+                    "n",
+                    Num("0"),
+                    Var("states"),
+                    Num("1"),
+                    (
+                        AtomicAdd(
+                            "out",
+                            Bin(
+                                "+",
+                                Var("dA_off"),
+                                Bin(
+                                    "+",
+                                    Paren(Bin("*", d, Var("states"))),
+                                    Var("n"),
+                                ),
+                            ),
+                            Index("dAl", Var("n")),
+                        ),
+                    ),
+                    incr="++",
+                ),
+                AtomicAdd(
+                    "out",
+                    Bin("+", Var("dD_off"), d),
+                    Var("dDl"),
+                ),
+            ),
+            index="i",
+            count="elems",
+            stride="stride",
+        ),
+    )
+
+
+def fused_selective_scan_backward_reduce(states: int) -> Kernel:
+    """``dC`` / ``dB`` 的沿 ``d`` 归约。
+
+    这两项的形状是 ``(T, rows, n)``，每个元素是同一 ``(t, row)`` 上全部 ``d``
+    的求和，倒扫线程（各自只负责一个 ``d``）没法在寄存器里完成。这里换一个
+    铺法：一个线程负责 ``(t, row, lane)``，``lane`` 把 ``d`` 均分成 ``lanes``
+    段，线程沿自己那段连续读 ``hbuf`` / ``dhbuf``，累加出 ``dc[N]`` /
+    ``db[N]``，最后 atomic 到打包输出的 dB / dC 段。``dims % lanes == 0``
+    由调用方保证（否则退化成 ``lanes = 1``）。
+
+    ``hbuf`` / ``dhbuf`` 的读取是连续的：``(t, row, d)`` 的 ``N`` 个分量相邻，
+    所以每次读一条 64B 的 cache line，而不是按 ``n`` 跨步读。
+    """
+    if isinstance(states, bool) or not isinstance(states, int) or states <= 0:
+        raise ValueError(
+            f"fused_selective_scan_backward_reduce 的 states 必须是正整数，"
+            f"得到 {states!r}"
+        )
+
+    # ``states`` 是模板参数（编译期常量）：循环边界写成字面量，编译器才能把
+    # ``dc`` / ``db`` 展开进寄存器。用 ``Var("states")`` 时边界是运行期的，
+    # 内层循环不展开，动态索引把这两个数组打到 local memory，归约慢一个量级。
+    ns = Num(str(states))
+
+    idx = Var("idx")
+    per_t = Paren(Bin("*", Var("rows"), Var("lanes")))
+    t = Paren(Bin("/", idx, per_t))
+    rem = Paren(Bin("%", idx, per_t))
+    r = Paren(Bin("/", rem, Var("lanes")))
+    lane = Paren(Bin("%", rem, Var("lanes")))
+    chunk = Paren(Bin("/", Var("dims"), Var("lanes")))
+    j0 = Paren(Bin("*", lane, chunk))
+
+    return Kernel(
+        name="fused_selective_scan_backward_reduce",
+        params=(
+            Tensor("hbuf"),
+            Tensor("dhbuf"),
+            Tensor("dy"),
+            Tensor("dt"),
+            Tensor("x"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "work"),
+            Scalar("long long", "steps"),
+            Scalar("long long", "elems"),
+            Scalar("long long", "rows"),
+            Scalar("long long", "dims"),
+            Scalar("long long", "states"),
+            Scalar("long long", "lanes"),
+            Scalar("long long", "dB_off"),
+            Scalar("long long", "dC_off"),
+        ),
+        body=_flat_loop(
+            (
+                Let("const long long", "t", t),
+                Let("const long long", "rem", rem),
+                Let("const long long", "r", r),
+                Let("const long long", "lane", lane),
+                Let("const long long", "j0", j0),
+                Let(
+                    "const long long",
+                    "j1",
+                    Bin("+", Var("j0"), chunk),
+                ),
+                Let(
+                    "const long long",
+                    "rowbase",
+                    Paren(Bin("*", Var("r"), Var("dims"))),
+                ),
+                ArrayDecl("float", "dc", states, None),
+                ArrayDecl("float", "db", states, None),
+                For(
+                    "n",
+                    Num("0"),
+                    ns,
+                    Num("1"),
+                    (
+                        Assign(Index("dc", Var("n")), Num("0.f")),
+                        Assign(Index("db", Var("n")), Num("0.f")),
+                    ),
+                    incr="++",
+                ),
+                For(
+                    "j",
+                    Var("j0"),
+                    Var("j1"),
+                    Num("1"),
+                    (
+                        Let(
+                            "const long long",
+                            "pos",
+                            Bin(
+                                "+",
+                                Paren(
+                                    Bin("*", Var("t"), Var("elems"))
+                                ),
+                                Bin("+", Var("rowbase"), Var("j")),
+                            ),
+                        ),
+                        Let(
+                            "const long long",
+                            "hp",
+                            Paren(Bin("*", Var("pos"), ns)),
+                        ),
+                        Let("const float", "dyv", Load("dy", Var("pos"))),
+                        Let("const float", "dtv", Load("dt", Var("pos"))),
+                        Let("const float", "xv", Load("x", Var("pos"))),
+                        For(
+                            "n",
+                            Num("0"),
+                            ns,
+                            Num("1"),
+                            (
+                                Assign(
+                                    Index("dc", Var("n")),
+                                    Bin(
+                                        "+",
+                                        Index("dc", Var("n")),
+                                        Bin(
+                                            "*",
+                                            Load(
+                                                "hbuf",
+                                                Bin(
+                                                    "+", Var("hp"), Var("n")
+                                                ),
+                                            ),
+                                            Var("dyv"),
+                                        ),
+                                    ),
+                                ),
+                                Assign(
+                                    Index("db", Var("n")),
+                                    Bin(
+                                        "+",
+                                        Index("db", Var("n")),
+                                        Bin(
+                                            "*",
+                                            Bin(
+                                                "*",
+                                                Load(
+                                                    "dhbuf",
+                                                    Bin(
+                                                        "+",
+                                                        Var("hp"),
+                                                        Var("n"),
+                                                    ),
+                                                ),
+                                                Var("dtv"),
+                                            ),
+                                            Var("xv"),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            incr="++",
+                        ),
+                    ),
+                    incr="++",
+                ),
+                Let(
+                    "const long long",
+                    "nb",
+                    Bin(
+                        "+",
+                        Paren(
+                            Bin(
+                                "*",
+                                Var("t"),
+                                Paren(Bin("*", Var("rows"), ns)),
+                            )
+                        ),
+                        Paren(Bin("*", Var("r"), ns)),
+                    ),
+                ),
+                For(
+                    "n",
+                    Num("0"),
+                    ns,
+                    Num("1"),
+                    (
+                        AtomicAdd(
+                            "out",
+                            Bin(
+                                "+",
+                                Var("dB_off"),
+                                Bin("+", Var("nb"), Var("n")),
+                            ),
+                            Index("db", Var("n")),
+                        ),
+                        AtomicAdd(
+                            "out",
+                            Bin(
+                                "+",
+                                Var("dC_off"),
+                                Bin("+", Var("nb"), Var("n")),
+                            ),
+                            Index("dc", Var("n")),
+                        ),
+                    ),
+                    incr="++",
+                ),
+            ),
+            index="idx",
+            count="work",
+            stride="step",
         ),
     )

@@ -1024,6 +1024,159 @@ register(
 )
 
 
+def _fused_scan_bwd_layout(x: TensorType, A: TensorType) -> tuple:
+    """融合反向打包输出的各段长度，顺序与内核写回顺序一致。
+
+    顺序：``dx``、``ddt``、``dA``、``dB``、``dC``、``dD``、``dh0``。
+    """
+    steps = int(x.shape[0])
+    d, n = (int(v) for v in A.shape)
+    elems = int(np.prod(x.shape, dtype=np.int64)) // steps
+    rows = elems // d
+    seg = elems * steps
+    return (
+        seg,  # dx
+        seg,  # ddt
+        d * n,  # dA
+        steps * rows * n,  # dB
+        steps * rows * n,  # dC
+        d,  # dD
+        rows * d * n,  # dh0
+    )
+
+
+def _infer_fused_selective_scan_backward(
+    inputs: Tuple[TensorType, ...], attrs: dict
+) -> TensorType:
+    """``fused_selective_scan_backward(x, dt, A, B, C, D, h0, dy)``。
+
+    反向一次算完全部 7 个梯度，但单节点只能有一个输出，因此返回一段**打包的
+    一维张量**，各段顺序为 ``dx | ddt | dA | dB | dC | dD | dh0``，长度见
+    :func:`_fused_scan_bwd_layout`。VJP 里用 ``slice`` + ``reshape`` 拆包。
+
+    形状约定与前向完全一致，``dy`` 与 ``x`` 同形。所有维都必须是静态整数：
+    打包长度、内核数组长度（``n``）与沿时间维的串行循环都需要它们。
+    """
+    if len(inputs) != 8:
+        raise TypeError(
+            f"fused_selective_scan_backward 需要 8 个输入，得到 {len(inputs)}"
+        )
+    x, dt, A, B, C, D_skip, h0, dy = inputs
+    for name, t in zip(("dt", "A", "B", "C", "D", "h0", "dy"), inputs[1:]):
+        if t.dtype != x.dtype:
+            raise TypeError(
+                f"fused_selective_scan_backward 要求全部输入同 dtype，"
+                f"x 是 {x.dtype.value}、{name} 是 {t.dtype.value}"
+            )
+    _reject_bool(x.dtype, "fused_selective_scan_backward")
+    if x.rank < 2:
+        raise ValueError(
+            f"fused_selective_scan_backward 至少需要 (T, d) 两维，得到 {x.shape}"
+        )
+    if not all(isinstance(v, int) for v in x.shape):
+        raise ValueError(
+            f"fused_selective_scan_backward 的 x 各维都必须是静态整数，"
+            f"得到 {x.shape}；打包长度与内核形状需要它们"
+        )
+    if dt.shape != x.shape:
+        raise ValueError(f"dt 应与 x 同形 {x.shape}，得到 {dt.shape}")
+    if dy.shape != x.shape:
+        raise ValueError(f"dy 应与 x 同形 {x.shape}，得到 {dy.shape}")
+    if x.shape[0] < 1:
+        raise ValueError(
+            f"fused_selective_scan_backward 的时间维必须 >= 1，得到 {x.shape[0]}"
+        )
+    if A.rank != 2:
+        raise ValueError(f"A 应为二维 (d, n)，得到 {A.shape}")
+    if not all(isinstance(v, int) for v in A.shape):
+        raise ValueError(
+            f"fused_selective_scan_backward 的 A 各维都必须是静态整数，得到 {A.shape}"
+        )
+    d, n = (int(v) for v in A.shape)
+    if d < 1 or n < 1:
+        raise ValueError(f"A 的 d 与 n 都必须 >= 1，得到 {A.shape}")
+    if x.shape[-1] != d:
+        raise ValueError(
+            f"x 的最后一维应与 A 的第一维 {d} 一致，得到 {x.shape[-1]}"
+        )
+    want_bc = (*x.shape[:-1], n)
+    for name, t in (("B", B), ("C", C)):
+        if t.shape != want_bc:
+            raise ValueError(f"{name} 的形状应为 {want_bc}，得到 {t.shape}")
+    if D_skip.shape != (d,):
+        raise ValueError(f"D 的形状应为 ({d},)，得到 {D_skip.shape}")
+    want_h0 = (*x.shape[1:-1], d, n)
+    if h0.shape != want_h0:
+        raise ValueError(f"h0 的形状应为 {want_h0}，得到 {h0.shape}")
+    total = sum(_fused_scan_bwd_layout(x, A))
+    return TensorType(x.dtype, (total,))
+
+
+def _ref_fused_selective_scan_backward(
+    args: List[np.ndarray], attrs: dict
+) -> np.ndarray:
+    """用 numpy 复现组合图的 VJP，并按打包顺序拼成一维张量。"""
+    x, dt, A, B, C, D_skip, h0, dy = args
+    steps = x.shape[0]
+    d, n = A.shape
+    dtype = x.dtype
+
+    h = np.array(h0, copy=True)
+    hs = []
+    aa = []
+    for t in range(steps):
+        a = np.exp(dt[t][..., None] * A)
+        b = (dt[t][..., None] * B[t][..., None, :]) * x[t][..., None]
+        h = a * h + b
+        hs.append(h)
+        aa.append(a)
+    h_all = np.stack(hs)
+    a_all = np.stack(aa)
+    h_prev = np.concatenate([h0[None], h_all[:-1]], axis=0)
+
+    dy_ext = dy[..., None]
+    dh_y = dy_ext * C[..., None, :]
+    dh = np.empty_like(h_all)
+    carry = np.zeros_like(h_all[0])
+    for t in range(steps - 1, -1, -1):
+        dh[t] = dh_y[t] + carry
+        carry = a_all[t] * dh[t]
+
+    dC = np.sum(h_all * dy_ext, axis=-2)
+    dh0 = a_all[0] * dh[0]
+    da = dh * h_prev
+    du = da * a_all
+    ddt = np.sum(du * A, axis=-1) + np.sum(dh * B[..., None, :] * x[..., None], axis=-1)
+    # dA 归约 (T, *lead) 到 (d, n)
+    dA = np.sum(du * dt[..., None], axis=tuple(range(du.ndim - 2)))
+    dx = np.sum(dh * dt[..., None] * B[..., None, :], axis=-1) + dy * D_skip
+    dB = np.sum(dh * dt[..., None] * x[..., None], axis=-2)
+    dD = np.sum(dy * x, axis=tuple(range(dy.ndim - 1)))
+    return np.concatenate(
+        [
+            dx.reshape(-1),
+            ddt.reshape(-1),
+            dA.reshape(-1),
+            dB.reshape(-1),
+            dC.reshape(-1),
+            dD.reshape(-1),
+            dh0.reshape(-1),
+        ]
+    ).astype(dtype, copy=False)
+
+
+register(
+    Op(
+        name="fused_selective_scan_backward",
+        infer=_infer_fused_selective_scan_backward,
+        reference=_ref_fused_selective_scan_backward,
+        doc="selective scan 的融合反向：正扫重算 h、倒扫伴随，"
+        "一次算完 dx / ddt / dA / dB / dC / dD / dh0 并打包成一维输出。"
+        "替代每层反向写 6 份 (T,*lead,d,n) 中间量的组合图，只保留 hbuf / dhbuf 两份",
+    )
+)
+
+
 # --------------------------------------------------------------------------
 # SNN 事件驱动计算
 # --------------------------------------------------------------------------

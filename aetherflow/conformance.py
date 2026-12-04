@@ -1336,6 +1336,40 @@ def _fused_selective_scan(shape: tuple = (4, 2, 3), dims: int = 3, states: int =
     return build
 
 
+def _fused_selective_scan_backward(
+    shape: tuple = (4, 2, 3), dims: int = 3, states: int = 4
+):
+    def build(rng):
+        g = Graph("fused_selective_scan_backward")
+        x = g.input("x", f32[shape])
+        dt = g.input("dt", f32[shape])
+        A = g.input("A", f32[dims, states])
+        B_t = g.input("B", f32[(*shape[:-1], states)])
+        C_t = g.input("C", f32[(*shape[:-1], states)])
+        D_skip = g.input("D", f32[dims])
+        h0 = g.input("h0", f32[(*shape[1:-1], dims, states)])
+        dy = g.input("dy", f32[shape])
+        g.output(
+            g.add_node(
+                "fused_selective_scan_backward",
+                [x, dt, A, B_t, C_t, D_skip, h0, dy],
+            ),
+            "y",
+        )
+        return g, {
+            "x": _f32(rng, shape),
+            "dt": _f32(rng, shape, scale=0.02, offset=0.05),
+            "A": -np.abs(_f32(rng, (dims, states), scale=0.5)) - 0.5,
+            "B": _f32(rng, (*shape[:-1], states)),
+            "C": _f32(rng, (*shape[:-1], states)),
+            "D": _f32(rng, (dims,)),
+            "h0": _f32(rng, (*shape[1:-1], dims, states), scale=0.3),
+            "dy": _f32(rng, shape),
+        }
+
+    return build
+
+
 def _cumsum(shape: tuple = (2, 4, 3), axis: int = 1):
     def build(rng):
         g = Graph("cumsum")
@@ -2238,6 +2272,8 @@ def default_cases() -> List[Case]:
               note="不重置的变体：膜电位只累加、不扣阈值，检验 subtract 分支两侧一致"),
         _case("fused_selective_scan", _fused_selective_scan(),
               note="整段融合：exp/离散化/递归/读出/跳连一个内核，只写 (T,...,D)"),
+        _case("fused_selective_scan_backward", _fused_selective_scan_backward(),
+              note="融合反向：正扫重算 h、倒扫伴随，7 个梯度按段打包成一维输出"),
         _case("cumsum", _cumsum(),
               note="非末轴前缀和：折成 (outer, steps, inner) 后并行链数来自 outer*inner"),
         _case("cumprod", _cumprod(),
