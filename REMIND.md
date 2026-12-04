@@ -1486,8 +1486,79 @@ Trainer 5 步设备态与主机态 loss 完全相同、参数差 0.0。
 直接给 cupy 模块挂属性会污染同进程里别人的命名空间。0.5B 一步 109.9 → 19.2 ms。
 `RawKernel` 的标量必须显式传 numpy 标量（`np.float32` / `np.int64`）：cupy 把
 Python float 当 float64、int 当 int32，签名错位会让后面每个参数整体偏移，结果
-是一整片 NaN。HIP 侧仍未接（hipRTC 下 `RawKernel` 未验证）。天数内核在
+是一整片 NaN。HIP 侧已接上（2026-12-04）：`aetherflow/backends/hip/runtime.py`
+提供同名模块级 `adam_update`，走 hipRTC 的同一条编译 / 装载路径（`function`），
+源码与 CUDA 版逐行相同；标量同样显式 `np.float32` / `np.int64`。天数内核在
 `aetherflow_iluvatar/iluvatar_af/runtime.py`，签名与上面一致。
+
+---
+
+## 训练步瓶颈：转置入 GEMM、单轴归约、HIP 融合 Adam（2026-12-04）
+
+**复盘口径**（用户提供）：tiny LLM，d_model=128、2 层、seq=64、batch=4、
+0.36M 参数，设备态每步只有数据上传与损失回读。4.03 ms/step、63.5 ktok/s；
+forward 0.532 ms（13%）、backward 2.504 ms（62%）、Adam 0.648 ms（16%）、
+其余 0.35 ms（9%）。反向图 620 节点：`mul` 106、`transpose` 101、`reshape` 100、
+`reduce_sum` 56、`matmul` 55——瓶颈已不在内核，三条都在框架层。
+
+**① 让 GEMM 直接吃转置视图（两个后端）**
+
+- 判据从"前导维全为 1"放宽到"任意可切片的批量维"：
+  `_is_gemm_matrix`（秩 >= 2、各维 > 0、f32/f16/bf16）、
+  `_transposes_last_two`（perm 只交换最后两维、前导维原位）、
+  `_batched_gemm_foldable`（两个操作数的批量维等于输出的批量维，或全 1）。
+  旧实现只认 `(1, seq, d)`，训练里的 `(B, seq, d)` 整片漏掉。
+- `_batched_transposed_gemm` 逐 batch 调二维 GEMM：用 `x[i:i+1].reshape(...)`
+  取零拷贝视图（HIP 容器不支持整数索引），二维操作数直接传原对象；
+  批次数上限 `_FUSED_GEMM_MAX_BATCH = 16`，超过或部分广播时返回 `None`
+  回退原路径。输出按 batch 各写自己的切片，不共用一块二维缓冲。
+- `gemm_transposed` 新增 `beta` 参数：`beta=1` 可在同一输出上累加，
+  把 `Σ_b a_bᵀ b_b` 写成一组 GEMM。HIP 侧新增 `gemm_transposed`
+  （`hipblasSgemm` / `hipblasGemmEx`，f32/f16）并置 `GEMM_TRANSPOSE = True`；
+  CUDA 侧原来只有 `beta=0`，同步补上参数。
+
+**② 自动微分不再为单轴归约插转置**
+
+后端 `device_reduce._reduce_any_axis` 早就支持任意轴，旧注释「CUDA 只实现
+最后一维」是过时的：
+
+- `_sum_axis_keep` 直接 `reduce_sum(axis=axis, keepdims=True)`，删掉前后两次
+  transpose（原来每个广播反向都整张量往返两趟）。
+- `sum_axes` 单轴时直接 `reduce_sum(axis=..., keepdims=False)`。
+- `sum_to` 在 `lead == 1`（只多一个 batch 维）时直接沿 axis 0 归约——这是
+  `dW = Xᵀ @ dY` 之外 dW 对 batch 求和的主路径。
+
+**③ 融合 Adam 省掉 weight decay 预算**
+
+`Adam._update` 在融合可用时传**原始梯度**，wd 由内核自己算；旧写法先做
+`g + wd*p` 等于每个参数白白多发两次内核，融合收益当场少一截。回退路径
+仍然显式做 `g + wd*p`。HIP 的 `adam_update` 见上一节。
+
+**实测（临时脚本，seq=64 / batch=4，同一构图）**
+
+| 指标 | 改动前 | 改动后 |
+|---|---|---|
+| forward 节点 | 106 | 106 |
+| backward 节点 | 593 | 593（mul 103 / reshape 76 / transpose 69 / reduce_sum 60 / matmul 55） |
+| 计划组（`GEMM_TRANSPOSE=False`） | — | 553 组、69 standalone transpose、55 standalone matmul |
+| 计划组（`GEMM_TRANSPOSE=True`） | — | 519 组、**34 个 transpose 被吸收**、35 standalone transpose、21 standalone matmul、60 reduce_sum |
+
+节点数比用户的 620 / 101 / 100 / 56 / 55 略低，应是 vocab 或构图细节不同；
+比例一致。剩余 35 个 standalone transpose 的 perm：`(0,2,1,3)` 16、
+`(2,3,0,1)` 8、`(2,0,1)` 5、`(0,1,3,2)` 4、`(0,1)` 2；下游 reshape 25、
+matmul 6、rope/slice/mul 4——多为 attention 头的 4D 布局转换，需要内核级
+支持或跨节点融合，本轮不动。
+
+**验证**：`tests/test_cuda_backend.py` 新增 batch>1 的闭包用例（逐 batch
+写各自输出切片，两片不共享内存）；`test_cuda_backend` / `test_hip_backend` /
+`test_plan` / `test_autodiff` / `test_train` 共 268 passed / 402 skipped /
+54 subtests。全量（排除 `test_frontend.py`，本机 torch 2.4.1 不在兼容矩阵）
+3246 passed / 464 skipped / 491 subtests。
+
+**待办**：无 GPU 真机，HIP `gemm_transposed`（f32/f16）与 `adam_update`
+只做了导入与属性探测，未跑数值等价；需要在同一配置上复测 4.03 ms/step、
+backward 2.504 ms、Adam 0.648 ms 的前后对比。55 个小 GEMM 本身的数量与
+效率未动。
 
 ---
 
