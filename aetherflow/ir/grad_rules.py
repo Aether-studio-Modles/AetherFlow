@@ -64,22 +64,11 @@ def _static(value, what: str) -> Tuple[int, ...]:
 def _sum_axis_keep(b, g, axis: int):
     """沿 ``axis`` 求和并保留该维（长度变 1）。
 
-    用 ``transpose`` 把轴换到最后，是因为 CUDA 后端的 ``reduce_sum`` 只实现了
-    最后一维；这样这条规则在两个后端上都成立，而不是"参考后端能跑"。
-
-    只需要秩，不需要各维的具体数字：``reduce_sum`` 的 ``keepdims=True`` 本身
-    就接受符号维，转置也只依赖下标。所以符号批维上求和的这一条路是通的。
+    后端已经原生支持非末维归约（``_reduce_any_axis``），不必再"转置到最后
+    -> 归约 -> 转置回来"：那两次 transpose 都是整张量的真拷贝，而在
+    ``(B, seq, d)`` 的广播反向里每个参数都会走一遍。
     """
-    r = g.type.rank
-    if r == 1:
-        return b.add_node("reduce_sum", [g], {"axis": 0, "keepdims": True})
-    perm = [i for i in range(r) if i != axis] + [axis]
-    gt = b.add_node("transpose", [g], {"perm": perm})
-    gt = b.add_node("reduce_sum", [gt], {"axis": -1, "keepdims": True})
-    inv = [0] * r
-    for pos, src in enumerate(perm):
-        inv[src] = pos
-    return b.add_node("transpose", [gt], {"perm": inv})
+    return b.add_node("reduce_sum", [g], {"axis": axis, "keepdims": True})
 
 
 def sum_axes(b, g, axes: Sequence[int]):
@@ -89,6 +78,12 @@ def sum_axes(b, g, axes: Sequence[int]):
     norm = tuple(sorted({int(a) % r for a in axes}))
     if not norm:
         return g
+    if len(norm) == 1:
+        # 单轴归约后端直接支持。旧写法为了"只沿末维归约"先转置再二维化，
+        # 在 dW 的批量求和上等于一次整张量拷贝 + 两次 reshape 派发。
+        return b.add_node(
+            "reduce_sum", [g], {"axis": norm[0], "keepdims": False}
+        )
     keep = [i for i in range(r) if i not in norm]
     perm = keep + list(norm)
     if perm != list(range(r)):
@@ -126,6 +121,11 @@ def sum_to(b, g, target_shape: Sequence[int]):
 
     if not lead:
         return g
+
+    if lead == 1:
+        # 只多一个前导维（训练里的 batch 维）时直接沿 axis 0 求和。旧写法
+        # 把它转置到最后再二维化，等于每个 dW 都多一次整张量拷贝。
+        return b.add_node("reduce_sum", [g], {"axis": 0, "keepdims": False})
 
     if all(isinstance(d, int) for d in gs) and all(isinstance(d, int) for d in ts):
         # 多出来的前导维整体求和：转置到 (目标维..., 前导维...)，二维化后归约。
