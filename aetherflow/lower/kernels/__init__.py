@@ -79,6 +79,7 @@ from .sparse import (
 from .scan import (
     scan_linear,
     scan_linear_backward,
+    lif_seq as lif_seq,
     cumsum as cumsum,
     cumprod as cumprod,
     flip as flip,
@@ -231,6 +232,7 @@ __all__ = [
     "spike_linear_weight_grad",
     "scan_linear",
     "scan_linear_backward",
+    "lif_seq",
     "scan_linear_chunk_sum",
     "scan_linear_chunk",
     "scan_linear_chunk_sum_backward",

@@ -33,6 +33,7 @@ from aetherflow.models import (
     build_snn,
     build_snn_events,
     build_snn_network,
+    lif_seq,
     lif_step,
     mean_rate,
 )
@@ -197,6 +198,113 @@ class TestTemporalUnroll(unittest.TestCase):
         self.assertAlmostEqual(float(out["v"][0, 0]), 0.5, places=6)
 
 
+class TestLifSeq(unittest.TestCase):
+    """``lif_seq`` 融合算子：与逐时间步展开**逐位同义**，梯度也对得上。
+
+    前者把 T 步收进一个内核（SNN 的启动次数杠杆），后者是 ``build_snn`` 的
+    展开路径。这里对拍两件事：脉冲序列逐位相等，以及 x / v0 的梯度在 1e-6
+    量级一致——后者证明反向的重算与三角窗没有漏项。
+    """
+
+    STEPS = 4
+    TAIL = (3, 2)
+
+    def _feed(self, seed=0):
+        rng = np.random.default_rng(seed)
+        return {
+            "x": (rng.random((self.STEPS, *self.TAIL)) * 1.3).astype(np.float32),
+            "v0": (rng.random(self.TAIL) * 0.4).astype(np.float32),
+        }
+
+    def _graphs(self, spec):
+        """返回 ``(展开图, 融合图)``；两者都输出名为 spikes 的整段脉冲。"""
+        step_shape = self.TAIL
+        gu = Graph("lif_unrolled")
+        xu = gu.input("x", f32[(self.STEPS, *step_shape)])
+        vu = gu.input("v0", f32[step_shape])
+        sp, _ = build_snn(gu, xu, spec, init=vu)
+        gu.output(
+            gu.concat(
+                *[gu.reshape(s, shape=(1, *step_shape)) for s in sp], axis=0
+            ),
+            "spikes",
+        )
+
+        gs = Graph("lif_seq")
+        xs = gs.input("x", f32[(self.STEPS, *step_shape)])
+        vs = gs.input("v0", f32[step_shape])
+        gs.output(lif_seq(gs, xs, spec, init=vs), "spikes")
+        return gu, gs
+
+    def test_forward_matches_unrolled(self):
+        for reset in ("subtract", "none"):
+            spec = LIFSpec(decay=0.5, threshold=0.8, alpha=0.5, reset=reset)
+            gu, gs = self._graphs(spec)
+            feed = self._feed(seed=1)
+            want = _run(gu, feed)["spikes"]
+            got = _run(gs, feed)["spikes"]
+            self.assertGreater(float(want.sum()), 0.0, "对拍要有发放")
+            np.testing.assert_array_equal(got, want, reset)
+
+    def test_gradients_match_unrolled(self):
+        for reset in ("subtract", "none"):
+            spec = LIFSpec(decay=0.5, threshold=0.8, alpha=0.5, reset=reset)
+            gu, gs = self._graphs(spec)
+            feed = self._feed(seed=2)
+            bu = backward(gu, wrt=[gu.find("x"), gu.find("v0")], seeds={"spikes": "dspikes"})
+            bs = backward(gs, wrt=[gs.find("x"), gs.find("v0")], seeds={"spikes": "dspikes"})
+            feed = {**feed, "dspikes": np.ones((self.STEPS, *self.TAIL), np.float32)}
+            a = _run(bu, feed)
+            b = _run(bs, feed)
+            for name in ("dx", "dv0"):
+                np.testing.assert_allclose(b[name], a[name], rtol=1e-6, atol=1e-6,
+                                           err_msg=f"{reset}:{name}")
+
+    def test_verify_portable_and_round_trip(self):
+        spec = LIFSpec(decay=0.7, threshold=0.9)
+        gu, gs = self._graphs(spec)
+        verify(gs)
+        verify_portable_only(gs)
+        feed = self._feed(seed=3)
+        want = _run(gu, feed)["spikes"]
+        np.testing.assert_array_equal(_run(loads(dumps(gs)), feed)["spikes"], want)
+
+        bwd = backward(gs, wrt=[gs.find("x")])
+        verify(bwd)
+        verify_portable_only(bwd)
+        f2 = {**feed, "dspikes": np.ones((self.STEPS, *self.TAIL), np.float32)}
+        np.testing.assert_allclose(
+            _run(loads(dumps(bwd)), f2)["dx"], _run(bwd, f2)["dx"], rtol=1e-6
+        )
+
+    def test_symbolic_time_rejected(self):
+        g = Graph("lif_seq_symbolic")
+        x = g.input("x", f32["T", 2, 3])
+        v0 = g.input("v0", f32[2, 3])
+        with self.assertRaises(ValueError):
+            lif_seq(g, x, LIFSpec(), init=v0)
+
+    def test_initial_shape_and_dtype_must_match(self):
+        g = Graph("lif_seq_bad_init")
+        x = g.input("x", f32[3, 2])
+        with self.assertRaises(ValueError):
+            lif_seq(g, x, LIFSpec(), init=g.input("v0", f32[3]))
+        g2 = Graph("lif_seq_bad_dtype")
+        x2 = g2.input("x", f32[3, 2])
+        with self.assertRaises(ValueError):
+            lif_seq(g2, x2, LIFSpec(), init=g2.input("v0", f64[2]))
+
+    def test_bad_reset_rejected(self):
+        g = Graph("lif_seq_bad_reset")
+        x = g.input("x", f32[3, 2])
+        v0 = g.input("v0", f32[2])
+        with self.assertRaises(ValueError):
+            g.add_node(
+                "lif_seq", [x, v0],
+                {"decay": 0.9, "threshold": 1.0, "alpha": 1.0, "reset": "soft"},
+            )
+
+
 class TestSnnGraphContract(unittest.TestCase):
     def _graph(self):
         g = Graph("snn_contract")
@@ -252,6 +360,12 @@ class TestSnnGraphContract(unittest.TestCase):
         build_snn_network(g, spec)
         matmuls = [n for n in g.nodes if n.op.name == "matmul"]
         self.assertEqual(len(matmuls), len(spec.hidden))
+        # 每层的时间递推也必须收成一个 lif_seq：否则 T=7 仍会留下 ~35×L 个
+        # 逐元素节点，启动次数回到"按时间步展开"的老路。
+        self.assertEqual(
+            sum(1 for n in g.nodes if n.op.name == "lif_seq"), len(spec.hidden)
+        )
+        self.assertEqual(sum(1 for n in g.nodes if n.op.name == "spike"), 0)
 
 
 class TestSparseLinear(unittest.TestCase):

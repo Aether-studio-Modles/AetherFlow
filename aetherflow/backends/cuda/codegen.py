@@ -56,6 +56,7 @@ from ...lower.kernels import (
     im2col,
     layernorm_last,
     layernorm_residual_last,
+    lif_seq,
     logsumexp_axis,
     maxpool2d,
     maxpool2d_backward,
@@ -2597,6 +2598,16 @@ def scan_linear_template() -> str:
 def scan_linear_backward_source() -> Kernel:
     """线性递推反向的 L2 描述（生产路径）。"""
     return scan_linear_backward()
+
+
+def lif_seq_source() -> Kernel:
+    """LIF 整段递推的 L2 描述（生产路径）。
+
+    与 ``scan_linear`` 同一套铺法：一个线程沿时间维串行走完，写回每一步的
+    脉冲。HIP 通过 ``hip/codegen.py`` 的 ``__getattr__`` 自动复用这份描述，
+    只换 f16 的方言，不需要单独的 HIP 源码。
+    """
+    return lif_seq()
 
 
 def scan_linear_backward_template() -> str:

@@ -109,6 +109,7 @@ from .snn import (
     build_snn_events,
     build_snn_network,
     constant_current_encode,
+    lif_seq,
     lif_step,
     mean_rate,
 )
@@ -173,6 +174,7 @@ __all__ = [
     "LIFSpec",
     "SNNSpec",
     "lif_step",
+    "lif_seq",
     "build_snn",
     "build_snn_events",
     "build_snn_network",

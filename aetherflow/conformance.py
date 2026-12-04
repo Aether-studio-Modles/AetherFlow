@@ -1271,6 +1271,28 @@ def _scan_linear(steps: int = 5, tail: tuple = (2, 3)):
     return build
 
 
+def _lif_seq(reset: str = "subtract", steps: int = 6, tail: tuple = (2, 3)):
+    def build(rng):
+        g = Graph("lif_seq")
+        x = g.input("x", f32[(steps, *tail)])
+        v0 = g.input("v0", f32[tail])
+        g.output(
+            g.add_node(
+                "lif_seq",
+                [x, v0],
+                {"decay": 0.9, "threshold": 1.0, "alpha": 1.0, "reset": reset},
+            ),
+            "y",
+        )
+        # 跨过阈值：既要有发放（1）也要有不发放（0），v0 非零以覆盖初始状态
+        return g, {
+            "x": _f32(rng, (steps, *tail), scale=0.8, offset=0.3),
+            "v0": _f32(rng, tail, scale=0.5),
+        }
+
+    return build
+
+
 def _scan_linear_backward(steps: int = 5, tail: tuple = (2, 3)):
     def build(rng):
         g = Graph("scan_linear_backward")
@@ -2181,6 +2203,10 @@ def default_cases() -> List[Case]:
               note="SSM 的全部递归都收在这一个算子；时间维必须静态，否则后端无从展开"),
         _case("scan_linear_backward", _scan_linear_backward(),
               note="伴随递归：从后往前累积，是 scan_linear 反向的唯一手段"),
+        _case("lif_seq", _lif_seq(),
+              note="LIF 整段递推：一个线程沿时间维串行走完，T 步只启动一次"),
+        _case("lif_seq_reset_none", _lif_seq(reset="none"),
+              note="不重置的变体：膜电位只累加、不扣阈值，检验 subtract 分支两侧一致"),
         _case("cumsum", _cumsum(),
               note="非末轴前缀和：折成 (outer, steps, inner) 后并行链数来自 outer*inner"),
         _case("cumprod", _cumprod(),

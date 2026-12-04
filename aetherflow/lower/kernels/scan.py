@@ -134,6 +134,87 @@ def scan_linear_backward() -> Kernel:
     )
 
 
+def lif_seq() -> Kernel:
+    """LIF 神经元的整段时间递推：一个线程负责一个尾元素，沿时间轴走一遍。
+
+    前向逐步与 ``lif_step`` 完全一致：``v_pre = decay*v + x_t``、``s = v_pre >
+    threshold``、``v = v_pre - threshold*s``（``reset='subtract'``）或
+    ``v = v_pre``（``reset='none'``）。把 T 步收进一个内核，SNN 在时间维上
+    就只剩一次启动，而不是每步每层各一次。
+
+    膜电位在 ``float`` 里推进（``Let("float", "v", ...)``）：f16 的逐项累加会在
+    长序列上先失真，而每一个脉冲都是最终输出，没有"最后再 cast"的机会。
+    输出脉冲仍按 x 的 dtype 存回（``Store`` 负责转换）。
+
+    ``subtract`` 用 0/1 传进来、参与乘法而不是分支：整段只有这一处差异，
+    写成 ``v - thr*s*subtract`` 与 ``reset='none'`` 的 ``v`` 完全相同，还省掉
+    每个元素每步一次条件判断。
+    """
+    idx = _T_ELEMS.offset(("t", "i"), cast=None)
+    return Kernel(
+        name="lif_seq",
+        params=(
+            Tensor("x"),
+            Tensor("v0"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "steps"),
+            Scalar("long long", "elems"),
+            Scalar("float", "decay"),
+            Scalar("float", "threshold"),
+            Scalar("int", "subtract"),
+        ),
+        body=_flat_loop(
+            (
+                Let("float", "v", Load("v0", Var("i"))),
+                For(
+                    "t",
+                    Num("0"),
+                    Var("steps"),
+                    Num("1"),
+                    (
+                        Let("const long long", "idx", idx),
+                        Let(
+                            "const float",
+                            "vp",
+                            Bin(
+                                "+",
+                                Bin("*", Var("decay"), Var("v")),
+                                Load("x", Var("idx")),
+                            ),
+                        ),
+                        Let(
+                            "const float",
+                            "s",
+                            Cond(
+                                Paren(Bin(">", Var("vp"), Var("threshold"))),
+                                Num("1.f"),
+                                Num("0.f"),
+                            ),
+                        ),
+                        Store("out", Var("idx"), Var("s")),
+                        Assign(
+                            Var("v"),
+                            Bin(
+                                "-",
+                                Var("vp"),
+                                Bin(
+                                    "*",
+                                    Bin("*", Var("threshold"), Var("s")),
+                                    Var("subtract"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    incr="++",
+                ),
+            ),
+            index="i",
+            count="elems",
+            stride="stride",
+        ),
+    )
+
+
 def cumsum() -> Kernel:
     """沿单个轴的前缀和：一个线程负责一个 ``(outer, inner)`` 位置。
 

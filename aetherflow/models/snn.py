@@ -24,6 +24,7 @@ from ..ir.types import f32
 __all__ = [
     "LIFSpec",
     "lif_step",
+    "lif_seq",
     "build_snn",
     "mean_rate",
     "SNNSpec",
@@ -96,6 +97,54 @@ def lif_step(g: Graph, x: Value, v: Value, spec: LIFSpec = LIFSpec()) -> Tuple[V
 
     v_next = g.sub(v_pre, g.mul(s, g.constant(spec.threshold, dtype=dtype)))
     return s, v_next
+
+
+def lif_seq(
+    g: Graph,
+    x: Value,
+    spec: LIFSpec = LIFSpec(),
+    init: Optional[Value] = None,
+) -> Value:
+    """整段时间的 LIF 递推：一次算子产出 ``(T, ...)`` 的全部脉冲。
+
+    与 :func:`build_snn` 逐位同义（同样的 ``decay*v + x``、``v_pre > threshold``、
+    ``subtract/none`` 重置），区别只在实现：``build_snn`` 把 T 步展开成 T 份
+    子图，设备端每步每层都要一次启动；``lif_seq`` 把整段收进一个内核，内核
+    内部沿时间维串行。SNN 的瓶颈正是"张量很小、启动太多"，所以这条路径才是
+    默认。
+
+    ``x`` 形状 ``(T, ...)``，T 必须静态；``init`` 缺省为零膜电位，形状取
+    ``x.shape[1:]``。与 ``build_snn`` 不同，这里不返回末态：递归完全在内核里，
+    末态对下游（平均发放率 / 下一层的突触输入）没有用处。
+    """
+    shape = tuple(x.type.shape)
+    if not shape:
+        raise ValueError("SNN 输入至少要有时间维，得到 0 维张量")
+    if not x.type.is_static:
+        raise ValueError(
+            f"lif_seq 要求整个输入形状静态，得到 {x.type}。"
+            "时间维决定内核里串行的步数，初始膜电位是零常量节点，"
+            "两者都无法随符号维在运行期变化。"
+        )
+    steps = int(shape[0])
+    if steps < 1:
+        raise ValueError(f"时间维必须 >= 1，得到 {steps}")
+    step_shape = shape[1:]
+
+    v0 = init if init is not None else g.constant(0.0, dtype=x.type.dtype, shape=step_shape)
+    if v0.type.dtype != x.type.dtype or tuple(v0.type.shape) != step_shape:
+        raise ValueError(f"初始膜电位应为 {x.type.dtype.value}{step_shape}，得到 {v0.type}")
+
+    return g.add_node(
+        "lif_seq",
+        [x, v0],
+        {
+            "decay": spec.decay,
+            "threshold": spec.threshold,
+            "alpha": spec.alpha,
+            "reset": spec.reset,
+        },
+    )
 
 
 def build_snn(
@@ -219,24 +268,23 @@ def _lif_layer(
     batch: int,
     out_dim: int,
 ) -> List[Value]:
-    dtype = seq[0].type.dtype
     steps = len(seq)
     in_dim = int(seq[0].type.shape[-1])
     # 先把 T 步拼成一整块再做一次 GEMM：T 次 (B,K)@(K,N) 的小内核变成
-    # 一次 (T·B,K)@(K,N)。权重只读一遍，启动次数 T -> 1；结果再按步切回
-    # (B,N) 喂给逐步的膜电位递推（递推本身是串行的，不能并行）。
+    # 一次 (T·B,K)@(K,N)。权重只读一遍，启动次数 T -> 1。
     flat = g.reshape(g.concat(*seq, axis=0), shape=(steps * batch, in_dim))
     pre_all = g.add(g.matmul(flat, w), b)
-    v = g.constant(0.0, dtype=dtype, shape=(batch, out_dim))
-    spikes: List[Value] = []
-    for t in range(steps):
-        pre = g.reshape(
-            g.slice(pre_all, dim=0, start=t * batch, stop=(t + 1) * batch),
-            shape=(batch, out_dim),
+    # 喂给 lif_seq 的是 (T, B, N)：整段递推在内核里走完，时间维只剩一次启动。
+    # 返回逐步骤的视图，下游（concat / 平均发放率）沿用原来的列表接口，切片
+    # 与 reshape 都是零拷贝，不会新增内核。
+    pre_tbn = g.reshape(pre_all, shape=(steps, batch, out_dim))
+    spikes = lif_seq(g, pre_tbn, lif)
+    return [
+        g.reshape(
+            g.slice(spikes, dim=0, start=t, stop=t + 1), shape=(batch, out_dim)
         )
-        s, v = lif_step(g, pre, v, lif)
-        spikes.append(s)
-    return spikes
+        for t in range(steps)
+    ]
 
 
 def _event_layer(

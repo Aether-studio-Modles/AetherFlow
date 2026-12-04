@@ -541,6 +541,7 @@ class DeviceBackend(
         r.register("batch_norm_stats", self._op_batch_norm_stats)
         r.register("scan_linear", self._op_scan_linear)
         r.register("scan_linear_backward", self._op_scan_linear_backward)
+        r.register("lif_seq", self._op_lif_seq)
         r.register("cumsum", self._op_cumsum)
         r.register("cumprod", self._op_cumprod)
         r.register("flip", self._op_flip)

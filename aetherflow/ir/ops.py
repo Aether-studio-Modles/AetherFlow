@@ -860,6 +860,76 @@ register(
 )
 
 
+def _infer_lif_seq(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    """``lif_seq(x, v0)``：沿 x 的时间维做 LIF 递推，输出与 x 同形状的脉冲序列。
+
+    时间维必须静态：内核沿它串行走，VJP 也按它的长度展开重算。``v0`` 是
+    初始膜电位，形状等于去掉时间维后的 x；它不随输出返回，末状态由调用方
+    自行推进，所以这里只做形状一致性校验。
+    """
+    x, v0 = inputs
+    if x.dtype != v0.dtype:
+        raise TypeError(
+            f"lif_seq 要求 x 与 v0 同 dtype，得到 {x.dtype.value} 与 {v0.dtype.value}"
+        )
+    _reject_bool(x.dtype, "lif_seq")
+    if x.rank < 1:
+        raise ValueError(f"lif_seq 至少需要一维（时间维），得到 {x.shape}")
+    if v0.shape != x.shape[1:]:
+        raise ValueError(
+            f"lif_seq 的初始膜电位形状应为 {x.shape[1:]}（去掉时间维），得到 {v0.shape}"
+        )
+    if not isinstance(x.shape[0], int):
+        raise ValueError(
+            f"lif_seq 的时间维必须是静态整数，得到符号维 {x.shape[0]!r}；"
+            "内核沿时间维串行、反向按步展开重算，二者都依赖它"
+        )
+    if x.shape[0] < 1:
+        raise ValueError(f"lif_seq 的时间维必须 >= 1，得到 {x.shape[0]}")
+    if attrs.get("reset", "subtract") not in ("subtract", "none"):
+        raise ValueError(
+            f"lif_seq 的 reset 只能是 'subtract' 或 'none'，得到 {attrs.get('reset')!r}"
+        )
+    if float(attrs.get("alpha", 1.0)) <= 0:
+        raise ValueError(f"lif_seq 的 alpha 必须为正，得到 {attrs.get('alpha')!r}")
+    return x
+
+
+def _ref_lif_seq(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """逐时间步复现 :func:`lif_step` 的语义。
+
+    膜电位在 x 的 dtype 里推进（与图上递归的每个 ``mul`` / ``add`` 一致），
+    ``v_pre > threshold`` 发放、``subtract`` 时扣掉阈值后继续。返回脉冲序列，
+    末状态不返回——这与 ``lif_step`` 的输出约定一致。
+    """
+    x, v0 = args
+    decay = float(attrs.get("decay", 0.9))
+    threshold = float(attrs.get("threshold", 1.0))
+    subtract = attrs.get("reset", "subtract") != "none"
+    steps = x.shape[0]
+    out = np.empty_like(x)
+    v = np.array(v0, copy=True)
+    for t in range(steps):
+        v_pre = decay * v + x[t]
+        s = (v_pre > threshold).astype(x.dtype)
+        out[t] = s
+        v = v_pre - threshold * s if subtract else v_pre
+    return out
+
+
+register(
+    Op(
+        name="lif_seq",
+        infer=_infer_lif_seq,
+        reference=_ref_lif_seq,
+        attrs_schema=("decay", "threshold", "alpha", "reset"),
+        doc="LIF 神经元的整段时间递推：v_pre = decay*v + x_t，s_t = spike(v_pre)，"
+        "v = v_pre - threshold*s（reset='subtract'）或 v_pre（reset='none'）。"
+        "把 T 次逐元素链收敛成一个算子，避免 SNN 在时间维上产生 O(T) 次内核启动",
+    )
+)
+
+
 # --------------------------------------------------------------------------
 # SNN 事件驱动计算
 # --------------------------------------------------------------------------

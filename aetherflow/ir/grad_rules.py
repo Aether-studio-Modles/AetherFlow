@@ -448,9 +448,8 @@ def _ceil(ctx):
     return (None,)
 
 
-@vjp("spike")
-def _spike(ctx):
-    """替代梯度（surrogate gradient）。
+def _surrogate_weight(b, x, thr: float, alpha: float):
+    """三角窗替代梯度的局部权重 ``w(x)``（未乘上游梯度）。
 
     前向是阶跃，真导数几乎处处为零——直接用会让 SNN 一点也学不到。这里用
     三角窗：峰值 ``1/alpha`` 落在阈值上，向两侧线性衰减，``|x-thr| >= alpha``
@@ -460,13 +459,10 @@ def _spike(ctx):
     为什么用 ``relu(d) + relu(neg(d))`` 而不是 ``sqrt(d*d)`` 表达 ``|d|``：
     后者在 ``d = 0``（恰好等于阈值）处反向是 ``g / (2*sqrt(0))``，会算出 NaN，
     而 x == thr 恰恰是 SNN 最常停留的位置。前者在 0 处取 0，不会污染梯度。
+
+    ``spike`` 与 ``lif_seq`` 共用这一份定义：后者在反向里需要沿时间维对每个
+    ``v_pre`` 求一次局部权重，两处若各写一份，改窗函数就会漏改一处。
     """
-    b = ctx.b
-    x = ctx.input(0)
-    thr = float(ctx.attrs.get("threshold", 1.0))
-    alpha = float(ctx.attrs.get("alpha", 1.0))
-    if alpha <= 0:
-        raise ValueError(f"spike 的 alpha 必须为正，得到 {alpha}")
     dtype = x.type.dtype
     d = b.add_node("sub", [x, _const(b, thr, dtype)])
     absd = b.add_node(
@@ -475,7 +471,115 @@ def _spike(ctx):
     )
     q = b.add_node("mul", [absd, _const(b, 1.0 / alpha, dtype)])
     w = b.relu(b.add_node("sub", [_const(b, 1.0, dtype), q]))
-    return (b.add_node("mul", [w, _const(b, 1.0 / alpha, dtype)]),)
+    return b.add_node("mul", [w, _const(b, 1.0 / alpha, dtype)])
+
+
+@vjp("spike")
+def _spike(ctx):
+    """替代梯度：``dx = g * w``，``w`` 由 :func:`_surrogate_weight` 给出。
+
+    ``g`` 必须乘进来——VJP 规则返回的是"已经乘过上游 cotangent 的梯度"，
+    与 ``add`` / ``mul`` 等规则一致。早先这里只返回局部权重 ``w``，在种子
+    恰好为 1 的图上看起来没错（且只对 w/bias 求导时完全不受影响），但
+    经过 ``mean_rate`` 的 1/T、softmax、或任意上游缩放后就会按比例算错；
+    ``lif_seq`` 的反向与它必须同一口径，所以这里一并订正。
+    """
+    b = ctx.b
+    x = ctx.input(0)
+    thr = float(ctx.attrs.get("threshold", 1.0))
+    alpha = float(ctx.attrs.get("alpha", 1.0))
+    if alpha <= 0:
+        raise ValueError(f"spike 的 alpha 必须为正，得到 {alpha}")
+    w = _surrogate_weight(b, x, thr, alpha)
+    return (b.add_node("mul", [ctx.g, w]),)
+
+
+@vjp("lif_seq")
+def _lif_seq(ctx):
+    """LIF 整段递推的反向。
+
+    前向逐步是 ``v_pre_t = decay*v_{t-1} + x_t``、``s_t = spike(v_pre_t)``、
+    ``v_t = v_pre_t - thr*s_t``（或 ``v_pre_t``）。只有脉冲 ``s`` 是输出，
+    ``v`` 是内部状态，所以反向先**在反向图里重算**一遍 ``v_pre`` 序列，再
+    从 ``T-1`` 走回 0：
+
+        dpre_t = g_t * w_t + dv * (1 - thr*w_t)   # subtract
+        dpre_t = g_t * w_t + dv                    # none
+        dx_t   = dpre_t
+        dv     = dpre_t * decay                    # 传给 t-1
+        dv0    = 最后一步的 dv
+
+    ``w_t`` 是替代梯度的局部权重。重算只让位给"一次内核写完整段脉冲"的收益：
+    反向仍是 T 步的逐元素链，但它们会被设备后端的逐元素融合收成常数个内核。
+    """
+    b, g = ctx.b, ctx.g
+    x = ctx.input(0)
+    v0 = ctx.input(1)
+    shape = _static(x, "lif_seq")
+    steps, tail = int(shape[0]), tuple(shape[1:])
+    if steps < 1:
+        raise NoGradientError(f"lif_seq 的时间维必须 >= 1，得到 {steps}")
+    dtype = x.type.dtype
+    decay = float(ctx.attrs.get("decay", 0.9))
+    thr = float(ctx.attrs.get("threshold", 1.0))
+    alpha = float(ctx.attrs.get("alpha", 1.0))
+    if alpha <= 0:
+        raise ValueError(f"lif_seq 的 alpha 必须为正，得到 {alpha}")
+    subtract = ctx.attrs.get("reset", "subtract") != "none"
+
+    # 前向重算：只留 v_pre 序列；脉冲只在 subtract 时需要，用来推进膜电位。
+    pre: list = []
+    v = v0
+    for t in range(steps):
+        xt = b.add_node(
+            "reshape",
+            [b.add_node("slice", [x], {"dim": 0, "start": t, "stop": t + 1})],
+            {"shape": list(tail)},
+        )
+        vp = b.add_node(
+            "add", [b.add_node("mul", [v, _const(b, decay, dtype)]), xt]
+        )
+        pre.append(vp)
+        if t + 1 < steps:
+            if subtract:
+                s = b.add_node(
+                    "spike", [vp], {"threshold": thr, "alpha": alpha}
+                )
+                v = b.add_node(
+                    "sub", [vp, b.add_node("mul", [s, _const(b, thr, dtype)])]
+                )
+            else:
+                v = vp
+
+    dv = _const(b, 0.0, dtype)
+    dxs: list = []
+    for t in range(steps - 1, -1, -1):
+        vp = pre[t]
+        w = _surrogate_weight(b, vp, thr, alpha)
+        gt = b.add_node(
+            "reshape",
+            [b.add_node("slice", [g], {"dim": 0, "start": t, "stop": t + 1})],
+            {"shape": list(tail)},
+        )
+        dpre = b.add_node("mul", [gt, w])
+        if subtract:
+            local = b.add_node(
+                "sub",
+                [_const(b, 1.0, dtype), b.add_node("mul", [w, _const(b, thr, dtype)])],
+            )
+            dpre = b.add_node("add", [dpre, b.add_node("mul", [dv, local])])
+        else:
+            dpre = b.add_node("add", [dpre, dv])
+        dxs.append(dpre)
+        dv = b.add_node("mul", [dpre, _const(b, decay, dtype)])
+
+    # 反向收集顺序是 T-1..0，拼回时按时间正序。
+    dxs.reverse()
+    pieces = [
+        b.add_node("reshape", [d], {"shape": [1, *tail]}) for d in dxs
+    ]
+    dx = pieces[0] if steps == 1 else b.add_node("concat", pieces, {"axis": 0})
+    return (dx, dv)
 
 
 @vjp("scan_linear")

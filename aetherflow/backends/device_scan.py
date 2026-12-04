@@ -20,6 +20,63 @@ class _ScanMixin:
     def _op_scan_linear_backward(self, node, args, attrs):
         return self._scan(args[0], args[1], None, backward=True)
 
+    def _op_lif_seq(self, node, args, attrs):
+        """LIF 整段递推：一个线程沿时间维走完一条尾元素，一次写回全部脉冲。
+
+        并行度与 ``scan_linear`` 一样来自尾维（``elems = x.size / steps``），
+        所以时间维没有并行、但也没有 T 次启动。``v0`` 与 x 的尾部形状必须
+        一致；``reset`` 在 host 折成 0/1 传进内核，避免每元素每步一次分支。
+        """
+        cp = self.cp
+        x = self._contig(args[0])
+        v0 = args[1]
+        if x.ndim < 1:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq 至少需要一维（时间维），得到 {x.shape}"
+            )
+        if tuple(int(d) for d in v0.shape) != tuple(int(d) for d in x.shape[1:]):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq 初始膜电位形状应为 {tuple(x.shape[1:])}，"
+                f"得到 {tuple(v0.shape)}"
+            )
+        reset = attrs.get("reset", "subtract")
+        if reset not in ("subtract", "none"):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq 的 reset 只能是 'subtract' 或 'none'，"
+                f"得到 {reset!r}"
+            )
+        v0 = cp.ascontiguousarray(v0)
+        out = cp.empty_like(x)
+        steps = int(x.shape[0])
+        if steps == 0:
+            return out
+        elems = int(x.size) // steps
+        if elems == 0:
+            return out
+        kernel = self._kernel(
+            ("lif_seq", self._kind(x)),
+            lambda: self.codegen.render(
+                self.codegen.lif_seq_source(), x.dtype
+            ),
+            "lif_seq",
+        )
+        block, grid = self._grid("lif_seq", elems)
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                v0,
+                out,
+                np.int64(steps),
+                np.int64(elems),
+                np.float32(float(attrs.get("decay", 0.9))),
+                np.float32(float(attrs.get("threshold", 1.0))),
+                np.int32(0 if reset == "none" else 1),
+            ),
+        )
+        return out
+
     # ------------------------------------------------------------------
     # 前缀和 / 三角掩码（分块 SSM 的块内权重）
     # ------------------------------------------------------------------
