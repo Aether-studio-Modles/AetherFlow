@@ -50,6 +50,9 @@ class HipBackend(DeviceBackend):
     """ROCm 上的后端。构造失败时抛出带原因的错误，不静默退回 CPU。"""
 
     name = "hip"
+    # 反向图里 ``matmul`` 的梯度会大量插入二维转置；HIP 的 ``gemm_transposed``
+    # 让这些转置直接落到 GEMM 的转置位，不再物化拷贝。
+    GEMM_TRANSPOSE = True
     # 报错信息里称呼自己的名字，不把使用者指向 CUDA。
     _LABEL = "HIP 后端"
     _OPS = HIP_OPS

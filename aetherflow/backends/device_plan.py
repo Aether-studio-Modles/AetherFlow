@@ -29,12 +29,16 @@ from .device_shared import (
 )
 
 
-def _is_unit_batch_matrix(vtype) -> bool:
-    """静态、各维为正、前导维全为 1 的矩阵类型（可当二维矩阵折叠）。
+#: 逐 batch 调用二维 GEMM 的批次数上限。超过它时 launch 开销会吃掉省下的
+#: transpose / reduce 拷贝，仍交给原来的批量路径。
+_FUSED_GEMM_MAX_BATCH = 16
 
-    前导维必须全为 1：只有这样 ``reshape(-1, last)`` 才不改变元素对应关系，
-    GEMM 的转置位才与真实布局等价。``(1, 14, ...)`` 这种真正的批量维度
-    不在范围内，仍走批量路径。
+
+def _is_gemm_matrix(vtype) -> bool:
+    """可作为转置 GEMM 操作数的静态矩阵类型。
+
+    只要求秩 >= 2、各维为正、dtype 受 GEMM 支持；批量维的形态留给
+    ``_batched_gemm_foldable`` 判断，不再要求前导维全为 1。
     """
     if not vtype.is_static:
         return False
@@ -42,24 +46,43 @@ def _is_unit_batch_matrix(vtype) -> bool:
     return (
         len(shape) >= 2
         and all(d > 0 for d in shape)
-        and all(d == 1 for d in shape[:-2])
         and vtype.dtype in (DType.F32, DType.F16, DType.BF16)
     )
 
 
-def _is_flat_2d_transpose(node: Node) -> bool:
-    """转置是否只交换最后两维、前导维全为 1（等价一次二维转置）。"""
+def _transposes_last_two(node: Node) -> bool:
+    """转置是否只交换最后两维（前导维保持原顺序）。
+
+    这样的转置可以**逐 batch** 折叠进 GEMM 的转置位：``(B,M,K)`` 的
+    ``perm=(0,2,1)`` 就是 ``B`` 个二维转置，批量 GEMM 的转置位对每个
+    batch 同时成立。之前的实现只认前导维全 1 的三维写法，训练图里的
+    ``(4, seq, d)`` 一律被漏掉。
+    """
     perm = tuple(int(p) for p in node.attrs["perm"])
     if len(perm) < 2 or perm[:-2] != tuple(range(len(perm) - 2)):
         return False
     if perm[-2:] != (len(perm) - 1, len(perm) - 2):
         return False
-    vtype = node.inputs[0].type
-    # 符号维（``'B'`` 之类）在构建期无法判定，一律不折叠。
-    if not vtype.is_static:
+    return _is_gemm_matrix(node.inputs[0].type)
+
+
+def _batched_gemm_foldable(matmul: Node) -> bool:
+    """两个操作数的批量维能否表达成"逐 batch 切片 / 整批复用"。
+
+    批量维等于输出批量维时按 batch 切片；全为 1 时整批复用（``stride=0``
+    的等价物）；其余部分广播无法用单一切片表达，留给原来的批量 GEMM。
+    """
+    out_type = matmul.output.type
+    if not _is_gemm_matrix(out_type):
         return False
-    shape = tuple(int(d) for d in vtype.shape)
-    return all(d == 1 for d in shape[:-2])
+    out_batch = tuple(int(d) for d in out_type.shape[:-2])
+    for value in matmul.inputs:
+        if not _is_gemm_matrix(value.type):
+            return False
+        batch = tuple(int(d) for d in value.type.shape[:-2])
+        if batch != out_batch and not all(d == 1 for d in batch):
+            return False
+    return True
 
 
 class _PlanMixin:
@@ -551,13 +574,12 @@ class _PlanMixin:
         return self._merge_transpose_matmul(graph, groups)
 
     def _merge_transpose_matmul(self, graph, groups):
-        """只合并相邻、单消费者的二维转置；其他布局与 HIP 保持原路径。
+        """把相邻、单消费者、只交换最后两维的转置折进 GEMM 的转置位。
 
-        "二维转置"包括**前导维全为 1**的写法：训练图里的激活常是
-        ``(1, seq, hidden)``，反向的 ``dW = Xᵀ @ dY`` 因此会生成
-        ``perm=(0, 2, 1)`` 的三维转置。它在数值上就是一次二维转置，
-        折叠进 GEMM 的转置位与 ``(1, 0)`` 完全等价——不折叠的话，0.5B
-        反向会多出上百个只为搬运数据的 transpose 内核。
+        之前的实现只认前导维全为 1 的写法；训练图里的激活是 ``(B, seq, d)``，
+        反向的 ``dW = Xᵀ @ dY`` 因此生成 ``perm=(0, 2, 1)`` 的三维转置，被
+        完整漏掉。现在前导维只要能用"逐 batch 切片 / 整批复用"表达就折叠，
+        101 个 transpose 的真拷贝只剩确实改变布局的那些。
         """
         if not getattr(self, "GEMM_TRANSPOSE", False):
             return groups
@@ -577,11 +599,11 @@ class _PlanMixin:
                     node = prev[0]
                     if not (
                         len(prev) == 1 and node.op.name == "transpose"
-                        and _is_flat_2d_transpose(node)
+                        and _transposes_last_two(node)
                         and node.output.id in wanted
                         and node.output.id not in outputs
                         and users.get(node.output.id) == [matmul]
-                        and all(_is_unit_batch_matrix(v.type) for v in matmul.inputs)
+                        and _batched_gemm_foldable(matmul)
                     ):
                         break
                     selected.insert(0, merged.pop()[0])
@@ -590,6 +612,57 @@ class _PlanMixin:
             merged.append(group)
         return merged
 
+    @staticmethod
+    def _batched_transposed_gemm(blas, a, b, out, trans_a, trans_b,
+                                 batch, accumulate):
+        """逐 batch 的二维转置 GEMM；批量维无法用切片表达时返回 False。
+
+        ``out`` 带完整形状：batch > 1 时每个 batch 的结果写进各自的输出切片，
+        不能压成一块二维缓冲——那会把后一个 batch 覆盖前一个。``accumulate``
+        为真时输出必须是二维（批量维被求和），从第二次起用 ``beta=1`` 累加，
+        把 ``Σ_b a_bᵀ b_b``（matmul 后沿批量维求和）写成一组 GEMM。
+        """
+        m, n = (int(d) for d in out.shape[-2:])
+        a_rows, a_cols = (int(d) for d in a.shape[-2:])
+        b_rows, b_cols = (int(d) for d in b.shape[-2:])
+        a_batch = int(np.prod(a.shape[:-2])) if a.ndim > 2 else 1
+        b_batch = int(np.prod(b.shape[:-2])) if b.ndim > 2 else 1
+        if a_batch not in (1, batch) or b_batch not in (1, batch):
+            return False
+        if accumulate:
+            if out.ndim != 2:
+                return False
+            of = None
+        elif out.ndim == 2:
+            if batch != 1:
+                return False
+            of = None
+        else:
+            of = out.reshape(batch, m, n)
+        # 二维操作数（无批量维）本身就是可直接交给 GEMM 的视图，不要再
+        # reshape：多一层包装对 HIP 容器没好处，也让调用方看到的数组变了对象。
+        af = None if a.ndim == 2 else a.reshape(a_batch, a_rows, a_cols)
+        bf = None if b.ndim == 2 else b.reshape(b_batch, b_rows, b_cols)
+        for i in range(batch):
+            # 整数索引在 HIP 容器上不成立；用单元素切片再 reshape 成二维，
+            # 两条实现都是零拷贝视图。
+            if af is None:
+                ai = a
+            elif a_batch == 1:
+                ai = af[0:1].reshape(a_rows, a_cols)
+            else:
+                ai = af[i:i + 1].reshape(a_rows, a_cols)
+            if bf is None:
+                bi = b
+            elif b_batch == 1:
+                bi = bf[0:1].reshape(b_rows, b_cols)
+            else:
+                bi = bf[i:i + 1].reshape(b_rows, b_cols)
+            oi = out if of is None else of[i:i + 1].reshape(m, n)
+            beta = 1.0 if accumulate and i else 0.0
+            blas.gemm_transposed(ai, bi, oi, trans_a, trans_b, beta)
+        return True
+
     def _planned_transpose_matmul(self, group):
         """用源矩阵和 GEMM 转置位替代组内转置副本。"""
         nodes = group.nodes
@@ -597,10 +670,9 @@ class _PlanMixin:
         matmul = nodes[-1]
         sources = tuple(positions.get(value.id) for value in matmul.inputs)
         shape = tuple(int(d) for d in matmul.output.type.shape)
-
-        def flatten(arr):
-            """前导维全为 1 时压成二维（连续数组上是零拷贝视图）。"""
-            return arr if arr.ndim == 2 else arr.reshape(-1, int(arr.shape[-1]))
+        batch = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
+        if batch > _FUSED_GEMM_MAX_BATCH:
+            return None
 
         def call(args):
             arrays = [args[-1][i] if pos is None else args[pos][0]
@@ -612,13 +684,16 @@ class _PlanMixin:
                 self.cp.float32, self.cp.float16, self.cp.uint16
             ):
                 return None
-            a, b = flatten(a), flatten(b)
-            out = self.cp.empty(shape, dtype=a.dtype)
             blas = self._cublas()
+            if not hasattr(blas, "gemm_transposed"):
+                return None
             blas.set_stream(self.current_stream_ptr())
-            # out 与 flatten(out) 是同一块内存的两个视图，GEMM 写后者即可。
-            blas.gemm_transposed(a, b, flatten(out), sources[0] is not None,
-                                 sources[1] is not None)
+            out = self.cp.empty(shape, dtype=a.dtype)
+            if not self._batched_transposed_gemm(
+                blas, a, b, out, sources[0] is not None,
+                sources[1] is not None, batch, accumulate=False,
+            ):
+                return None
             return out
 
         return call

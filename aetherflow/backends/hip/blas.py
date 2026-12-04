@@ -15,8 +15,9 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 
-# hipblasOperation_t：HIPBLAS_OP_N = 111（hipblas-common.h）
+# hipblasOperation_t：HIPBLAS_OP_N = 111、HIPBLAS_OP_T = 112（hipblas-common.h）
 _HIPBLAS_OP_N = 111
+_HIPBLAS_OP_T = 112
 
 # hipDataType：HIP_R_32F = 0、HIP_R_16F = 2（hip/library_types.h），与 cudaDataType 相同
 _HIP_R_16F = 2
@@ -141,6 +142,43 @@ class Hipblas:
             "hipblasSetStream",
         )
         self._stream = ptr
+
+    def gemm_transposed(self, a, b, out, trans_a=False, trans_b=False,
+                        beta: float = 0.0) -> None:
+        """连续二维源矩阵的逻辑转置直接交给 GEMM，不分配转置副本。
+
+        ``beta=1`` 时在 ``out`` 上累加：调用方按 batch 循环、首次用 ``beta=0``，
+        就把 ``Σ_b a_bᵀ b_b`` 表达成若干次 GEMM，省掉中间张量与随后的
+        ``reduce_sum`` 内核。
+        """
+        m, n = (int(d) for d in out.shape)
+        k = int(a.shape[-2] if trans_a else a.shape[-1])
+        op_a = _HIPBLAS_OP_T if trans_a else _HIPBLAS_OP_N
+        op_b = _HIPBLAS_OP_T if trans_b else _HIPBLAS_OP_N
+        lda, ldb = int(a.shape[-1]), int(b.shape[-1])
+        alpha = ctypes.c_float(1.0)
+        beta_v = ctypes.c_float(beta)
+        # 行主序交换左右操作数；leading dimension 始终取物理源矩阵行宽。
+        dtype = str(a.dtype)
+        if dtype == "float32":
+            status = self._lib.hipblasSgemm(
+                self._handle, op_b, op_a, n, m, k,
+                ctypes.byref(alpha), _ptr(b), ldb, _ptr(a), lda,
+                ctypes.byref(beta_v), _ptr(out), n,
+            )
+        elif dtype == "float16":
+            status = self._lib.hipblasGemmEx(
+                self._handle, op_b, op_a, n, m, k,
+                ctypes.byref(alpha), _ptr(b), _HIP_R_16F, ldb,
+                _ptr(a), _HIP_R_16F, lda, ctypes.byref(beta_v),
+                _ptr(out), _HIP_R_16F, n,
+                _HIPBLAS_COMPUTE_32F, _HIPBLAS_GEMM_DEFAULT,
+            )
+        else:
+            raise HipblasError(
+                f"HIP 的转置 GEMM 只支持 f32 / f16，收到 {a.dtype}"
+            )
+        self._check(status, "转置 GEMM")
 
     def sgemm(self, a, b, out) -> None:
         """行主序 ``out[M, N] = a[M, K] @ b[K, N]``。"""

@@ -269,14 +269,19 @@ class Cublas:
             "cublasSetWorkspace_v2",
         )
 
-    def gemm_transposed(self, a, b, out, trans_a=False, trans_b=False) -> None:
-        """连续二维源矩阵的逻辑转置直接交给 GEMM，不分配转置副本。"""
+    def gemm_transposed(self, a, b, out, trans_a=False, trans_b=False,
+                        beta: float = 0.0) -> None:
+        """连续二维源矩阵的逻辑转置直接交给 GEMM，不分配转置副本。
+
+        ``beta=1`` 时在 ``out`` 上累加，用于把 ``Σ_b a_bᵀ b_b`` 这类
+        "矩阵乘后沿批量维求和"的写法折成若干次 GEMM。
+        """
         m, n = (int(d) for d in out.shape)
         k = int(a.shape[-2] if trans_a else a.shape[-1])
         op_a = _CUBLAS_OP_T if trans_a else _CUBLAS_OP_N
         op_b = _CUBLAS_OP_T if trans_b else _CUBLAS_OP_N
         lda, ldb = int(a.shape[-1]), int(b.shape[-1])
-        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
+        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(beta)
         # 行主序交换左右操作数；leading dimension 始终取物理源矩阵行宽。
         dtype = str(a.dtype)
         if dtype == "float32":

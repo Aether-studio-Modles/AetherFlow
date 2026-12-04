@@ -971,10 +971,18 @@ class TestTransposeMatmulPlan(unittest.TestCase):
                 graph.output(transposed, "extra")
             self.assertEqual(len(backend.group_nodes(graph)[0]), 1)
 
-    def test_batched_and_empty_matrices_keep_original_groups(self):
+    def test_batched_matmul_merges_and_empty_keeps_original_groups(self):
         backend = CudaBackend.__new__(CudaBackend)
-        for shape, perm, other in (((2, 7, 3), (0, 2, 1), (2, 7, 5)),
-                                   ((7, 0), (1, 0), (7, 5))):
+        # 批量维与输出一致：转置可以逐 batch 折进 GEMM 的转置位。
+        graph = Graph()
+        a = graph.input("a", f32[2, 7, 3])
+        b = graph.input("b", f32[2, 7, 5])
+        graph.output(graph.matmul(graph.transpose(a, perm=(0, 2, 1)), b), "y")
+        self.assertEqual(len(backend.group_nodes(graph)[0]), 2)
+
+        # 空维与部分广播无法用"逐 batch 切片 / 整批复用"表达，留在原路径。
+        for shape, perm, other in (((7, 0), (1, 0), (7, 5)),
+                                   ((2, 1, 7, 3), (0, 1, 3, 2), (1, 3, 7, 5))):
             graph = Graph()
             a = graph.input("a", f32[shape])
             b = graph.input("b", f32[other])
@@ -1003,8 +1011,44 @@ class TestTransposeMatmulPlan(unittest.TestCase):
         args = blas.gemm_transposed.call_args.args
         self.assertIs(args[0], a)
         self.assertIs(args[1], b)
-        self.assertEqual(args[3:], (True, True))
+        self.assertEqual(args[3:5], (True, True))
         self.assertIsNone(call([[a[::-1]], [b], [None, None]]))
+
+    def test_batched_closure_writes_each_batch_slice(self):
+        from aetherflow.runtime.executor import _GroupPlan
+
+        backend = CudaBackend.__new__(CudaBackend)
+        backend.cp = np
+        outs = []
+
+        def gemm(a, b, out, trans_a, trans_b, beta=0.0):
+            outs.append(out)
+            left = a.T if trans_a else a
+            right = b.T if trans_b else b
+            value = left @ right
+            out[...] = value if beta == 0.0 else out + value
+
+        blas = mock.Mock()
+        blas.gemm_transposed.side_effect = gemm
+        backend._cublas = lambda: blas
+        backend.current_stream_ptr = lambda: 0
+
+        graph = Graph()
+        a = graph.input("a", f32[2, 7, 3])
+        b = graph.input("b", f32[2, 7, 5])
+        graph.output(graph.matmul(graph.transpose(a, perm=(0, 2, 1)), b), "y")
+        group = _GroupPlan(backend.group_nodes(graph)[0], True)
+        call = backend._planned_transpose_matmul(group)
+
+        av = np.arange(42, dtype=np.float32).reshape(2, 7, 3)
+        bv = np.arange(70, dtype=np.float32).reshape(2, 7, 5)
+        out = call([[av], [bv], [None, bv]])
+        self.assertEqual(out.shape, (2, 3, 5))
+        expected = np.einsum("bik,bkj->bij", np.transpose(av, (0, 2, 1)), bv)
+        np.testing.assert_allclose(out, expected, rtol=1e-5)
+        # 每个 batch 各写一块输出切片：共用同一块会让后一个 batch 覆盖前一个。
+        self.assertEqual(len(outs), 2)
+        self.assertFalse(np.shares_memory(outs[0], outs[1]))
 
 
 class TestCudaMatmul(CudaTestCase):
