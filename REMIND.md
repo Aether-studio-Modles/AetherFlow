@@ -57,9 +57,11 @@
   SNN 是「张量小、节点多」——`_lif_layer` 每步一次 `[B,K]@[K,N]`，T=8 / L=3
   时 24 次小 GEMM，DESIGN 里的 42 ms 几乎全是派发与启动。本轮落地：`_lif_layer`
   先 `concat` 成 `(T·B,K)` 再做一次 GEMM（T=8 / L=3 时 matmul 24 → 3，省 21 次
-  GEMM 启动），逐步膜电位递推不变、前向语义等价。事件 CSR 不再加码（小模型
-  实测比稠密慢 15–55%）。`lif_seq` 时间维融合与 `fused selective_scan` 要新
-  算子 + 三后端内核 + 反向重算，无 GPU 无法验收，列为后续。
+  GEMM 启动）；再加 `lif_seq` 融合算子把 T 步膜电位收进一个内核（前向与展开
+  逐位相等、梯度 1e-6 对拍，`spike` 节点降为 0），设备内核待上卡验证。事件 CSR
+  不再加码（小模型实测比稠密慢 15–55%）。`fused selective_scan` 仍需新内核 +
+  反向重算，无 GPU 无法验收，列为后续。顺带修掉 `spike` VJP 漏乘上游梯度的
+  既有 bug（见 5.376 节）。
 - **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
@@ -1590,12 +1592,43 @@ DESIGN 的实测（steps=8 / batch=4 / hidden=(64,64,64)）稠密 42 ms、事件
 48–65 ms——这点 FLOPs 本该是微秒级，42 ms 全是 Python 派发与启动。
 小尺寸下 CSR 的 offsets / build 固定开销比省下的乘加更贵。
 
-**已落地：SNN 稠密路径的 GEMM 合并。** `_lif_layer` 不再每步调一次
+**已落地（1）：SNN 稠密路径的 GEMM 合并。** `_lif_layer` 不再每步调一次
 `matmul(x_t, w)`，而是先 `concat` 成 `(T·B,K)` 做一次 GEMM，结果按步
 切片进 LIF。T=8 / L=3 时 matmul 24 → 3、新增 concat 3 个；节点总数
 235 → 256（多出的 slice / reshape 是零拷贝视图，不产生内核），GEMM 启动
-省 21 次。膜电位递推仍是逐步串行，语义未变。`tests/test_snn.py`
-57 passed / 1 skipped。
+省 21 次。
+
+**已落地（2）：`lif_seq` 时间维融合算子（2026-12-04）。** 接口
+`lif_seq(x, v0, decay, threshold, alpha, reset) -> spikes`，`x: (T, *S)`、
+`v0: (*S)`、输出 `(T, *S)`，时间维必须静态。语义与 `build_snn` 的逐步展开
+**逐位相同**（`v_pre = decay*v + x_t`；`subtract` 时 `v = v_pre - thr*s`，
+`none` 时 `v = v_pre`）。实现铺法：
+
+- `ir/ops.py`：`_infer_lif_seq` 校验 dtype 一致 / `v0.shape == x.shape[1:]` /
+  时间维静态 / `reset` 与 `alpha` 合法；`_ref_lif_seq` 用 numpy 沿 T 循环。
+- `ir/grad_rules.py`：`@vjp("lif_seq")` 先在反向图重算整段 `v_pre`，再从
+  T-1 倒推 `dpre = gt*w + dv*(1 - thr*w)`（subtract）/ `gt*w + dv`（none），
+  `dv = dpre*decay`；`dx_t` 按步 reshape 后 `concat` 回 `(T, *S)`。
+  三角窗权重抽成 `_surrogate_weight`，与 `spike` 共用。
+- `lower/kernels/scan.py::lif_seq`：每线程沿 T 串行（`_flat_loop` 走 `elems`
+  个后部元素），膜电位用 float 累加（f16 长序列不失真），`subtract` 由 host
+  折成 0/1 参与乘法，避免每元素每步分支；HIP 由 `hip/codegen.py` 自动复用
+  CUDA 模板。
+- `backends/device_scan.py::_op_lif_seq` + `device_backend.py` 注册；
+  `models/snn.py::lif_seq` 构图入口，`_lif_layer` 改为「一次 GEMM → 一个
+  `lif_seq`」，每层 `spike` 节点数降为 0。
+
+CPU 对拍：前向 `assert_array_equal`（`subtract` / `none` 两种 reset 均逐位
+相等），`dx` / `dv0` 与展开路径相对 1e-6 一致；JSON 往返与 `verify` /
+`verify_portable_only` 覆盖前反向图。`tests/test_snn.py` 64 passed /
+1 skipped；回归批（plan / train / autodiff / conformance / lower_kernel /
+models_extra / ssm）404 passed / 4 skipped。
+
+**顺带修掉既有 bug：`spike` 的 VJP 漏乘上游梯度。** 原规则返回局部三角窗
+权重 `w`，未乘 `ctx.g`，即 `y = mul(spike(x), 2)` 的 `dx` 只有 `w` 而不是
+`2w`。此前只有 `test_snn_gradients_match_torch` 覆盖 spike 的反向，而它只对
+w / bias 求导、不经 `spike` 节点，所以一直没暴露；`lif_seq` 与事件路径对拍时
+才显形（dx 相对差约 0.49 = `decay`）。改为 `mul(ctx.g, w)` 后全部通过。
 
 **评估后不做**：
 
@@ -1605,19 +1638,19 @@ DESIGN 的实测（steps=8 / batch=4 / hidden=(64,64,64)）稠密 42 ms、事件
 - 事件 CSR 继续加码：小模型上已被本地数据证伪（负优化）。`build_snn_events`
   保持显式选择，默认稠密；不给自动切换阈值，避免小模型误用。
 
-**后续（需新算子，等有卡执行）**：
+**后续（等有卡执行）**：
 
-1. `lif_seq(x, v0, decay, threshold, alpha, reset) -> spikes`：kernel 内循环
-   T 步，替代每层 3T 个逐元素内核。参考实现用 numpy 循环；VJP 重算
-   `v_pre` 后套三角窗替代梯度；CUDA / HIP 各一个内核。
-2. `fused selective_scan`：`exp / 离散化 / scan / 读出` 合成一个 kernel，
+1. `fused selective_scan`：`exp / 离散化 / scan / 读出` 合成一个 kernel，
    中间量留在 SRAM，只写 `(T,...,D)`；前向字节 1.55 GB → ~34 MB（理论
    40×+），反向按 Mamba 的做法重算。参考实现复用现有节点组合，设备端
    新内核。
-3. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
+2. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
+3. `lif_seq` 的 CUDA / HIP 内核只做了源码渲染与人工核对（循环结构、
+   `af_ld_f/af_st_f`、`vp - threshold*s*subtract` 均正确），未做数值等价；
+   上卡后先跑 conformance 的 `lif_seq` / `lif_seq_reset_none` 两例，再测
+   T=8 / L=3 的端到端启动次数与耗时。
 
-三条都必须 GPU 对拍：参考路径前向逐位一致、梯度 1e-6，再进 conformance。
-本机无可用 GPU（WSL 无 `/dev/kfd`），因此本轮只落了 CPU 可验证的构图改动。
+本机无可用 GPU（WSL 无 `/dev/kfd`），因此本轮只落了 CPU 可验证的部分。
 
 
 ## 内核缓存与分发名（5.368，2026-11-28）
