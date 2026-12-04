@@ -28,7 +28,11 @@ from typing import Optional, Sequence, Tuple
 
 from ..ir.graph import Graph, Value
 
-__all__ = ["build_selective_scan", "build_selective_scan_stateful"]
+__all__ = [
+    "build_selective_scan",
+    "build_selective_scan_stateful",
+    "build_selective_scan_fused",
+]
 
 
 def _check_static(value: Value, what: str) -> tuple:
@@ -177,3 +181,52 @@ def build_selective_scan_stateful(
     last = g.slice(h, dim=0, start=steps - 1, stop=steps)
     h_last = g.reshape(last, shape=tuple(h0.type.shape))
     return y, h_last
+
+
+def build_selective_scan_fused(
+    g: Graph,
+    x: Value,
+    dt: Value,
+    A: Value,
+    B_t: Value,
+    C_t: Value,
+    D_skip: Optional[Value] = None,
+    h0: Optional[Value] = None,
+) -> Value:
+    """用**一个** ``fused_selective_scan`` 节点构造 selective scan。
+
+    与 :func:`build_selective_scan` 逐项同义，区别只在中间量是否落盘：
+
+    - 组合图：``exp(dt*A)``、``dt*B*x``、``h``、``h*C`` 各是一份
+      ``(T, ..., D, N)`` 张量，T=1024 / B=4 / D=1024 / N=16 时每层前向写
+      1.55 GB，几乎全是 HBM 搬运；
+    - 融合版：``h`` 的 N 个分量留在内核的线程私有数组里沿 T 推进，只写
+      ``(T, ..., D)``，访存从 ``O(T·D·N)`` 降到 ``O(T·D)``。
+
+    参数与 :func:`build_selective_scan` 相同，但不支持 ``reset``——重置需要
+    在递推内部按位置改乘数，内核还没有这条路径；需要分段时用
+    :func:`build_selective_scan` 或把序列切开、用末状态串起来。
+
+    反向由 ``fused_selective_scan`` 的 VJP 负责：它重建 ``a / b / h`` 后沿用
+    ``scan_linear`` 的伴随，因此训练照常可导（Mamba 同款"重算换显存"）。
+    """
+    # 先在 _check_inputs 之前判：那里会把 A 的形状按 int 转，符号维会先抛
+    # TypeError，掩盖掉真正的原因（N 是内核数组长度，必须静态）。
+    if not A.type.is_static:
+        raise ValueError(
+            f"fused_selective_scan 的 A 需要静态形状（N 是内核数组长度），"
+            f"得到 {A.type}"
+        )
+    _, lead, dims, states = _check_inputs(x, dt, A, B_t, C_t, D_skip)
+    dtype = x.type.dtype
+    if h0 is None:
+        h0 = g.constant(0.0, dtype=dtype, shape=(*lead[1:], dims, states))
+    elif tuple(h0.type.shape) != (*lead[1:], dims, states):
+        raise ValueError(
+            f"初始状态形状应为 {(*lead[1:], dims, states)}，得到 {h0.type.shape}"
+        )
+    if D_skip is None:
+        # 融合算子的内核把 D 当必选输入；零常量在图上是一个真实的广播乘法，
+        # 数值无影响，避免为此在算子签名里加可选输入。
+        D_skip = g.constant(0.0, dtype=dtype, shape=(dims,))
+    return g.add_node("fused_selective_scan", [x, dt, A, B_t, C_t, D_skip, h0])

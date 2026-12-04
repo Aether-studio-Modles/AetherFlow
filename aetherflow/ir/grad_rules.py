@@ -641,6 +641,108 @@ def _scan_linear(ctx):
     return (da, db, dh0)
 
 
+@vjp("fused_selective_scan")
+def _fused_selective_scan(ctx):
+    """整段 selective scan 的反向：把前向重新组合出来，再沿用线性递归的伴随。
+
+    反向图里先重建 ``a = exp(dt*A)``、``b = dt*B*x``、``h = scan_linear(a,b,h0)``
+    ——它们本身就是已交付的 PORTABLE 节点，不需要新的反向原语。随后::
+
+        dh_y  = h ⊙ dy ⊙ C          # y = Σ_n h_n C_n 的伴随
+        dh    = scan_linear_backward(a, dh_y)
+        dC    = Σ_d dh_y
+        da    = dh ⊙ h_prev         # h_{-1} = h0，pad + slice 平移
+        dh0   = a_0 ⊙ dh_0
+        du    = da ⊙ a              # d exp(u) = exp(u) du，u = dt*A
+        db    = dh                  # b 只线性进入递推
+        dx    = db ⊙ dt ⊙ B + dy ⊙ D
+        ddt   = du ⊙ A + db ⊙ B ⊙ x
+        dA    = Σ du ⊙ dt           # 归约到 (d, n)
+
+    前向把 h 留在寄存器里不落 HBM，反向则显式重建它——与 Mamba 训练期的
+    "重算换显存"同一个取舍；代价是反向多一次 scan_linear，换来反向图仍然
+    只有 PORTABLE 节点、能被任意后端执行。
+    """
+    b, g = ctx.b, ctx.g
+    x, dt, A, B, C, D_skip, h0 = (ctx.input(i) for i in range(7))
+    xshape = _static(x, "fused_selective_scan")
+    steps = int(xshape[0])
+    lead = tuple(xshape[1:-1])
+    d, n = (int(v) for v in _static(A, "fused_selective_scan"))
+    if steps < 1:
+        raise NoGradientError(f"fused_selective_scan 的时间维必须 >= 1，得到 {steps}")
+
+    def rs(value, shape):
+        return b.add_node("reshape", [value], {"shape": list(shape)})
+
+    def red(value, axis):
+        return b.add_node("reduce_sum", [value], {"axis": axis, "keepdims": False})
+
+    x_ext = rs(x, (*xshape, 1))
+    dt_ext = rs(dt, (*xshape, 1))
+    dy_ext = rs(g, (*xshape, 1))
+    bc_shape = (steps, *lead, 1, n)
+    B_ext = rs(B, bc_shape)
+    C_ext = rs(C, bc_shape)
+
+    a = b.add_node("exp", [b.add_node("mul", [dt_ext, A])])
+    bval = b.add_node("mul", [b.add_node("mul", [dt_ext, B_ext]), x_ext])
+    h = b.add_node("scan_linear", [a, bval, h0])
+
+    # y = Σ_n h_n C_n：对 h 的伴随是 dy ⊙ C，对 C 的伴随是 dy ⊙ h——
+    # 两者不是同一个张量，别把 dh_y 直接拿去归约成 dC。
+    dh_y = b.add_node("mul", [dy_ext, C_ext])
+    dC = red(b.add_node("mul", [h, dy_ext]), -2)
+    dh = b.add_node("scan_linear_backward", [a, dh_y])
+
+    # h_prev = [h0, h_0, ..., h_{T-2}]，与 scan_linear 的反向同一手法。
+    tail = (*lead, d, n)
+    shifted = b.add_node(
+        "slice",
+        [b.add_node("pad", [h], {"dim": 0, "before": 1, "after": 0})],
+        {"dim": 0, "start": 0, "stop": steps},
+    )
+    init = b.add_node(
+        "pad",
+        [rs(h0, (1, *tail))],
+        {"dim": 0, "before": 0, "after": steps - 1},
+    )
+    h_prev = b.add_node("add", [shifted, init])
+    da = b.add_node("mul", [dh, h_prev])
+    dh0 = rs(
+        b.add_node(
+            "mul",
+            [
+                b.add_node("slice", [dh], {"dim": 0, "start": 0, "stop": 1}),
+                b.add_node("slice", [a], {"dim": 0, "start": 0, "stop": 1}),
+            ],
+        ),
+        tail,
+    )
+
+    du = b.add_node("mul", [da, a])
+    ddt = red(b.add_node("mul", [du, A]), -1)
+    dA = sum_to(b, b.add_node("mul", [du, dt_ext]), (d, n))
+
+    dx = b.add_node(
+        "add",
+        [
+            red(b.add_node("mul", [b.add_node("mul", [dh, dt_ext]), B_ext]), -1),
+            sum_to(b, b.add_node("mul", [g, D_skip]), xshape),
+        ],
+    )
+    ddt = b.add_node(
+        "add",
+        [
+            ddt,
+            red(b.add_node("mul", [b.add_node("mul", [dh, B_ext]), x_ext]), -1),
+        ],
+    )
+    dB = red(b.add_node("mul", [b.add_node("mul", [dh, dt_ext]), x_ext]), -2)
+    dD = sum_to(b, b.add_node("mul", [g, x]), (d,))
+    return (dx, ddt, dA, dB, dC, dD, dh0)
+
+
 @vjp("cumsum")
 def _cumsum(ctx):
     """含端点前缀和的反向：``dx_i = Σ_{j >= i} g_j``（后缀和）。

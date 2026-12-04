@@ -29,7 +29,7 @@ from aetherflow import (
     verify,
     verify_portable_only,
 )
-from aetherflow.models import build_selective_scan
+from aetherflow.models import build_selective_scan, build_selective_scan_fused
 
 try:  # 内核与全部测试必须在没有 torch 的机器上也能跑（ADR-005）
     import torch
@@ -479,6 +479,143 @@ class TestSelectiveScanBackward(unittest.TestCase):
             np.testing.assert_allclose(
                 mine, theirs.detach().numpy(), rtol=1e-6, atol=1e-8, err_msg=name
             )
+
+
+# --------------------------------------------------------------------------
+# 模型：融合版 selective scan
+# --------------------------------------------------------------------------
+
+
+def _fused_graph(shape, dims, states, skip=False, h0=False, dtype=f64):
+    """与 ``_ssm_graph`` 同参同图，只把构造入口换成融合版。"""
+    lead = shape[:-1]
+    g = Graph("ssm_fused")
+    x = g.input("x", dtype[shape])
+    dt = g.input("dt", dtype[shape])
+    A = g.input("A", dtype[dims, states])
+    B_t = g.input("B", dtype[(*lead, states)])
+    C_t = g.input("C", dtype[(*lead, states)])
+    kwargs = {}
+    if skip:
+        kwargs["D_skip"] = g.input("Dskip", dtype[dims])
+    if h0:
+        kwargs["h0"] = g.input("h0", dtype[(*lead[1:], dims, states)])
+    g.output(build_selective_scan_fused(g, x, dt, A, B_t, C_t, **kwargs), "y")
+    return g
+
+
+class TestFusedSelectiveScanForward(unittest.TestCase):
+    def test_matches_composed_graph(self):
+        """四种 skip/h0 组合下，融合算子与组合图必须给出同一个 y。"""
+        shape, dims, states = (5, 2, 3), 3, 4
+        for skip in (False, True):
+            for h0 in (False, True):
+                with self.subTest(skip=skip, h0=h0):
+                    ref = _ssm_graph(shape, dims, states, skip=skip, h0=h0)
+                    fused = _fused_graph(shape, dims, states, skip=skip, h0=h0)
+                    feed = _ssm_feed(shape, dims, states, skip=skip, h0=h0)
+                    np.testing.assert_allclose(
+                        _run(fused, feed)["y"],
+                        _run(ref, feed)["y"],
+                        rtol=1e-12,
+                        atol=1e-14,
+                    )
+
+    def test_matches_numpy(self):
+        """不经过任何组合图：与逐时间步的朴素实现也对得上。"""
+        shape, dims, states = (4, 2), 2, 3
+        g = _fused_graph(shape, dims, states, skip=True)
+        feed = _ssm_feed(shape, dims, states, skip=True)
+        want = _naive_selective_scan(
+            feed["x"], feed["dt"], feed["A"], feed["B"], feed["C"],
+            D_skip=feed["Dskip"],
+        )
+        np.testing.assert_allclose(_run(g, feed)["y"], want, rtol=1e-12, atol=1e-14)
+
+    def test_single_op_graph(self):
+        """D 与 h0 都由输入给出时图里只剩一个节点：没有 (T,...,D,N) 中间张量。"""
+        shape, dims, states = (3, 2), 2, 2
+        g = _fused_graph(shape, dims, states, skip=True, h0=True)
+        self.assertEqual(g.op_names(), ["fused_selective_scan"])
+
+
+class TestFusedSelectiveScanGradients(unittest.TestCase):
+    def test_matches_composed_graph(self):
+        shape, dims, states = (4, 2), 2, 2
+        names = ("x", "dt", "A", "B", "C")
+        ref = _ssm_graph(shape, dims, states, skip=True, h0=True)
+        fused = _fused_graph(shape, dims, states, skip=True, h0=True)
+        feed = _ssm_feed(shape, dims, states, skip=True, h0=True)
+        weight = np.random.default_rng(7).standard_normal(shape)
+
+        want = _run(
+            backward(ref, wrt=[ref.find(n) for n in (*names, "Dskip", "h0")]),
+            {**feed, "dy": weight},
+        )
+        got = _run(
+            backward(fused, wrt=[fused.find(n) for n in (*names, "Dskip", "h0")]),
+            {**feed, "dy": weight},
+        )
+        for name in (*names, "Dskip", "h0"):
+            np.testing.assert_allclose(
+                got[f"d{name}"], want[f"d{name}"], rtol=1e-6, atol=1e-8,
+                err_msg=name,
+            )
+
+    def test_matches_numeric(self):
+        """融合版自己的 VJP 也要过中心差分，而不是"和组合图一样错"。"""
+        shape, dims, states = (3, 2), 2, 2
+        names = ("x", "dt", "A", "B", "C")
+        g = _fused_graph(shape, dims, states)
+        feed = _ssm_feed(shape, dims, states)
+        weight = np.random.default_rng(12).standard_normal(shape)
+
+        res = _run(backward(g, wrt=[g.find(n) for n in names]), {**feed, "dy": weight})
+        for name in names:
+            want = _numeric_grad(g, feed, name, weight)
+            np.testing.assert_allclose(
+                res[f"d{name}"], want, rtol=1e-6, atol=1e-8, err_msg=f"d{name}"
+            )
+
+    def test_backward_graph_is_portable_and_round_trips(self):
+        shape, dims, states = (3, 2), 2, 2
+        names = ("x", "dt", "A", "B", "C", "Dskip")
+        g = _fused_graph(shape, dims, states, skip=True)
+        bwd = backward(g, wrt=[g.find(n) for n in names])
+        verify(bwd)
+        verify_portable_only(bwd)
+
+        bwd2 = loads(dumps(bwd))
+        feed = _ssm_feed(shape, dims, states, skip=True)
+        feed["dy"] = np.random.default_rng(9).standard_normal(shape)
+        for name in names:
+            np.testing.assert_allclose(
+                _run(bwd, feed)[f"d{name}"], _run(bwd2, feed)[f"d{name}"],
+                rtol=1e-12,
+            )
+
+
+class TestFusedSelectiveScanContract(unittest.TestCase):
+    def test_symbolic_sequence_rejected(self):
+        g = Graph("fused_sym")
+        x = g.input("x", f32["T", 2])
+        dt = g.input("dt", f32["T", 2])
+        A = g.input("A", f32[2, 3])
+        B_t = g.input("B", f32["T", 3])
+        C_t = g.input("C", f32["T", 3])
+        with self.assertRaises(ValueError):
+            build_selective_scan_fused(g, x, dt, A, B_t, C_t)
+
+    def test_symbolic_states_rejected(self):
+        """N 是内核里线程私有数组的长度，符号维无法展开成循环边界。"""
+        g = Graph("fused_sym_n")
+        x = g.input("x", f32[4, 2])
+        dt = g.input("dt", f32[4, 2])
+        A = g.input("A", f32["D", 3])
+        B_t = g.input("B", f32[4, 3])
+        C_t = g.input("C", f32[4, 3])
+        with self.assertRaises(ValueError):
+            build_selective_scan_fused(g, x, dt, A, B_t, C_t)
 
 
 if __name__ == "__main__":

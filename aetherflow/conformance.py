@@ -1307,6 +1307,35 @@ def _scan_linear_backward(steps: int = 5, tail: tuple = (2, 3)):
     return build
 
 
+def _fused_selective_scan(shape: tuple = (4, 2, 3), dims: int = 3, states: int = 4):
+    def build(rng):
+        g = Graph("fused_selective_scan")
+        x = g.input("x", f32[shape])
+        dt = g.input("dt", f32[shape])
+        A = g.input("A", f32[dims, states])
+        B_t = g.input("B", f32[(*shape[:-1], states)])
+        C_t = g.input("C", f32[(*shape[:-1], states)])
+        D_skip = g.input("D", f32[dims])
+        h0 = g.input("h0", f32[(*shape[1:-1], dims, states)])
+        g.output(
+            g.add_node("fused_selective_scan", [x, dt, A, B_t, C_t, D_skip, h0]),
+            "y",
+        )
+        # dt 取小的正值、A 取负值：a = exp(dt*A) 落在 (0,1)，递归不放大，
+        # f32 对照才有意义；D 与 h0 都非零，两条可选通路都要走到。
+        return g, {
+            "x": _f32(rng, shape),
+            "dt": _f32(rng, shape, scale=0.02, offset=0.05),
+            "A": -np.abs(_f32(rng, (dims, states), scale=0.5)) - 0.5,
+            "B": _f32(rng, (*shape[:-1], states)),
+            "C": _f32(rng, (*shape[:-1], states)),
+            "D": _f32(rng, (dims,)),
+            "h0": _f32(rng, (*shape[1:-1], dims, states), scale=0.3),
+        }
+
+    return build
+
+
 def _cumsum(shape: tuple = (2, 4, 3), axis: int = 1):
     def build(rng):
         g = Graph("cumsum")
@@ -2207,6 +2236,8 @@ def default_cases() -> List[Case]:
               note="LIF 整段递推：一个线程沿时间维串行走完，T 步只启动一次"),
         _case("lif_seq_reset_none", _lif_seq(reset="none"),
               note="不重置的变体：膜电位只累加、不扣阈值，检验 subtract 分支两侧一致"),
+        _case("fused_selective_scan", _fused_selective_scan(),
+              note="整段融合：exp/离散化/递归/读出/跳连一个内核，只写 (T,...,D)"),
         _case("cumsum", _cumsum(),
               note="非末轴前缀和：折成 (outer, steps, inner) 后并行链数来自 outer*inner"),
         _case("cumprod", _cumprod(),

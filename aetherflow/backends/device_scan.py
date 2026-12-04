@@ -77,6 +77,76 @@ class _ScanMixin:
         )
         return out
 
+    def _op_fused_selective_scan(self, node, args, attrs):
+        """selective scan 的整段融合：一个线程负责一条 ``(row, d)`` 链。
+
+        ``h`` 的 ``states`` 个分量放在线程私有数组里沿时间推进，因此
+        ``(T, rows, d, n)`` 的中间量不再落 HBM。线程数 ``rows * d`` 与
+        ``scan_linear`` 的并行度来源一致；``states`` 是编译期常量，缓存键
+        必须带上它，否则 N 不同的两张图会拿到同一份源码。
+        """
+        cp = self.cp
+        x, dt, A, B, C, D_skip, h0 = args
+        if x.ndim < 2:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan 至少需要 (T, d) 两维，"
+                f"得到 {x.shape}"
+            )
+        if A.ndim != 2:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan 的 A 应为二维 (d, n)，"
+                f"得到 {A.shape}"
+            )
+        x = self._contig(x)
+        dt = cp.ascontiguousarray(dt)
+        A = cp.ascontiguousarray(A)
+        B = cp.ascontiguousarray(B)
+        C = cp.ascontiguousarray(C)
+        D_skip = cp.ascontiguousarray(D_skip)
+        h0 = cp.ascontiguousarray(h0)
+        out = cp.empty_like(x)
+        steps = int(x.shape[0])
+        dims = int(x.shape[-1])
+        states = int(A.shape[-1])
+        if states <= 0:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 fused_selective_scan 的 A 第二维必须 >= 1，得到 {A.shape}"
+            )
+        if steps == 0 or dims == 0:
+            return out
+        rows = int(x.size) // (steps * dims)
+        if rows == 0:
+            return out
+        elems = rows * dims
+        kernel = self._kernel(
+            ("fused_selective_scan", self._kind(x), states),
+            lambda: self.codegen.render(
+                self.codegen.fused_selective_scan_source(states), x.dtype
+            ),
+            "fused_selective_scan",
+        )
+        block, grid = self._grid("fused_selective_scan", elems)
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D_skip,
+                h0,
+                out,
+                np.int64(steps),
+                np.int64(elems),
+                np.int64(rows),
+                np.int64(dims),
+                np.int64(states),
+            ),
+        )
+        return out
+
     # ------------------------------------------------------------------
     # 前缀和 / 三角掩码（分块 SSM 的块内权重）
     # ------------------------------------------------------------------

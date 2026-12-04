@@ -930,6 +930,100 @@ register(
 )
 
 
+def _infer_fused_selective_scan(
+    inputs: Tuple[TensorType, ...], attrs: dict
+) -> TensorType:
+    """``fused_selective_scan(x, dt, A, B, C, D, h0)``：整段 selective scan。
+
+    形状约定（``lead`` 是时间维之后的全部前导维）::
+
+        x, dt : (T, *lead, d)
+        A     : (d, n)
+        B, C  : (T, *lead, n)
+        D     : (d,)
+        h0    : (*lead, d, n)
+        out   : (T, *lead, d)
+
+    与拆开的组合图等价，但 ``h`` 的 n 个分量留在寄存器里、沿 T 递推，不产生
+    ``(T, *lead, d, n)`` 的中间张量。``A`` 的 n 是内核数组长度，必须是静态
+    整数；时间维同样静态（内核沿它串行，反向也按步重算）。
+    """
+    if len(inputs) != 7:
+        raise TypeError(f"fused_selective_scan 需要 7 个输入，得到 {len(inputs)}")
+    x, dt, A, B, C, D_skip, h0 = inputs
+    for name, t in zip(("dt", "A", "B", "C", "D", "h0"), inputs[1:]):
+        if t.dtype != x.dtype:
+            raise TypeError(
+                f"fused_selective_scan 要求全部输入同 dtype，"
+                f"x 是 {x.dtype.value}、{name} 是 {t.dtype.value}"
+            )
+    _reject_bool(x.dtype, "fused_selective_scan")
+    if x.rank < 2:
+        raise ValueError(f"fused_selective_scan 至少需要 (T, d) 两维，得到 {x.shape}")
+    if dt.shape != x.shape:
+        raise ValueError(f"dt 应与 x 同形 {x.shape}，得到 {dt.shape}")
+    if not isinstance(x.shape[0], int):
+        raise ValueError(
+            f"fused_selective_scan 的时间维必须是静态整数，得到符号维 "
+            f"{x.shape[0]!r}；内核沿它串行、反向按步重算"
+        )
+    if x.shape[0] < 1:
+        raise ValueError(f"fused_selective_scan 的时间维必须 >= 1，得到 {x.shape[0]}")
+    if A.rank != 2:
+        raise ValueError(f"A 应为二维 (d, n)，得到 {A.shape}")
+    d, n = A.shape
+    if not isinstance(d, int) or not isinstance(n, int):
+        raise ValueError(
+            f"A 的两个维都必须是静态整数，得到 {A.shape}；n 是内核数组长度"
+        )
+    if d < 1 or n < 1:
+        raise ValueError(f"A 的 d 与 n 都必须 >= 1，得到 {A.shape}")
+    if x.shape[-1] != d:
+        raise ValueError(f"x 的最后一维应与 A 的第一维 {d} 一致，得到 {x.shape[-1]}")
+    want_bc = (*x.shape[:-1], n)
+    for name, t in (("B", B), ("C", C)):
+        if t.shape != want_bc:
+            raise ValueError(f"{name} 的形状应为 {want_bc}，得到 {t.shape}")
+    if D_skip.shape != (d,):
+        raise ValueError(f"D 的形状应为 ({d},)，得到 {D_skip.shape}")
+    want_h0 = (*x.shape[1:-1], d, n)
+    if h0.shape != want_h0:
+        raise ValueError(f"h0 的形状应为 {want_h0}，得到 {h0.shape}")
+    return x
+
+
+def _ref_fused_selective_scan(
+    args: List[np.ndarray], attrs: dict
+) -> np.ndarray:
+    """逐时间步复现组合图：``a=exp(dt*A)``、``b=dt*B*x``、``h=a*h+b``、``y=h·C+D*x``。
+
+    中间量在 x 的 dtype 里推进，与组合图上每一步的 cast 位置一致。
+    """
+    x, dt, A, B, C, D_skip, h0 = args
+    steps = x.shape[0]
+    out = np.empty_like(x)
+    h = np.array(h0, copy=True)
+    for t in range(steps):
+        a = np.exp(dt[t][..., None] * A)
+        b = (dt[t][..., None] * B[t][..., None, :]) * x[t][..., None]
+        h = a * h + b
+        out[t] = np.sum(h * C[t][..., None, :], axis=-1) + D_skip * x[t]
+    return out
+
+
+register(
+    Op(
+        name="fused_selective_scan",
+        infer=_infer_fused_selective_scan,
+        reference=_ref_fused_selective_scan,
+        doc="selective scan 的整段融合：exp(dt*A)、dt*B*x、递推与 h·C+D*x 一次算完，"
+        "h 的 n 个分量留在寄存器里沿时间推进，只写最终输出。"
+        "替代拆成 6 个 (T,*lead,d,n) 中间张量的组合图，把 SSM 的访存从 O(T·d·n) "
+        "降到 O(T·d)",
+    )
+)
+
+
 # --------------------------------------------------------------------------
 # SNN 事件驱动计算
 # --------------------------------------------------------------------------

@@ -113,7 +113,11 @@ from .snn import (
     lif_step,
     mean_rate,
 )
-from .ssm import build_selective_scan, build_selective_scan_stateful
+from .ssm import (
+    build_selective_scan,
+    build_selective_scan_fused,
+    build_selective_scan_stateful,
+)
 from .speculative import DraftModel, SpeculativeDecoder, greedy_draft
 from .transformer import (
     BlockSpec,
@@ -181,6 +185,7 @@ __all__ = [
     "constant_current_encode",
     "mean_rate",
     "build_selective_scan",
+    "build_selective_scan_fused",
     "build_selective_scan_stateful",
     "LMSpec",
     "build_language_model",

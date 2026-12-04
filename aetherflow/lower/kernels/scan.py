@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from ..kernel import (
+    ArrayDecl,
     Assign,
     Bin,
+    Call,
     Cond,
     For,
     Index,
@@ -1018,3 +1020,190 @@ _T_ELEMS = Layout(("t", "i"), (None, "elems"))
 
 
 _C_ELEMS = Layout(("c", "i"), (None, "elems"))
+
+
+def fused_selective_scan(states: int) -> Kernel:
+    """selective scan 的整段融合：离散化、输入项、递推与读出一次算完。
+
+    前向语义与 ``build_selective_scan`` 的组合图逐项相同::
+
+        a_t = exp(dt_t * A)
+        b_t = dt_t * B_t * x_t
+        h_t = a_t * h_{t-1} + b_t
+        y_t = sum_n h_t[..., n] * C_t[..., n] + D[d] * x_t
+
+    组合图的问题是 ``(T, ..., D, N)`` 的中间量全部落到 HBM：``exp(dt*A)``、
+    ``dt*B*x``、``h`` 与 ``h*C`` 各是一份 4D 张量，T=1024 / B=4 / D=1024 /
+    N=16 时每层前向写 1.55 GB，算力几乎为零。这里把 ``h`` 的 ``states`` 个
+    分量留在**线程私有数组**里，沿 T 递推，只写最终的 ``(T, ..., D)``：
+    访存从 ``O(T·D·N)`` 的三份中间量降到 ``O(T·D)``。
+
+    铺法与 ``scan_linear`` 一致——一个线程负责一个 ``(row, d)``，沿时间串行，
+    并行度来自 ``rows * D``。A 的 ``(D, N)`` 每步每线程都要读，但它只有
+    ``D·N`` 个元素，L1/L2 会吸收重复访问。``states`` 必须是编译期常量
+    （数组长度），因此内核按 N 分别生成、缓存键带上它。
+
+    膜电位在 ``float`` 里推进：f16 存储下逐项累加会在长序列上失真，而输出
+    每一步都是最终值，没有"最后一次 cast"的机会；``Store`` 负责写回 dtype。
+    """
+    if isinstance(states, bool) or not isinstance(states, int) or states <= 0:
+        raise ValueError(f"fused_selective_scan 的 states 必须是正整数，得到 {states!r}")
+
+    i = Var("i")
+    d = Paren(Bin("%", i, Var("dims")))
+    r = Paren(Bin("/", i, Var("dims")))
+    # 每个 (t, row) 在 B / C 的 (T, rows, states) 里的起点。
+    nb = Bin(
+        "+",
+        Paren(Bin("*", Var("t"), Paren(Bin("*", Var("rows"), Var("states"))))),
+        Paren(Bin("*", r, Var("states"))),
+    )
+    # 每个 (t, i) 在 x / dt / out 的 (T, elems) 里的位置。
+    xp = Bin("+", Paren(Bin("*", Var("t"), Var("elems"))), i)
+
+    def b_at(j):
+        return Load("B", Bin("+", Var("nb"), j))
+
+    def c_at(j):
+        return Load("C", Bin("+", Var("nb"), j))
+
+    return Kernel(
+        name="fused_selective_scan",
+        params=(
+            Tensor("x"),
+            Tensor("dt"),
+            Tensor("A"),
+            Tensor("B"),
+            Tensor("C"),
+            Tensor("Dk"),
+            Tensor("h0"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "steps"),
+            Scalar("long long", "elems"),
+            Scalar("long long", "rows"),
+            Scalar("long long", "dims"),
+            Scalar("long long", "states"),
+        ),
+        body=_flat_loop(
+            (
+                ArrayDecl("float", "h", states, None),
+                For(
+                    "n",
+                    Num("0"),
+                    Var("states"),
+                    Num("1"),
+                    (
+                        Assign(
+                            Index("h", Var("n")),
+                            Load(
+                                "h0",
+                                Bin(
+                                    "+",
+                                    Paren(Bin("*", i, Var("states"))),
+                                    Var("n"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    incr="++",
+                ),
+                For(
+                    "t",
+                    Num("0"),
+                    Var("steps"),
+                    Num("1"),
+                    (
+                        Let("const long long", "xp", xp),
+                        Let("const float", "xv", Load("x", Var("xp"))),
+                        Let("const float", "dtv", Load("dt", Var("xp"))),
+                        Let("const long long", "nb", nb),
+                        Let("float", "acc", Num("0.f")),
+                        For(
+                            "n",
+                            Num("0"),
+                            Var("states"),
+                            Num("1"),
+                            (
+                                Let(
+                                    "const float",
+                                    "av",
+                                    Call(
+                                        "expf",
+                                        (
+                                            Bin(
+                                                "*",
+                                                Var("dtv"),
+                                                Load(
+                                                    "A",
+                                                    Bin(
+                                                        "+",
+                                                        Paren(
+                                                            Bin(
+                                                                "*",
+                                                                d,
+                                                                Var("states"),
+                                                            )
+                                                        ),
+                                                        Var("n"),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                Let(
+                                    "const float",
+                                    "bv",
+                                    Bin(
+                                        "*",
+                                        Paren(
+                                            Bin(
+                                                "*",
+                                                Var("dtv"),
+                                                b_at(Var("n")),
+                                            )
+                                        ),
+                                        Var("xv"),
+                                    ),
+                                ),
+                                Assign(
+                                    Index("h", Var("n")),
+                                    Bin(
+                                        "+",
+                                        Bin("*", Var("av"), Index("h", Var("n"))),
+                                        Var("bv"),
+                                    ),
+                                ),
+                                Assign(
+                                    Var("acc"),
+                                    Bin(
+                                        "+",
+                                        Var("acc"),
+                                        Bin(
+                                            "*",
+                                            Index("h", Var("n")),
+                                            c_at(Var("n")),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            incr="++",
+                        ),
+                        Store(
+                            "out",
+                            Var("xp"),
+                            Bin(
+                                "+",
+                                Var("acc"),
+                                Bin("*", Load("Dk", d), Var("xv")),
+                            ),
+                        ),
+                    ),
+                    incr="++",
+                ),
+            ),
+            index="i",
+            count="elems",
+            stride="stride",
+        ),
+    )

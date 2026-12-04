@@ -57,6 +57,7 @@ from ...lower.kernels import (
     layernorm_last,
     layernorm_residual_last,
     lif_seq,
+    fused_selective_scan,
     logsumexp_axis,
     maxpool2d,
     maxpool2d_backward,
@@ -2608,6 +2609,15 @@ def lif_seq_source() -> Kernel:
     只换 f16 的方言，不需要单独的 HIP 源码。
     """
     return lif_seq()
+
+
+def fused_selective_scan_source(states: int = 16) -> Kernel:
+    """selective scan 整段融合的 L2 描述（生产路径）。
+
+    ``states``（N）决定线程私有数组的长度，是编译期常量，因此源码按 N 分别
+    生成；调用方的内核缓存键必须带上它。HIP 同样通过 ``__getattr__`` 复用。
+    """
+    return fused_selective_scan(states)
 
 
 def scan_linear_backward_template() -> str:
