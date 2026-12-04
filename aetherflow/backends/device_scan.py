@@ -77,6 +77,86 @@ class _ScanMixin:
         )
         return out
 
+    def _op_lif_seq_backward(self, node, args, attrs):
+        """LIF 整段递推的反向：正扫存 ``v_pre``、倒扫伴随，打包输出 ``dx|dv0``。
+
+        与 ``lif_seq`` 同样按尾维铺线程（``elems = x.size / steps``），所以
+        时间维仍在单个线程里串行走，一次启动完成整段反向。``vpbuf`` 是
+        正扫写、倒扫读的 ``(T, elems)`` 缓冲——前向刻意不物化 T 步中间量，
+        反向要 ``v_pre`` 就只能这样换一次显存，但它远小于组合图的十余个
+        ``(T, elems)`` 中间张量。
+
+        输出是一段打包的一维缓冲（单节点只能有一个输出）：
+        ``dx`` 在前 ``steps*elems`` 个元素，``dv0`` 紧随其后共 ``elems`` 个，
+        拆包在 VJP 里用 ``slice`` + ``reshape`` 完成。
+        """
+        cp = self.cp
+        x, v0, g = args
+        if x.ndim < 1:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq_backward 至少需要一维（时间维），"
+                f"得到 {x.shape}"
+            )
+        if tuple(int(d) for d in v0.shape) != tuple(int(d) for d in x.shape[1:]):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq_backward 初始膜电位形状应为 "
+                f"{tuple(x.shape[1:])}，得到 {tuple(v0.shape)}"
+            )
+        if tuple(int(d) for d in g.shape) != tuple(int(d) for d in x.shape):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq_backward 的上游梯度应与 x 同形 "
+                f"{tuple(x.shape)}，得到 {tuple(g.shape)}"
+            )
+        reset = attrs.get("reset", "subtract")
+        if reset not in ("subtract", "none"):
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq_backward 的 reset 只能是 'subtract' "
+                f"或 'none'，得到 {reset!r}"
+            )
+        alpha = float(attrs.get("alpha", 1.0))
+        if alpha <= 0:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 lif_seq_backward 的 alpha 必须为正，得到 {alpha}"
+            )
+        x = self._contig(x)
+        v0 = cp.ascontiguousarray(v0)
+        g = cp.ascontiguousarray(g)
+        steps = int(x.shape[0])
+        elems = int(x.size) // steps if steps else 0
+        seg = steps * elems
+        total = seg + elems
+        if steps == 0 or elems == 0:
+            return cp.zeros(total, dtype=x.dtype)
+        out = cp.empty(total, dtype=x.dtype)
+        vpbuf = cp.empty(seg, dtype=x.dtype)
+        kernel = self._kernel(
+            ("lif_seq_backward", self._kind(x)),
+            lambda: self.codegen.render(
+                self.codegen.lif_seq_backward_source(), x.dtype
+            ),
+            "lif_seq_backward",
+        )
+        block, grid = self._grid("lif_seq_backward", elems)
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                v0,
+                g,
+                vpbuf,
+                out,
+                np.int64(steps),
+                np.int64(elems),
+                np.float32(float(attrs.get("decay", 0.9))),
+                np.float32(float(attrs.get("threshold", 1.0))),
+                np.float32(alpha),
+                np.int32(0 if reset == "none" else 1),
+                np.int64(seg),
+            ),
+        )
+        return out
+
     def _op_fused_selective_scan(self, node, args, attrs):
         """selective scan 的整段融合：一个线程负责一条 ``(row, d)`` 链。
 

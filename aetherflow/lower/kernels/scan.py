@@ -219,6 +219,185 @@ def lif_seq() -> Kernel:
     )
 
 
+def lif_seq_backward() -> Kernel:
+    """LIF 整段递推的反向：正扫存 ``v_pre``，倒扫伴随，一次写回 ``dx`` / ``dv0``。
+
+    线程铺法与前向一致：一个线程一条尾元素链。前向不落任何中间量，而反向
+    的替代梯度权重 ``w_t`` 依赖 ``v_pre_t``，所以只能正扫时把 ``v_pre`` 写进
+    ``vpbuf``（大小 ``steps*elems``）再倒扫读回来。这不是额外的语义，而是
+    "前向刻意不物化 T 步中间量"的必然代价；与组合图相比，它只多一份
+    ``vpbuf``，却省掉每步 ``slice`` / ``reshape`` / ``spike`` / ``relu`` /
+    ``sub`` / ``mul`` 十余个节点的派发。
+
+    倒扫递推（``subtract`` 时 ``local = 1 - thr*w``，``none`` 时 ``local = 1``）::
+
+        dpre_t = g_t*w_t + dv*local
+        dx_t   = dpre_t
+        dv     = dpre_t*decay
+
+    输出是打包的一维缓冲：``dx`` 占 ``[0, steps*elems)``，``dv0`` 占
+    ``[dv0_off, dv0_off + elems)``；单节点只能有一个输出，拆包在 VJP 里做。
+    """
+    idx = _T_ELEMS.offset(("t", "i"), cast=None)
+    return Kernel(
+        name="lif_seq_backward",
+        params=(
+            Tensor("x"),
+            Tensor("v0"),
+            Tensor("g"),
+            Tensor("vpbuf", read_only=False),
+            Tensor("out", read_only=False),
+            Scalar("long long", "steps"),
+            Scalar("long long", "elems"),
+            Scalar("float", "decay"),
+            Scalar("float", "threshold"),
+            Scalar("float", "alpha"),
+            Scalar("int", "subtract"),
+            Scalar("long long", "dv0_off"),
+        ),
+        body=_flat_loop(
+            (
+                # ---- 阶段 1：正扫重算 v_pre，落 vpbuf ----
+                Let("float", "v", Load("v0", Var("i"))),
+                For(
+                    "t",
+                    Num("0"),
+                    Var("steps"),
+                    Num("1"),
+                    (
+                        Let("const long long", "idx", idx),
+                        Let(
+                            "const float",
+                            "vp",
+                            Bin(
+                                "+",
+                                Bin("*", Var("decay"), Var("v")),
+                                Load("x", Var("idx")),
+                            ),
+                        ),
+                        Store("vpbuf", Var("idx"), Var("vp")),
+                        Let(
+                            "const float",
+                            "s",
+                            Cond(
+                                Paren(Bin(">", Var("vp"), Var("threshold"))),
+                                Num("1.f"),
+                                Num("0.f"),
+                            ),
+                        ),
+                        Assign(
+                            Var("v"),
+                            Bin(
+                                "-",
+                                Var("vp"),
+                                Bin(
+                                    "*",
+                                    Bin("*", Var("threshold"), Var("s")),
+                                    Var("subtract"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    incr="++",
+                ),
+                # ---- 阶段 2：倒扫伴随 ----
+                Let("float", "dv", Num("0.f")),
+                For(
+                    "t",
+                    Bin("-", Var("steps"), Num("1")),
+                    Num("0"),
+                    Num("1"),
+                    (
+                        Let("const long long", "idx", idx),
+                        Let(
+                            "const float",
+                            "vp",
+                            Load("vpbuf", Var("idx")),
+                        ),
+                        # 三角窗权重 w = max(0, 1 - |vp-thr|/alpha) / alpha。
+                        # |d| 用分支写而不是 sqrt(d*d)：d=0 处不会出现 0/0。
+                        Let(
+                            "const float",
+                            "dd",
+                            Bin("-", Var("vp"), Var("threshold")),
+                        ),
+                        Let(
+                            "const float",
+                            "ad",
+                            Cond(
+                                Paren(Bin(">", Var("dd"), Num("0.f"))),
+                                Var("dd"),
+                                Bin("-", Num("0.f"), Var("dd")),
+                            ),
+                        ),
+                        Let(
+                            "const float",
+                            "wq",
+                            Cond(
+                                Paren(
+                                    Bin(
+                                        ">",
+                                        Bin(
+                                            "-",
+                                            Num("1.f"),
+                                            Bin("/", Var("ad"), Var("alpha")),
+                                        ),
+                                        Num("0.f"),
+                                    )
+                                ),
+                                Bin(
+                                    "-",
+                                    Num("1.f"),
+                                    Bin("/", Var("ad"), Var("alpha")),
+                                ),
+                                Num("0.f"),
+                            ),
+                        ),
+                        Let(
+                            "const float",
+                            "w",
+                            Bin("/", Var("wq"), Var("alpha")),
+                        ),
+                        Let(
+                            "const float",
+                            "local",
+                            Bin(
+                                "-",
+                                Num("1.f"),
+                                Bin(
+                                    "*",
+                                    Bin("*", Var("threshold"), Var("w")),
+                                    Var("subtract"),
+                                ),
+                            ),
+                        ),
+                        Let(
+                            "const float",
+                            "dpre",
+                            Bin(
+                                "+",
+                                Bin("*", Load("g", Var("idx")), Var("w")),
+                                Bin("*", Var("dv"), Var("local")),
+                            ),
+                        ),
+                        Store("out", Var("idx"), Var("dpre")),
+                        Assign(
+                            Var("dv"),
+                            Bin("*", Var("dpre"), Var("decay")),
+                        ),
+                    ),
+                    cmp=">=",
+                    incr="--",
+                ),
+                Store("out", Bin("+", Var("dv0_off"), Var("i")), Var("dv")),
+            ),
+            index="i",
+            count="elems",
+            stride="stride",
+        ),
+    )
+
+
 def cumsum() -> Kernel:
     """沿单个轴的前缀和：一个线程负责一个 ``(outer, inner)`` 位置。
 

@@ -64,6 +64,9 @@
   还需一个用 atomic 归约的融合反向内核。事件 CSR 不再加码（小模型实测比稠密
   慢 15–55%）。顺带修掉 `spike` VJP 漏乘上游梯度的既有 bug 与 `GPU_OPS`
   漏声明（见 5.376 节）。
+  后续（2026-12-04）补上 SSM 与 SNN 的融合反向：SSM 反向 332 → ~70 ms，
+  SNN 反向 78 → 2.8 ms（节点 1054 → 72，`graph_mode="auto"` 实测），
+  详见文末「融合反向」与「SNN 反向融合」两节。
 - **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
@@ -1884,19 +1887,71 @@ LISTENING 上；git 不读系统代理，必须显式注入。
 | 融合反向（首版） | ~200–248 ms | 只快 ~35% |
 | 融合反向（归约修好） | **~70 ms** | 主内核 8.5 ms + 归约 5.6 ms |
 
-**当前真机性能总览（2026-12-04，RX 7650 GRE / gfx1102，f32，`be.execute` 墙钟中位数）**：
+**当前真机性能总览（2026-12-04，RX 7650 GRE / gfx1102，f32，`be.execute` 墙钟最小值）**：
 
 | 模型 / 配置 | 前向 | 反向 |
 |---|---|---|
 | SSM 融合 T=1024,B=4,D=1024,N=16 | **15.9 ms** | **70 ms** |
 | SSM 组合图 同配置 | 97.8 ms | 332 ms |
-| SNN T=8,B=32,in=128,h=(256,256,256),cls=10 | **7.8 ms** | **80 ms** |
-| SNN T=16,B=64,in=256,h=(512,512,512),cls=10 | **16.8 ms** | **252 ms** |
+| SNN T=8,B=32,in=128,h=(256,256,256),cls=10（逐节点） | 4.6 ms | 9.0 ms |
+| SNN 同上（`graph_mode="auto"`） | **1.55 ms** | **2.81 ms**（设备态 1.36） |
+| SNN T=16,B=64,in=256,h=(512,512,512),cls=10（逐节点） | 10.3 ms | 23.3 ms |
+| SNN 同上（`graph_mode="auto"`） | **2.06 ms** | **4.71 ms**（设备态 3.01） |
 
 - SSM：融合相对组合图前向 6.2×、反向 4.7×。
-- SNN：前向已是「一次 GEMM + 一次 `lif_seq`」的量级；**反向明显更贵**
-  （小配置 80 ms、大配置 252 ms），尚未剖析构成——下一步若继续优化应先
-  拆 SNN 反向，而不是前向。
+- SNN：融合反向落地后小配置反向 **80 → 2.81 ms（约 28×，逐节点模式 9.0 ms /
+  8.9×）**，大配置 252 → 4.71 ms（约 53×，逐节点 23.3 ms / 10.8×）。
+  节点数 1054 → 72，详见下面「SNN 反向融合」一节。
+
+## SNN 反向融合 `lif_seq_backward`（2026-12-04）
+
+**动机**：`lif_seq` 前向已收成一个内核，但它的 VJP 仍是逐时间步展开的图——
+T=8 的单层反向就是 272 个节点（`constant` 73、`mul` 63、`sub` 31、`reshape` 24、
+`add` 24、`relu` 24、`slice` 16、`neg` 8、`spike` 7）。整网反向 1054 个节点、
+78 ms，其中内核真实算数不到 1 ms，其余全是逐节点派遣与中间张量。
+
+**结构**（一个新内核 + 打包输出）：
+
+- `lif_seq_backward_source()`（`lower/kernels/scan.py`）：线程铺法与前向一致
+  （一个线程一条尾元素链）。阶段 1 正扫重算 `v_pre` 写进 `vpbuf`
+  （`steps*elems`，x dtype）；阶段 2 倒扫 `dpre_t = g_t·w_t + dv·local`，
+  `dx_t = dpre_t`、`dv = dpre_t·decay`，最后把 `dv` 写进 `dv0` 段。
+  - 三角窗权重 `w = max(0, 1-|vp-thr|/alpha)/alpha`；`|d|` 用分支写，避免
+    `sqrt(d*d)` 在 `d=0` 的 0/0。
+  - `reset='none'` 用 `local = 1 - thr·w·subtract` 的 `subtract∈{0,1}` 表达，
+    内核里没有分支。
+- **打包单输出**：`dx | dv0` 拼成一维，VJP 里 `slice(dim=0) + reshape` 拆成
+  两个梯度（`seg = prod(x.shape)`，`dv0` 段长 `prod(tail)`）。
+- 配套：`ir/ops.py` 的 infer + numpy 参考、`cuda/codegen.py` 的 `*_source`
+  （HIP 经 `hip/codegen.py` 的 `__getattr__` 自动复用）、`device_scan.py` 的
+  `_op_lif_seq_backward`（分配 `vpbuf` 与打包输出）、`device_backend` 注册、
+  `device_shared.GPU_OPS` 双向声明、conformance 两条用例。
+
+**顺带清掉稠密路径的“切 T 份再拼回去”**（`models/snn.py::build_snn_network`）：
+时间轴现在以 `(T,B,K)` 整块张量在层间流动，`reshape → GEMM → reshape →
+lif_seq → reshape`，读出用一次 `reduce_sum(axis=0)`（与 `mean_rate` 逐位同义，
+稠密 vs 事件网络的 `assert_array_equal` 仍然通过）。前向节点 96 → **24**。
+
+**真机数据**（同配置 T=8,B=32,in=128,h=(256,256,256),cls=10）：
+
+| 版本 | 前向节点 | 反向节点 | 反向（逐节点） | 反向（graph auto） |
+|---|---|---|---|---|
+| 逐时间步 VJP | 96 | 1054 | 78.2 ms | — |
+| 融合 `lif_seq_backward` | 96 | 259 | 27.6 ms | 3.04 ms |
+| 再叠「整块时间轴」 | **24** | **72** | **9.0 ms** | **2.81 ms** |
+
+单层 `lif_seq`（T=8,B=32,N=256）反向：272 节点 / 15.02 ms → **6 节点 /
+1.35 ms**（设备态 1.13 ms）；`dx` / `dv0` 相对误差 5.0e-7 / 3.1e-7。
+整网梯度与参考后端 worst rel diff 1.3e-5（GEMM 累加顺序），前向 7.6e-6。
+
+**踩坑**：
+
+1. `vpbuf` 必须落 `v_pre` 而不是脉冲：`reset='subtract'` 时 `v_pre` 无法从
+   脉冲与末态反推（多个 `v_pre` 映射到同一 `v`）。
+2. 参考实现里 `w` 用 `np.maximum(0.0, 1-|d|/alpha)/alpha`；`np.abs` 与内核的
+   分支写法在 `d=0` 处同值，但不要在核心里写 `sqrt(d*d)`。
+3. `reduce_sum` 的属性名是 `axis`（不是 `dim`），`keepdims=False` 才能直接
+   得到 `(B,N)`。
 
 **关键踩坑（按影响排序）**：
 

@@ -496,21 +496,23 @@ def _spike(ctx):
 
 @vjp("lif_seq")
 def _lif_seq(ctx):
-    """LIF 整段递推的反向。
+    """LIF 整段递推的反向：一次融合算子算完 ``dx`` 与 ``dv0``。
 
-    前向逐步是 ``v_pre_t = decay*v_{t-1} + x_t``、``s_t = spike(v_pre_t)``、
-    ``v_t = v_pre_t - thr*s_t``（或 ``v_pre_t``）。只有脉冲 ``s`` 是输出，
-    ``v`` 是内部状态，所以反向先**在反向图里重算**一遍 ``v_pre`` 序列，再
-    从 ``T-1`` 走回 0：
+    反向需要每一步的 ``v_pre``（替代梯度权重要看它），前向刻意不物化这些
+    中间量，所以融合内核自己在反向里正扫重算一次并留在 ``vpbuf`` 里，再
+    倒扫伴随：
 
-        dpre_t = g_t * w_t + dv * (1 - thr*w_t)   # subtract
-        dpre_t = g_t * w_t + dv                    # none
+        dpre_t = g_t*w_t + dv*(1 - thr*w_t)   # subtract
+        dpre_t = g_t*w_t + dv                 # none
         dx_t   = dpre_t
-        dv     = dpre_t * decay                    # 传给 t-1
-        dv0    = 最后一步的 dv
+        dv     = dpre_t*decay                 # 传给 t-1，最后一步即 dv0
 
-    ``w_t`` 是替代梯度的局部权重。重算只让位给"一次内核写完整段脉冲"的收益：
-    反向仍是 T 步的逐元素链，但它们会被设备后端的逐元素融合收成常数个内核。
+    为什么不再展开成图：组合写法在 T=8 时要生成 200 多个 ``slice`` /
+    ``reshape`` / ``spike`` / ``relu`` / ``sub`` / ``mul`` 节点，单层反向
+    15 ms 里几乎全是逐节点的派遣固定开销，真正算数的时间可以忽略。
+
+    单节点只能有一个输出，所以算子返回按 ``dx | dv0`` 打包的一维张量；
+    这里按段 ``slice`` + ``reshape`` 拆回各自形状。
     """
     b, g = ctx.b, ctx.g
     x = ctx.input(0)
@@ -519,67 +521,31 @@ def _lif_seq(ctx):
     steps, tail = int(shape[0]), tuple(shape[1:])
     if steps < 1:
         raise NoGradientError(f"lif_seq 的时间维必须 >= 1，得到 {steps}")
-    dtype = x.type.dtype
-    decay = float(ctx.attrs.get("decay", 0.9))
-    thr = float(ctx.attrs.get("threshold", 1.0))
-    alpha = float(ctx.attrs.get("alpha", 1.0))
-    if alpha <= 0:
-        raise ValueError(f"lif_seq 的 alpha 必须为正，得到 {alpha}")
-    subtract = ctx.attrs.get("reset", "subtract") != "none"
 
-    # 前向重算：只留 v_pre 序列；脉冲只在 subtract 时需要，用来推进膜电位。
-    pre: list = []
-    v = v0
-    for t in range(steps):
-        xt = b.add_node(
-            "reshape",
-            [b.add_node("slice", [x], {"dim": 0, "start": t, "stop": t + 1})],
-            {"shape": list(tail)},
-        )
-        vp = b.add_node(
-            "add", [b.add_node("mul", [v, _const(b, decay, dtype)]), xt]
-        )
-        pre.append(vp)
-        if t + 1 < steps:
-            if subtract:
-                s = b.add_node(
-                    "spike", [vp], {"threshold": thr, "alpha": alpha}
-                )
-                v = b.add_node(
-                    "sub", [vp, b.add_node("mul", [s, _const(b, thr, dtype)])]
-                )
-            else:
-                v = vp
+    packed = b.add_node(
+        "lif_seq_backward",
+        [x, v0, g],
+        {
+            "decay": float(ctx.attrs.get("decay", 0.9)),
+            "threshold": float(ctx.attrs.get("threshold", 1.0)),
+            "alpha": float(ctx.attrs.get("alpha", 1.0)),
+            "reset": ctx.attrs.get("reset", "subtract"),
+        },
+    )
+    seg = _prod(shape)
+    tail_n = _prod(tail) if tail else 1
 
-    dv = _const(b, 0.0, dtype)
-    dxs: list = []
-    for t in range(steps - 1, -1, -1):
-        vp = pre[t]
-        w = _surrogate_weight(b, vp, thr, alpha)
-        gt = b.add_node(
-            "reshape",
-            [b.add_node("slice", [g], {"dim": 0, "start": t, "stop": t + 1})],
-            {"shape": list(tail)},
+    def take(offset: int, count: int, out_shape: Tuple[int, ...]):
+        piece = b.add_node(
+            "slice",
+            [packed],
+            {"dim": 0, "start": offset, "stop": offset + count},
         )
-        dpre = b.add_node("mul", [gt, w])
-        if subtract:
-            local = b.add_node(
-                "sub",
-                [_const(b, 1.0, dtype), b.add_node("mul", [w, _const(b, thr, dtype)])],
-            )
-            dpre = b.add_node("add", [dpre, b.add_node("mul", [dv, local])])
-        else:
-            dpre = b.add_node("add", [dpre, dv])
-        dxs.append(dpre)
-        dv = b.add_node("mul", [dpre, _const(b, decay, dtype)])
+        return b.add_node("reshape", [piece], {"shape": list(out_shape)})
 
-    # 反向收集顺序是 T-1..0，拼回时按时间正序。
-    dxs.reverse()
-    pieces = [
-        b.add_node("reshape", [d], {"shape": [1, *tail]}) for d in dxs
-    ]
-    dx = pieces[0] if steps == 1 else b.add_node("concat", pieces, {"axis": 0})
-    return (dx, dv)
+    dx = take(0, seg, shape)
+    dv0 = take(seg, tail_n, tail)
+    return (dx, dv0)
 
 
 @vjp("scan_linear")

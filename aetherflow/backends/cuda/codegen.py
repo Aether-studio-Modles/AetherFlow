@@ -57,6 +57,7 @@ from ...lower.kernels import (
     layernorm_last,
     layernorm_residual_last,
     lif_seq,
+    lif_seq_backward,
     fused_selective_scan,
     fused_selective_scan_backward,
     fused_selective_scan_backward_reduce,
@@ -2611,6 +2612,14 @@ def lif_seq_source() -> Kernel:
     只换 f16 的方言，不需要单独的 HIP 源码。
     """
     return lif_seq()
+
+
+def lif_seq_backward_source() -> Kernel:
+    """LIF 整段递推反向的 L2 描述（正扫存 v_pre、倒扫伴随）。
+
+    HIP 通过 ``hip/codegen.py`` 的 ``__getattr__`` 自动复用这份描述。
+    """
+    return lif_seq_backward()
 
 
 def fused_selective_scan_source(states: int = 16) -> Kernel:

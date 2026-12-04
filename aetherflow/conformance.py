@@ -1293,6 +1293,30 @@ def _lif_seq(reset: str = "subtract", steps: int = 6, tail: tuple = (2, 3)):
     return build
 
 
+def _lif_seq_backward(reset: str = "subtract", steps: int = 6, tail: tuple = (2, 3)):
+    def build(rng):
+        g = Graph("lif_seq_backward")
+        x = g.input("x", f32[(steps, *tail)])
+        v0 = g.input("v0", f32[tail])
+        gy = g.input("gy", f32[(steps, *tail)])
+        g.output(
+            g.add_node(
+                "lif_seq_backward",
+                [x, v0, gy],
+                {"decay": 0.9, "threshold": 1.0, "alpha": 1.0, "reset": reset},
+            ),
+            "y",
+        )
+        # 与 _lif_seq 同一组输入，外加一份上游梯度；覆盖发放与不发放两侧
+        return g, {
+            "x": _f32(rng, (steps, *tail), scale=0.8, offset=0.3),
+            "v0": _f32(rng, tail, scale=0.5),
+            "gy": _f32(rng, (steps, *tail), scale=0.7),
+        }
+
+    return build
+
+
 def _scan_linear_backward(steps: int = 5, tail: tuple = (2, 3)):
     def build(rng):
         g = Graph("scan_linear_backward")
@@ -2270,6 +2294,10 @@ def default_cases() -> List[Case]:
               note="LIF 整段递推：一个线程沿时间维串行走完，T 步只启动一次"),
         _case("lif_seq_reset_none", _lif_seq(reset="none"),
               note="不重置的变体：膜电位只累加、不扣阈值，检验 subtract 分支两侧一致"),
+        _case("lif_seq_backward", _lif_seq_backward(),
+              note="LIF 融合反向：正扫重算 v_pre、倒扫伴随，dx|dv0 打包成一维输出"),
+        _case("lif_seq_backward_reset_none", _lif_seq_backward(reset="none"),
+              note="不重置变体的反向：局部伴随系数退化为 1，检验分支两侧一致"),
         _case("fused_selective_scan", _fused_selective_scan(),
               note="整段融合：exp/离散化/递归/读出/跳连一个内核，只写 (T,...,D)"),
         _case("fused_selective_scan_backward", _fused_selective_scan_backward(),

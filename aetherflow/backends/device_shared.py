@@ -177,6 +177,7 @@ GPU_OPS: FrozenSet[str] = frozenset(
         "scan_linear",
         "scan_linear_backward",
         "lif_seq",
+        "lif_seq_backward",
         "fused_selective_scan",
         "fused_selective_scan_backward",
         "cumsum",

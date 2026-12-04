@@ -542,6 +542,7 @@ class DeviceBackend(
         r.register("scan_linear", self._op_scan_linear)
         r.register("scan_linear_backward", self._op_scan_linear_backward)
         r.register("lif_seq", self._op_lif_seq)
+        r.register("lif_seq_backward", self._op_lif_seq_backward)
         r.register("fused_selective_scan", self._op_fused_selective_scan)
         r.register(
             "fused_selective_scan_backward", self._op_fused_selective_scan_backward

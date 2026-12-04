@@ -403,19 +403,23 @@ def build_snn_network(
     for name, shape in spec.param_shapes.items():
         inputs[name] = g.input(name, f32[shape])
 
-    seq: Sequence[Value] = [
-        g.reshape(
-            g.slice(inputs["x"], dim=0, start=t, stop=t + 1),
-            shape=(spec.batch, spec.input_dim),
-        )
-        for t in range(spec.steps)
-    ]
-
+    # 整条时间轴以 ``(T, B, K)`` 的张量形式在层间流动：reshape 成 ``(T·B, K)``
+    # 做一次 GEMM、再 reshape 回 ``(T, B, N)`` 交给 ``lif_seq``，相邻两层之间
+    # 不需要「切 T 份视图再 concat 回去」——那是纯零拷贝操作，却在图里留下
+    # 每层 ``2T+1`` 个节点，反向还会按同样规模再翻一倍。读出用一次沿时间轴的
+    # ``reduce_sum``，与 ``mean_rate`` 逐位同义（按 t 递增累加后乘 1/T）。
+    rows = spec.steps * spec.batch
+    flat = g.reshape(inputs["x"], shape=(rows, spec.input_dim))
     for i, width in enumerate(spec.hidden):
-        seq = _lif_layer(g, seq, inputs[f"l{i}_w"], inputs[f"l{i}_b"], spec.lif,
-                         spec.batch, int(width))
+        width = int(width)
+        pre = g.add(g.matmul(flat, inputs[f"l{i}_w"]), inputs[f"l{i}_b"])
+        spikes = lif_seq(g, g.reshape(pre, shape=(spec.steps, spec.batch, width)), spec.lif)
+        flat = g.reshape(spikes, shape=(rows, width))
 
-    rate = mean_rate(g, list(seq))
+    rate = g.mul(
+        g.add_node("reduce_sum", [spikes], {"axis": 0, "keepdims": False}),
+        g.constant(1.0 / spec.steps, dtype=f32),
+    )
     if spec.num_classes:
         return inputs, g.add(g.matmul(rate, inputs["head_w"]), inputs["head_b"])
     return inputs, rate

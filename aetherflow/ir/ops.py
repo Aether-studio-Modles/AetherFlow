@@ -930,6 +930,95 @@ register(
 )
 
 
+def _infer_lif_seq_backward(
+    inputs: Tuple[TensorType, ...], attrs: dict
+) -> TensorType:
+    """``lif_seq_backward(x, v0, g)``：LIF 整段递推的反向，打包一维输出。
+
+    单节点只能有一个输出，因此把 ``dx``（与 x 同形）与 ``dv0``（与 v0 同形）
+    按 ``dx | dv0`` 的顺序拼成一段一维张量，VJP 里用 ``slice`` + ``reshape``
+    拆包。时间维必须静态：内核沿它串行走，``vpbuf`` 的长度也由它决定。
+    """
+    if len(inputs) != 3:
+        raise ValueError(
+            f"lif_seq_backward 需要 (x, v0, g) 三个输入，得到 {len(inputs)}"
+        )
+    x, v0, g = inputs
+    for name, t in zip(("v0", "g"), (v0, g)):
+        if t.dtype != x.dtype:
+            raise TypeError(
+                f"lif_seq_backward 要求全部输入同 dtype，"
+                f"x 是 {x.dtype.value}、{name} 是 {t.dtype.value}"
+            )
+    _reject_bool(x.dtype, "lif_seq_backward")
+    if x.rank < 1:
+        raise ValueError(f"lif_seq_backward 至少需要一维（时间维），得到 {x.shape}")
+    if v0.shape != x.shape[1:]:
+        raise ValueError(
+            f"lif_seq_backward 的初始膜电位形状应为 {x.shape[1:]}，得到 {v0.shape}"
+        )
+    if g.shape != x.shape:
+        raise ValueError(f"lif_seq_backward 的上游梯度应与 x 同形 {x.shape}，得到 {g.shape}")
+    if not all(isinstance(v, int) for v in x.shape):
+        raise ValueError(
+            f"lif_seq_backward 的各维都必须是静态整数，得到 {x.shape}；"
+            "打包长度与内核缓冲需要它们"
+        )
+    if x.shape[0] < 1:
+        raise ValueError(f"lif_seq_backward 的时间维必须 >= 1，得到 {x.shape[0]}")
+    if attrs.get("reset", "subtract") not in ("subtract", "none"):
+        raise ValueError(
+            f"lif_seq_backward 的 reset 只能是 'subtract' 或 'none'，"
+            f"得到 {attrs.get('reset')!r}"
+        )
+    if float(attrs.get("alpha", 1.0)) <= 0:
+        raise ValueError(f"lif_seq_backward 的 alpha 必须为正，得到 {attrs.get('alpha')!r}")
+    total = int(np.prod(x.shape, dtype=np.int64)) + int(np.prod(v0.shape, dtype=np.int64))
+    return TensorType(x.dtype, (total,))
+
+
+def _ref_lif_seq_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """用 numpy 复现 :func:`_lif_seq` 的 VJP，并按 ``dx | dv0`` 打包。"""
+    x, v0, g = args
+    decay = float(attrs.get("decay", 0.9))
+    threshold = float(attrs.get("threshold", 1.0))
+    alpha = float(attrs.get("alpha", 1.0))
+    subtract = attrs.get("reset", "subtract") != "none"
+    steps = x.shape[0]
+
+    pre = np.empty_like(x)
+    v = np.array(v0, copy=True)
+    for t in range(steps):
+        vp = decay * v + x[t]
+        pre[t] = vp
+        s = (vp > threshold).astype(x.dtype)
+        v = vp - threshold * s if subtract else vp
+
+    dx = np.empty_like(x)
+    dv = np.zeros_like(v0)
+    for t in range(steps - 1, -1, -1):
+        d = pre[t] - threshold
+        w = np.maximum(0.0, 1.0 - np.abs(d) / alpha) / alpha
+        local = 1.0 - threshold * w if subtract else np.ones_like(w)
+        dpre = g[t] * w + dv * local
+        dx[t] = dpre
+        dv = dpre * decay
+    return np.concatenate([dx.reshape(-1), dv.reshape(-1)]).astype(x.dtype, copy=False)
+
+
+register(
+    Op(
+        name="lif_seq_backward",
+        infer=_infer_lif_seq_backward,
+        reference=_ref_lif_seq_backward,
+        attrs_schema=("decay", "threshold", "alpha", "reset"),
+        doc="LIF 整段递推的反向：正扫重算 v_pre、倒扫伴随，返回按 dx|dv0 "
+        "打包的一维张量。把 O(T) 个 slice/reshape/spike/relu/sub/mul 节点收敛成"
+        "一个算子，让 SNN 的反向不再每层展开成上百个微型节点",
+    )
+)
+
+
 def _infer_fused_selective_scan(
     inputs: Tuple[TensorType, ...], attrs: dict
 ) -> TensorType:
