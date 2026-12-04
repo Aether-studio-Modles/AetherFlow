@@ -190,6 +190,29 @@ class TestSuiteCatchesBadBackends(unittest.TestCase):
         self.assertFalse(coverage.ok)
 
 
+class TestDeviceOpDeclarations(unittest.TestCase):
+    """设备后端的注册表与 ``GPU_OPS`` 能力声明必须一致。
+
+    ``DeviceBackend.__init__`` 会双向对账，但只有真机构造后端时才执行；
+    没 GPU 的机器上"注册了却忘声明"会一路静默到上卡。这里用源码静态核对。
+    """
+
+    def test_registered_ops_are_declared(self):
+        import inspect
+        import re
+
+        from aetherflow.backends import device_backend
+
+        registered = set(
+            re.findall(
+                r'r\.register\("([a-z0-9_]+)"', inspect.getsource(device_backend)
+            )
+        )
+        self.assertTrue(registered, "没扫到任何注册，正则可能已经失效")
+        missing = sorted(registered - set(device_backend.GPU_OPS))
+        self.assertEqual(missing, [], f"这些算子注册了但没进 GPU_OPS：{missing}")
+
+
 class TestCustomCases(unittest.TestCase):
     def test_subset_of_cases(self):
         """调用方可以只跑自己关心的用例（例如对手写的 JSON 样例）。"""
