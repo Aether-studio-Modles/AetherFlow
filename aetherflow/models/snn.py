@@ -140,8 +140,9 @@ def mean_rate(g: Graph, spikes: List[Value]) -> Value:
     """脉冲序列的平均发放率：``sum(spikes) / T``。
 
     这是最常用的读出头——把 (T, ...) 的稀疏脉冲压成一个 (...)，再接到普通
-    分类头上。不用 ``reduce_sum`` 沿时间轴归约，是因为 CUDA 的 ``reduce_sum``
-    只支持最后一维，而时间维在最前面；逐元素相加在两个后端上都成立。
+    分类头上。这里逐元素相加而不是 ``reduce_sum`` 沿时间轴：后者要先
+    ``concat`` 出一份 (T, ...) 的连续副本，T 步的加法本来就能被后端的逐元素
+    链融合吃掉，省下的拷贝比省下的几个节点更值。
     """
     if not spikes:
         raise ValueError("empty spike train")
@@ -219,10 +220,20 @@ def _lif_layer(
     out_dim: int,
 ) -> List[Value]:
     dtype = seq[0].type.dtype
+    steps = len(seq)
+    in_dim = int(seq[0].type.shape[-1])
+    # 先把 T 步拼成一整块再做一次 GEMM：T 次 (B,K)@(K,N) 的小内核变成
+    # 一次 (T·B,K)@(K,N)。权重只读一遍，启动次数 T -> 1；结果再按步切回
+    # (B,N) 喂给逐步的膜电位递推（递推本身是串行的，不能并行）。
+    flat = g.reshape(g.concat(*seq, axis=0), shape=(steps * batch, in_dim))
+    pre_all = g.add(g.matmul(flat, w), b)
     v = g.constant(0.0, dtype=dtype, shape=(batch, out_dim))
     spikes: List[Value] = []
-    for x in seq:
-        pre = g.add(g.matmul(x, w), b)
+    for t in range(steps):
+        pre = g.reshape(
+            g.slice(pre_all, dim=0, start=t * batch, stop=(t + 1) * batch),
+            shape=(batch, out_dim),
+        )
         s, v = lif_step(g, pre, v, lif)
         spikes.append(s)
     return spikes

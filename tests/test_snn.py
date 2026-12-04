@@ -245,6 +245,14 @@ class TestSnnGraphContract(unittest.TestCase):
             _run(bwd, feed)["dw"], _run(bwd2, feed)["dw"], rtol=1e-6
         )
 
+    def test_lif_layer_folds_time_into_one_gemm(self):
+        """T 次小 GEMM 必须合并成每层一次：这是 SNN 启动次数的杠杆。"""
+        g = Graph("snn_gemm_fold")
+        spec = SNNSpec(input_dim=4, hidden=(5, 6), steps=7, batch=3)
+        build_snn_network(g, spec)
+        matmuls = [n for n in g.nodes if n.op.name == "matmul"]
+        self.assertEqual(len(matmuls), len(spec.hidden))
+
 
 class TestSparseLinear(unittest.TestCase):
     """事件驱动的稀疏线性：CSR 事件必须与稠密 ``matmul(spikes, weights)`` 同义。
