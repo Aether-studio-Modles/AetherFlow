@@ -418,9 +418,6 @@ class Adam(Optimizer):
 
     def _update(self, name: str, param: np.ndarray, grad: np.ndarray) -> None:
         xp = array_module(param)
-        g = grad
-        if self.weight_decay:
-            g = g + self.weight_decay * param
 
         m = self._m.get(name)
         v = self._v.get(name)
@@ -432,18 +429,24 @@ class Adam(Optimizer):
 
         # 设备容器可以提供 ``adam_update``：一次内核完成这一步的全部算术。
         # 逐元素走 ufunc 时，一个参数要发十几次小内核，launch 开销在小模型
-        # 上能占到单步的百分之几；融合后每个参数只剩一次。
+        # 上能占到单步的百分之几；融合后每个参数只剩一次。内核自己算
+        # weight decay，所以这里传**原始**梯度——先做 `g + wd*p` 等于让每个
+        # 参数白白多发两次内核，融合的收益当场少一大截。
         fused = getattr(xp, "adam_update", None)
-        if fused is not None and _fused_adam_ok(param, g, m, v):
+        if fused is not None and _fused_adam_ok(param, grad, m, v):
             t = self.step_count + 1
             fused(
-                param, g, m, v,
+                param, grad, m, v,
                 float(self.lr), float(self.beta1), float(self.beta2),
                 float(self.eps), float(self.weight_decay),
                 float(1.0 - math.pow(self.beta1, t)),
                 float(1.0 - math.pow(self.beta2, t)),
             )
             return
+
+        g = grad
+        if self.weight_decay:
+            g = g + self.weight_decay * param
 
         m *= self.beta1
         m += (1.0 - self.beta1) * g

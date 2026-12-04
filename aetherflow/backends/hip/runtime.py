@@ -1961,6 +1961,54 @@ def _sum_all(arr: DeviceArray) -> DeviceArray:
     return out
 
 
+_ADAM_SOURCE = r"""
+extern "C" __global__ void adam_update(
+    float* p, const float* g, float* m, float* v,
+    float lr, float b1, float b2, float eps, float wd,
+    float bc1, float bc2, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float gg = g[i] + wd * p[i];
+    float mm = b1 * m[i] + (1.0f - b1) * gg;
+    float vv = b2 * v[i] + (1.0f - b2) * gg * gg;
+    m[i] = mm;
+    v[i] = vv;
+    p[i] -= lr * (mm / bc1) / (sqrtf(vv / bc2) + eps);
+  }
+}
+"""
+
+
+def adam_update(param, grad, m, v, lr: float, beta1: float, beta2: float,
+                eps: float, weight_decay: float, bc1: float, bc2: float) -> None:
+    """一次内核完成 Adam 的 m / v / 参数更新，与 CUDA 侧逐项等价。
+
+    ``train.optim`` 用 ``getattr(xp, "adam_update", None)`` 探测融合入口。
+    HIP 没有 cupy 的 ``RawKernel``，以前整条回退到逐元素：每个参数约 8 次
+    launch × 60 个张量，实测 0.648 ms，占单步 16%。这里走 hipRTC 的同一条
+    编译/装载路径，每个参数只剩一次 launch。
+    """
+    n = int(param.size)
+    if n == 0:
+        return
+    kernel = function(
+        ("adam_update", "f32"), _ADAM_SOURCE, "adam_update", "adam_update"
+    )
+    block = 256
+    # 标量必须显式用 numpy 标量：裸 Python float 会被包成 8 字节 double，
+    # 与内核签名的 4 字节 float 错位，后面的参数会整体偏移。
+    f32 = np.float32
+    kernel(
+        ((n + block - 1) // block,),
+        (block,),
+        (
+            param, grad, m, v,
+            f32(lr), f32(beta1), f32(beta2), f32(eps),
+            f32(weight_decay), f32(bc1), f32(bc2), np.int64(n),
+        ),
+    )
+
+
 def sqrt(a) -> DeviceArray:
     """逐元素开方；只有浮点数组有意义，整型直接拒绝。"""
     a = asarray(a)
