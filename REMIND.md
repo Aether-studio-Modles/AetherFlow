@@ -58,10 +58,12 @@
   时 24 次小 GEMM，DESIGN 里的 42 ms 几乎全是派发与启动。本轮落地：`_lif_layer`
   先 `concat` 成 `(T·B,K)` 再做一次 GEMM（T=8 / L=3 时 matmul 24 → 3，省 21 次
   GEMM 启动）；再加 `lif_seq` 融合算子把 T 步膜电位收进一个内核（前向与展开
-  逐位相等、梯度 1e-6 对拍，`spike` 节点降为 0），设备内核待上卡验证。事件 CSR
-  不再加码（小模型实测比稠密慢 15–55%）。`fused selective_scan` 仍需新内核 +
-  反向重算，无 GPU 无法验收，列为后续。顺带修掉 `spike` VJP 漏乘上游梯度的
-  既有 bug（见 5.376 节）。
+  逐位相等、梯度 1e-6 对拍，`spike` 节点降为 0）。`fused selective_scan` 也
+  已落地（前向整段融合，节点 13 → 1）。两者已在 WSL + ROCm 7.2（DXG 直通）
+  真机验证：3822 tests / OK，前向 4.4×、反向 1.1×（T=1024 档）；反向要提速
+  还需一个用 atomic 归约的融合反向内核。事件 CSR 不再加码（小模型实测比稠密
+  慢 15–55%）。顺带修掉 `spike` VJP 漏乘上游梯度的既有 bug 与 `GPU_OPS`
+  漏声明（见 5.376 节）。
 - **两个融合**（5.365）：`masked_lm_loss_indexed(chunk_steps=...)` 按 T 分块算
   logsumexp，V=151936 时静态峰值 2374 → 1187 MiB，损失逐位不变；`rotate_half`
   的 7 个节点合成单个 `rope(x, cos, sin)`，单层 `(1,14,128,64)` 的静态中间值
@@ -1669,15 +1671,54 @@ w / bias 求导、不经 `spike` 节点，所以一直没暴露；`lif_seq` 与�
 - 事件 CSR 继续加码：小模型上已被本地数据证伪（负优化）。`build_snn_events`
   保持显式选择，默认稠密；不给自动切换阈值，避免小模型误用。
 
-**后续（等有卡执行）**：
+**真机验证（2026-12-04，WSL + ROCm 7.2.4 + DXG 直通）**：
 
-1. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
-2. 三个序列内核（`lif_seq`、`fused_selective_scan`）的 CUDA / HIP 代码只做了
-   源码渲染与人工核对，未做数值等价；上卡后先跑 conformance 的
-   `lif_seq` / `lif_seq_reset_none` / `fused_selective_scan` 三例，再测
-   T=8 / L=3 的端到端启动次数与耗时，以及 SSM 大形状（T=1024）的实际带宽。
+- 环境：RX 7650 GRE（gfx1102）。WSL 里 `/dev/kfd` **不存在**但 `/dev/dxg`
+  在；ROCm 7.2 的 HIP 走 `librocdxg`，必须 `HSA_ENABLE_DXG_DETECTION=1`，
+  否则 `rocminfo` 直接 `hsa_init failed`。上轮"本机无可用 GPU"的结论只看
+  `/dev/kfd`，是错的。另外 `HSA_OVERRIDE_GFX_VERSION=11.0.0`（gfx1102 伪装
+  gfx1100）是 `Nucleus/ARCHITECTURE.md` 里 torch 路径的既有避坑记录；本仓库
+  的 ctypes hip 不加也能跑，加上后 `sm_count` 仍为 1，两次独立进程测得前向
+  15.3 → 12.4 ms、反向 196.6 → 168.7 ms，未做交替重复对照，只当提示。
+  WSL 下 `nohup` 后台训练会随实例关闭被杀，长任务要留前台进程。
+- 全量：`wsl -e sh -c "export HSA_ENABLE_DXG_DETECTION=1; cd /mnt/g/Cloumi/aetherflow
+  && python3 -m unittest discover -s tests -t ."` → **3822 tests / OK（470 跳过）/
+  88.7 s**。
+- 数值：`fused_selective_scan` 前向 err 1.2e-7、`lif_seq` 两例 err 0；
+  反向 7 个梯度与参考后端最大差 4.8e-7（小形状 f32）。大形状
+  T=1024 / B=2 / D=1024 / N=16 前向 max abs diff 1.9e-6、梯度 3.1e-5。
+- 性能（`execute` 含 H2D/D2H）：前向组合 50.9 ms → 融合 11.5 ms（**4.4×**），
+  反向 197 ms → 178 ms（1.1×）。恒等图只搬 16 MB 就要 5.6 ms，WSL 的
+  H2D 很慢；真实训练数据驻留显存时收益会高于此。
+- 反向不变快是预期内：VJP 在 IR 层重建了 `a / b / h` 三个 `(T,...,D,N)`
+  张量，工作量与组合图同构。要拿反向收益需要按 `(row,d)` 沿 T 倒走、
+  用 block 归约 + atomic 累加 `dA/dB/dC/dD` 的融合反向内核。
+- 逐 `wrt` 隔离证实了上面的判断：对 `D / C / h0 / B / x / dt / A` 分别单独
+  `backward`，得到 168.7 / 161.1 / 165.9 / 173.9 / 171.9 / 168.1 / 166.5 ms，
+  彼此差不到 8%，而前向只要 12.4 ms。原因是 `fused_selective_scan` 是**单节点**，
+  它的 VJP 一次性返回全部输入梯度，`wrt` 裁剪无法在节点内部细拆——哪怕只
+  要 `dD = sum(dy*x)`，也得先把 `a / b / h` 与反向扫描整段跑完。所以反向的
+  优化点不是"哪个归约慢"，而是把这段约 165 ms 的固定成本整体搬进一个内核。
 
-本机无可用 GPU（WSL 无 `/dev/kfd`），因此本轮只落了 CPU 可验证的部分。
+**顺带修掉的设备端 bug：`GPU_OPS` 漏声明。** `lif_seq` 与
+`fused_selective_scan` 只注册了 `_op_*`、没进 `GPU_OPS`，真机构造后端直接抛
+"注册了但没声明"。这个对账只在构造设备后端时执行，CPU 测试全部跳过，所以
+连续两轮都没暴露。已补声明；并在 `tests/test_conformance.py` 加
+`TestDeviceOpDeclarations`，用源码静态扫描 `r.register("...")` 与 `GPU_OPS`
+对账，无 GPU 也能拦住同类回归。
+
+**WSL 驱动坑：`hipDevAttrMultiProcessorCount` 返回 0。** `sm_count` 因此取
+`max(1, 0) = 1`，auto_block 的 target_blocks 退化成 1。实测把 `sm_count`
+手工改 32（rocminfo 的 CU 数）对 fused 前向没有可测差异：8×256 与 32×64 的
+总 wavefront 都是 32，恰好铺满 32 CU。暂不为此加环境变量覆盖。
+
+**后续**：
+
+1. 反向融合内核（`fused_selective_scan_backward`）：一个线程沿 T 倒走，
+   重算 `a / b / h` 并直接产出 `dx / ddt`，`dA / dB / dC / dD` 用 block 内
+   归约 + atomic 累加。当前反向只有 1.1×，这是 SSM 训练吞吐的下一块。
+2. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
+3. 端到端：T=8 / L=3 的 SNN 与 SSM 层，量启动次数与 step 时间。
 
 
 ## 内核缓存与分发名（5.368，2026-11-28）
