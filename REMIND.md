@@ -1624,6 +1624,37 @@ CPU 对拍：前向 `assert_array_equal`（`subtract` / `none` 两种 reset 均�
 1 skipped；回归批（plan / train / autodiff / conformance / lower_kernel /
 models_extra / ssm）404 passed / 4 skipped。
 
+**已落地（3）：`fused_selective_scan` 融合算子（2026-12-04）。** 接口
+`fused_selective_scan(x, dt, A, B, C, D, h0) -> y`，`x/dt: (T, *lead, d)`、
+`A: (d, n)`、`B/C: (T, *lead, n)`、`D: (d,)`、`h0: (*lead, d, n)`、
+输出 `(T, *lead, d)`；模型入口 `models/ssm.py::build_selective_scan_fused`
+（`D` / `h0` 缺省补零常量，图仍自包含）。时间维与 `A` 的 `(d, n)` 必须静态
+（N 是内核数组长度），不支持 `reset`。
+
+- 内核 `lower/kernels/scan.py::fused_selective_scan(states)`：一个线程负责一条
+  `(row, d)` 链，`float h[N]` 留在**线程私有数组**里沿 T 推进；每步
+  `a = expf(dt*A)`、`b = dt*B*x`、`h = a*h + b`、`acc += h*C`，最后写
+  `out = acc + D*x`。只落盘 `(T, *lead, d)`，前向字节 1.55 GB → 约 34 MB。
+  渲染结果核对过：`float h[4]` 在循环体内、`expf`、`h[n]`、`Dk` 乘法、
+  `af_ld_f/af_st_f` 全部正确；HIP 经 `hip/codegen.py::__getattr__` 复用。
+- VJP（`ir/grad_rules.py::_fused_selective_scan`）按"重算换显存"：
+  `dh_y = dy ⊙ C`（**不含 h**）、`dC = Σ_d(h ⊙ dy)`，
+  `dh = scan_linear_backward(a, dh_y)`；`h_prev = [h0, h_0..h_{T-2}]`
+  由 `pad(h) + slice` 得到，`da = dh ⊙ h_prev`、`dh0 = a_0 ⊙ dh_0`、
+  `du = da ⊙ a`；`ddt = Σ_n(du⊙A) + Σ_n(dh⊙B⊙x)`、
+  `dA = Σ_{t,b}(du⊙dt)`、`dB = Σ_d(dh⊙dt⊙x)`、`dx = Σ_n(dh⊙dt⊙B) + dy⊙D`、
+  `dD = Σ_{t,b}(dy⊙x)`。
+- **教训（差点写错的地方）**：`y = Σ_n h_n C_n` 对 h 的伴随是 `dy⊙C`，
+  对 C 的伴随是 `dy⊙h`，两者不是同一个张量；把 `dh_y` 直接归约成 `dC`
+  会让 7 个梯度全错。另外 `sum_to` 只能对齐**后缀**维，去掉末尾的 n 要用
+  `reduce_sum(axis=-1)`，去掉 d 用 `axis=-2`。
+- CPU 对拍：前向与组合图四种 skip/h0 组合逐位一致；7 个梯度与组合图最大
+  差 9.5e-7，且两者都已由中心差分独立验证；节点 13 → 1。回归批
+  （ssm / snn / conformance / autodiff / lower_kernel）268 passed / 5 skipped。
+- **教训**：`scan.py` 新内核漏 import `ArrayDecl` / `Call`，只在渲染时才
+  暴露（IR 层注册与参考实现对拍不碰 L2）。以后新增内核必须真跑一次
+  `render(..., np.float32)`。
+
 **顺带修掉既有 bug：`spike` 的 VJP 漏乘上游梯度。** 原规则返回局部三角窗
 权重 `w`，未乘 `ctx.g`，即 `y = mul(spike(x), 2)` 的 `dx` 只有 `w` 而不是
 `2w`。此前只有 `test_snn_gradients_match_torch` 覆盖 spike 的反向，而它只对
@@ -1640,15 +1671,11 @@ w / bias 求导、不经 `spike` 节点，所以一直没暴露；`lif_seq` 与�
 
 **后续（等有卡执行）**：
 
-1. `fused selective_scan`：`exp / 离散化 / scan / 读出` 合成一个 kernel，
-   中间量留在 SRAM，只写 `(T,...,D)`；前向字节 1.55 GB → ~34 MB（理论
-   40×+），反向按 Mamba 的做法重算。参考实现复用现有节点组合，设备端
-   新内核。
-2. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
-3. `lif_seq` 的 CUDA / HIP 内核只做了源码渲染与人工核对（循环结构、
-   `af_ld_f/af_st_f`、`vp - threshold*s*subtract` 均正确），未做数值等价；
-   上卡后先跑 conformance 的 `lif_seq` / `lif_seq_reset_none` 两例，再测
-   T=8 / L=3 的端到端启动次数与耗时。
+1. 训练期 chunk 大小（128 → 256）需真机实测，先不改默认值。
+2. 三个序列内核（`lif_seq`、`fused_selective_scan`）的 CUDA / HIP 代码只做了
+   源码渲染与人工核对，未做数值等价；上卡后先跑 conformance 的
+   `lif_seq` / `lif_seq_reset_none` / `fused_selective_scan` 三例，再测
+   T=8 / L=3 的端到端启动次数与耗时，以及 SSM 大形状（T=1024）的实际带宽。
 
 本机无可用 GPU（WSL 无 `/dev/kfd`），因此本轮只落了 CPU 可验证的部分。
 
