@@ -1052,13 +1052,17 @@ def fused_selective_scan(states: int) -> Kernel:
         raise ValueError(f"fused_selective_scan 的 states 必须是正整数，得到 {states!r}")
 
     i = Var("i")
-    d = Paren(Bin("%", i, Var("dims")))
-    r = Paren(Bin("/", i, Var("dims")))
+    # ``states`` 是模板参数：循环边界用字面量，编译器才能展开并把 ``h`` 提升
+    # 进寄存器；运行期边界会让 ``h[n]`` 的动态索引退回 local memory。
+    ns = Num(str(states))
+    # 64 位除法/取模在 GPU 上很贵，且只依赖线程号：提到时间循环外算一次。
+    d = Var("di")
+    r = Var("row")
     # 每个 (t, row) 在 B / C 的 (T, rows, states) 里的起点。
     nb = Bin(
         "+",
-        Paren(Bin("*", Var("t"), Paren(Bin("*", Var("rows"), Var("states"))))),
-        Paren(Bin("*", r, Var("states"))),
+        Paren(Bin("*", Var("t"), Paren(Bin("*", Var("rows"), ns)))),
+        Paren(Bin("*", r, ns)),
     )
     # 每个 (t, i) 在 x / dt / out 的 (T, elems) 里的位置。
     xp = Bin("+", Paren(Bin("*", Var("t"), Var("elems"))), i)
@@ -1088,11 +1092,13 @@ def fused_selective_scan(states: int) -> Kernel:
         ),
         body=_flat_loop(
             (
+                Let("const long long", "di", Bin("%", i, Var("dims"))),
+                Let("const long long", "row", Bin("/", i, Var("dims"))),
                 ArrayDecl("float", "h", states, None),
                 For(
                     "n",
                     Num("0"),
-                    Var("states"),
+                    ns,
                     Num("1"),
                     (
                         Assign(
@@ -1101,7 +1107,7 @@ def fused_selective_scan(states: int) -> Kernel:
                                 "h0",
                                 Bin(
                                     "+",
-                                    Paren(Bin("*", i, Var("states"))),
+                                    Paren(Bin("*", i, ns)),
                                     Var("n"),
                                 ),
                             ),
@@ -1123,7 +1129,7 @@ def fused_selective_scan(states: int) -> Kernel:
                         For(
                             "n",
                             Num("0"),
-                            Var("states"),
+                            ns,
                             Num("1"),
                             (
                                 Let(
@@ -1143,7 +1149,7 @@ def fused_selective_scan(states: int) -> Kernel:
                                                             Bin(
                                                                 "*",
                                                                 d,
-                                                                Var("states"),
+                                                                ns,
                                                             )
                                                         ),
                                                         Var("n"),
