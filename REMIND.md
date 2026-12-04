@@ -1890,7 +1890,9 @@ LISTENING 上；git 不读系统代理，必须显式注入。
    `for (n < states)` 不展开，`float dc[16]` / `db[16]` 被动态索引打到
    **local memory**，一次归约 150 ms。把循环边界改成编译期字面量
    （`ns = Num(str(states))`）后降到 5.6 ms。**凡是模板参数能定死的循环，
-   边界就用字面量，不要用同名 Scalar**。
+   边界就用字面量，不要用同名 Scalar**。主内核 `h` / `anext` / `dAl` 同样
+   做了这个替换：数值不变，但端到端仍在 65 ms 左右——它只有 4096 个线程，
+   瓶颈已经在串行依赖与图执行的切片/回传，而不是 local memory。
 2. `Bin` 渲染不加括号：复合操作数必须手动 `Paren`；`Cond`（三元）同样要外层
    `Paren`，否则 `x * cond ? a : b` 优先级错。
 3. `hp` 的时间步长是 `elems * states`，不是 `states`；取相邻 t 时必须

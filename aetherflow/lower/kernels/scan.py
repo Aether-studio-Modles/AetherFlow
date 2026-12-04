@@ -1240,6 +1240,11 @@ def fused_selective_scan_backward(states: int) -> Kernel:
             f"fused_selective_scan_backward 的 states 必须是正整数，得到 {states!r}"
         )
 
+    # ``states`` 是模板参数：内层循环边界写成字面量，编译器才能展开并把
+    # ``h`` / ``anext`` / ``dAl`` 提升进寄存器。用运行期 Scalar 时动态索引会
+    # 把这些线程私有数组打到 local memory，主内核会慢一个量级。
+    ns = Num(str(states))
+
     i = Var("i")
     # 64 位除法在 GPU 上走软件路径、很贵；di / row 只依赖线程号，提到
     # 循环外算一次，两个阶段的内层循环直接复用。
@@ -1252,7 +1257,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
 
     def hp_at(t):
         # (t, i) 在 (T, elems, states) 里的起点：x / dt / hbuf 三者同形
-        return Paren(Bin("*", Paren(xp_at(t)), Var("states")))
+        return Paren(Bin("*", Paren(xp_at(t)), ns))
 
     def nb_at(t):
         # 每个 (t, row) 在 B / C 的 (T, rows, states) 里的起点
@@ -1262,16 +1267,14 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                 Bin(
                     "*",
                     Paren(t),
-                    Paren(Bin("*", Var("rows"), Var("states"))),
+                    Paren(Bin("*", Var("rows"), ns)),
                 )
             ),
-            Paren(Bin("*", r, Var("states"))),
+            Paren(Bin("*", r, ns)),
         )
 
     def a_at(n):
-        return Load(
-            "A", Bin("+", Paren(Bin("*", Paren(d), Var("states"))), n)
-        )
+        return Load("A", Bin("+", Paren(Bin("*", Paren(d), ns)), n))
 
     def b_at(n):
         return Load("B", Bin("+", Var("nb"), n))
@@ -1318,7 +1321,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                 For(
                     "n",
                     Num("0"),
-                    Var("states"),
+                    ns,
                     Num("1"),
                     (
                         Assign(
@@ -1327,7 +1330,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                                 "h0",
                                 Bin(
                                     "+",
-                                    Paren(Bin("*", i, Var("states"))),
+                                    Paren(Bin("*", i, ns)),
                                     Var("n"),
                                 ),
                             ),
@@ -1349,7 +1352,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                         For(
                             "n",
                             Num("0"),
-                            Var("states"),
+                            ns,
                             Num("1"),
                             (
                                 Let(
@@ -1402,7 +1405,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                 For(
                     "n",
                     Num("0"),
-                    Var("states"),
+                    ns,
                     Num("1"),
                     init_zero(),
                     incr="++",
@@ -1424,7 +1427,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                         For(
                             "n",
                             Num("0"),
-                            Var("states"),
+                            ns,
                             Num("1"),
                             (
                                 Let(
@@ -1543,7 +1546,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                                                                 Bin(
                                                                     "*",
                                                                     i,
-                                                                    Var("states"),
+                                                                    ns,
                                                                 )
                                                             ),
                                                             Var("n"),
@@ -1620,7 +1623,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                                                         Bin(
                                                             "*",
                                                             i,
-                                                            Var("states"),
+                                                            ns,
                                                         )
                                                     ),
                                                     Var("n"),
@@ -1659,7 +1662,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                 For(
                     "n",
                     Num("0"),
-                    Var("states"),
+                    ns,
                     Num("1"),
                     (
                         AtomicAdd(
@@ -1669,7 +1672,7 @@ def fused_selective_scan_backward(states: int) -> Kernel:
                                 Var("dA_off"),
                                 Bin(
                                     "+",
-                                    Paren(Bin("*", d, Var("states"))),
+                                    Paren(Bin("*", d, ns)),
                                     Var("n"),
                                 ),
                             ),
