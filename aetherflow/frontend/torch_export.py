@@ -905,6 +905,90 @@ def _mean_dim(g: Graph, x: Value, dims, keepdim: bool) -> Value:
     return g.div(reduced, _scalar(g, float(count), x.type.dtype))
 
 
+def _loss_reduction(g: Graph, value: Value, reduction, node, what: str) -> Value:
+    """损失函数的 reduction：0=none、1=mean、2=sum（ATen 的枚举）。
+
+    前向语义在 IR 里就是已有算子的组合：``reduction='mean'`` 是
+    ``reduce_mean``，不是"损失专用内核"。这样 mse / BCE 与任何自写损失走
+    同一条归约路径，数值与 ``torch.mean`` 一致。
+    """
+    reduction = 1 if reduction is None else int(reduction)
+    if reduction == 0:
+        return value
+    axes = tuple(range(value.type.rank))
+    if not axes:
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 {what} 对标量做 reduction"
+        )
+    if reduction == 1:
+        return g.reduce_mean(value, axis=axes, keepdims=False)
+    if reduction == 2:
+        return g.reduce_sum(value, axis=axes, keepdims=False)
+    raise UnsupportedOperatorError(
+        f"节点 {node.name} 的 {what} reduction={reduction} 不是 none/mean/sum"
+    )
+
+
+def _var_std(g: Graph, x: Value, axes, correction: float, keepdim: bool) -> Value:
+    """``var`` 的 two-pass 形式：``sum((x-mean)²)/(n-correction)``。
+
+    归约轴的长度必须静态：分母 ``n - correction`` 是构图期的常量，符号维
+    算不出来。``keepdim=True`` 的中间结果用于广播，最后按需 reshape 去掉
+    归约维（而不是"先归约再补维"，那需要插入一次额外的 reshape）。
+    """
+    count = 1
+    for axis in axes:
+        size = x.type.shape[axis]
+        if not isinstance(size, int):
+            raise UnsupportedOperatorError(
+                f"var/std 的归约维含符号 {size!r}，分母 n-correction 无法静态确定"
+            )
+        count *= size
+    denom = count - correction
+    if denom <= 0:
+        raise UnsupportedOperatorError(
+            f"var/std 的 n - correction = {count} - {correction} 不为正"
+        )
+    mean_keep = g.reduce_mean(x, axis=axes, keepdims=True)
+    diff = g.sub(x, mean_keep)
+    sq = g.mul(diff, diff)
+    total = g.reduce_sum(sq, axis=axes, keepdims=True)
+    var_keep = g.div(total, _scalar(g, float(denom), x.type.dtype))
+    if keepdim:
+        return var_keep
+    shape = tuple(d for i, d in enumerate(x.type.shape) if i not in axes)
+    return g.reshape(var_keep, shape=shape)
+
+
+def _static_broadcast_shape(shapes, node_name: str) -> tuple:
+    """把多个静态形状按 numpy 规则合并成一个广播形状。
+
+    torch.export 在 ``mse_loss`` 等降级路径上会插入 ``aten.broadcast_tensors``：
+    它一次返回多个张量，而 IR 的节点是单输出。这里只算公共形状，调用方再逐个
+    展开成 ``broadcast_to``。符号维无法在构图期确定公共形状，显式拒绝。
+    """
+    for shape in shapes:
+        if not all(isinstance(d, int) for d in shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node_name} 的 broadcast_tensors 含符号维；"
+                f"请先固定形状（得到 {shapes}）"
+            )
+    rank = max((len(shape) for shape in shapes), default=0)
+    out: List[int] = []
+    for offset in range(1, rank + 1):
+        dims = [shape[-offset] if len(shape) >= offset else 1 for shape in shapes]
+        non_one = [d for d in dims if d != 1]
+        if not non_one:
+            out.append(1)
+        elif any(d != non_one[0] for d in non_one):
+            raise UnsupportedOperatorError(
+                f"节点 {node_name} 的输入形状 {list(shapes)} 无法广播"
+            )
+        else:
+            out.append(non_one[0])
+    return tuple(reversed(out))
+
+
 def _aten_arg(args: List[Any], kwargs: Dict[str, Any], index: int, key: str, default):
     """按 ATen schema 取一个参数：先看关键字，再看位置，最后才用默认值。
 
@@ -986,6 +1070,34 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 f"节点 {node.name} 取了多输出 {args[0].name} 的第 {index} 个槽位；"
                 "本适配器只保留第 0 个输出（其余是 running stats 更新，不属于张量语义）"
             ) from None
+
+    if target == "aten.broadcast_tensors.default":
+        # 多输出：每个输入各自展开成广播后的形状。已经是目标形状的直接复用，
+        # 避免为"无需广播"的输入白插一个恒等节点。参数是 Tensor[]，args[0]
+        # 就是一串 FX 节点（不是逐个位置参数）。
+        items = args[0]
+        if not isinstance(items, (list, tuple)) or not items:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 broadcast_tensors 输入不是非空序列"
+            )
+        values: List[Value] = []
+        for item in items:
+            value = env.get(getattr(item, "name", None))
+            if not isinstance(value, Value):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 broadcast_tensors 含非张量输入 {item!r}"
+                )
+            values.append(value)
+        out_shape = _static_broadcast_shape(
+            [v.type.shape for v in values], node.name
+        )
+        parts: List[Value] = []
+        for value in values:
+            if tuple(value.type.shape) == out_shape:
+                parts.append(value)
+            else:
+                parts.append(g.broadcast_to(value, shape=out_shape))
+        return tuple(parts)
 
     if target == "aten.split.Tensor":
         # chunk / split 都会落到这里：沿 dim 按 split_size 切块
@@ -1396,6 +1508,96 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 for d in (dim if isinstance(dim, (list, tuple)) else (dim,))
             )
         return g.reduce_sum(x, axis=axes, keepdims=keepdim)
+
+    if target == "aten.mse_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"reduction"})
+        x, tgt = a(0), a(1)
+        diff = g.sub(x, tgt)
+        squared = g.mul(diff, diff)
+        return _loss_reduction(
+            g, squared, _aten_arg(args, kwargs, 2, "reduction", 1), node, "mse_loss"
+        )
+
+    if target == "aten.binary_cross_entropy.default":
+        _reject_unknown_kwargs(node, kwargs, {"weight", "reduction"})
+        if _aten_arg(args, kwargs, 2, "weight", None) is not None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 binary_cross_entropy 带 weight；"
+                "逐样本权重需要与 reduction 的归一化分母一起改，暂不支持"
+            )
+        x, tgt = a(0), a(1)
+        one = _scalar(g, 1.0, x.type.dtype)
+        # -(t·log(x) + (1-t)·log1p(-x))，与 torch 的实现同为 log1p(-x)，
+        # x 接近 1 时不丢精度；x=0 时 log 出 -inf，与 torch 一致。
+        positive = g.mul(tgt, g.log(x))
+        negative = g.mul(g.sub(one, tgt), g.log1p(g.neg(x)))
+        loss = g.neg(g.add(positive, negative))
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 3, "reduction", 1),
+            node,
+            "binary_cross_entropy",
+        )
+
+    if target in ("aten.nll_loss.default", "aten.nll_loss_nd.default"):
+        # 导出的输入已经是 log_softmax 的结果（torch 把 log_softmax 拆成单独
+        # 节点），这里只做 -gather 与归约。
+        _reject_unknown_kwargs(node, kwargs, {"weight", "reduction", "ignore_index"})
+        if _aten_arg(args, kwargs, 2, "weight", None) is not None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 nll_loss 带 class weight；暂不支持"
+            )
+        ignore_index = _aten_arg(args, kwargs, 4, "ignore_index", -100)
+        if int(ignore_index) != -100:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 nll_loss ignore_index={ignore_index}；"
+                "非默认值会改变 reduction 的分母，暂不支持"
+            )
+        logp, tgt = a(0), a(1)
+        if logp.type.rank < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 nll_loss 输入秩 {logp.type.rank} 小于 2"
+            )
+        if tgt.type.dtype not in (DType.I32, DType.I8):
+            tgt = g.cast(tgt, dtype=DType.I32)
+        idx_shape = list(logp.type.shape)
+        idx_shape[1] = 1
+        idx = g.reshape(tgt, shape=tuple(idx_shape))
+        picked = g.gather(logp, idx, dim=1)
+        out_shape = tuple(d for i, d in enumerate(logp.type.shape) if i != 1)
+        loss = g.neg(g.reshape(picked, shape=out_shape))
+        return _loss_reduction(
+            g, loss, _aten_arg(args, kwargs, 3, "reduction", 1), node, "nll_loss"
+        )
+
+    if target in (
+        "aten.var.dim",
+        "aten.var.correction",
+        "aten.std.dim",
+        "aten.std.correction",
+    ):
+        _reject_unknown_kwargs(node, kwargs, {"dim", "unbiased", "correction", "keepdim"})
+        x = a(0)
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        if target.endswith(".correction"):
+            correction = _aten_arg(args, kwargs, 2, "correction", None)
+            correction = 1.0 if correction is None else float(correction)
+        else:
+            unbiased = _aten_arg(args, kwargs, 2, "unbiased", True)
+            correction = 0.0 if unbiased is not None and not bool(unbiased) else 1.0
+        keepdim = bool(_aten_arg(args, kwargs, 3, "keepdim", False))
+        if dim is None:
+            axes = tuple(range(x.type.rank))
+        else:
+            dims = dim if isinstance(dim, (list, tuple)) else (dim,)
+            axes = tuple(_norm_dim(int(d), x.type.rank) for d in dims)
+        if not axes:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 var/std 没有归约维"
+            )
+        result = _var_std(g, x, axes, correction, keepdim)
+        return g.sqrt(result) if target.startswith("aten.std") else result
 
     if target == "aten.amax.default":
         x = a(0)

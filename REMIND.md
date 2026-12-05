@@ -3991,3 +3991,50 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 - README 计数同步：IR 142、CUDA 承接 140、bf16 55、VJP 87。
 - 全量回归 `4079 tests / OK / 499 skipped`（新增 7 条），ruff 0.17.6
   通过。
+
+### 5.60 前端损失与 var/std 降解（2026-12-05）
+
+**动机**：IR 只保留原子算子，损失与统计是已有算子的组合，不进算子表——
+这样不需要为它们新增设备内核、bf16 名单和 VJP 规则，数值口径也与
+`torch.mean` / `torch.sum` 走同一条归约路径。
+
+**目标名（实测 torch 2.13）**：
+- `aten.mse_loss.default`（reduction 在位置 2）
+- `aten.binary_cross_entropy.default`（reduction 在位置 3）
+- `aten.nll_loss_nd.default` / `aten.nll_loss.default`：输入已经是
+  `aten.log_softmax.int` 的结果，只做 gather + neg
+- `aten.var.dim` / `aten.var.correction` / `aten.std.dim` /
+  `aten.std.correction`
+- `aten.broadcast_tensors.default`：`mse_loss` 前面会插一个，参数是
+  `args[0]` 里的 Tensor[] 列表，不是逐个位置参数
+
+**降级**：
+- `mse_loss`：`(x-t)²` 后接 `_loss_reduction`（0=none / 1=mean / 2=sum）。
+- `binary_cross_entropy`：`-(t·log(x) + (1-t)·log1p(-x))`，与 torch 同样
+  用 `log1p(-x)`，x 接近 1 时不丢精度；带 weight 显式拒绝。
+- `nll_loss`：target 先 cast 到 i32，reshape 在 dim1 插 1，`gather(dim=1)`
+  取出对应类别的 log 概率，再 reshape 去掉 dim1、`neg`、归约。带 weight 或
+  非默认 `ignore_index` 显式拒绝（两者都改变 reduction 的分母）。
+- `var` / `std`：two-pass `sum((x-mean)²)/(n-correction)`。归约维长度必须
+  静态（分母是构图期常量），`n-correction` 不为正时构图期报错；
+  `keepdim=False` 用一次 reshape 去掉归约维，全归约得到 0 维标量。
+  `var.dim` 的 `unbiased` 默认 True → correction=1；`*.correction` 版本
+  直接读 `correction`。
+- `broadcast_tensors`：静态形状按 numpy 规则合并，逐个展开
+  `broadcast_to`；已在目标形状的输入直接复用，不插恒等节点。
+
+**踩坑**：`broadcast_tensors` 的第一版按 `a(i)` 逐位置读参数，实际
+`args[0]` 是 `immutable_list`（Tensor[]），报
+`'immutable_list' object has no attribute 'name'`；改成与 `stack` 相同的
+列表展开方式。
+
+**验证**：
+- `test_mse_loss_reductions`（3 种 reduction，none 校验形状）、
+  `test_binary_cross_entropy_matches`（3 种）、`test_nll_loss_matches`
+  （3 种 + 图里必须是 gather 而不是 nll_loss）、
+  `test_nll_loss_with_weight_is_rejected`、
+  `test_var_std_match_torch`（6 组 dim / keepdim / correction 组合）、
+  `test_var_all_dims_yields_scalar`（0 维输出）、
+  `test_std_correction_nonpositive_is_rejected`。
+- 前端 106 tests 通过（skip 2）。
+- 全量回归 `4086 tests / OK / 499 skipped`，ruff 通过。

@@ -1519,6 +1519,132 @@ class TestTorchExport(unittest.TestCase):
         with self.assertRaises(UnsupportedOperatorError):
             self.import_exported(ep)
 
+    # ------------------------------------------------------------------
+    # 损失函数：mse / binary_cross_entropy / nll
+    # ------------------------------------------------------------------
+
+    def test_mse_loss_reductions(self):
+        """三种 reduction 都要与 eager 一致；none 不改形状。"""
+
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+
+                class M(nn.Module):
+                    def forward(self, x, y):
+                        return F.mse_loss(x, y, reduction=reduction)
+
+                example = (torch.randn(2, 3), torch.randn(2, 3))
+                _, expected, got = self._import_and_run(M().eval(), example)
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+                if reduction == "none":
+                    self.assertEqual(got.shape, (2, 3))
+
+    def test_binary_cross_entropy_matches(self):
+        """BCE 的义务是 ``log1p(-x)`` 形式：x 接近 1 时不丢精度。"""
+
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+
+                class M(nn.Module):
+                    def forward(self, x, y):
+                        return F.binary_cross_entropy(x, y, reduction=reduction)
+
+                probs = torch.rand(4, 5) * 0.998 + 0.001
+                targets = (torch.rand(4, 5) > 0.5).float()
+                _, expected, got = self._import_and_run(M().eval(), (probs, targets))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+
+    def test_nll_loss_matches(self):
+        """nll_loss 的输入是 log_softmax 的结果，降级为 gather + neg。"""
+
+        logits = torch.randn(4, 6)
+        target = torch.tensor([0, 3, 5, 1], dtype=torch.int64)
+
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+
+                class M(nn.Module):
+                    def forward(self, x, t):
+                        return F.nll_loss(F.log_softmax(x, dim=1), t, reduction=reduction)
+
+                imported, expected, got = self._import_and_run(
+                    M().eval(), (logits, target)
+                )
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+                self.assertIn("gather", [n.op.name for n in imported.graph.nodes])
+                self.assertNotIn("nll_loss", [n.op.name for n in imported.graph.nodes])
+
+    def test_nll_loss_with_weight_is_rejected(self):
+        from aetherflow.frontend.torch_export import UnsupportedOperatorError
+
+        class M(nn.Module):
+            def forward(self, x, t, w):
+                return F.nll_loss(F.log_softmax(x, dim=1), t, weight=w)
+
+        ep = torch.export.export(
+            M().eval(),
+            (
+                torch.randn(4, 6),
+                torch.tensor([0, 3, 5, 1], dtype=torch.int64),
+                torch.rand(6),
+            ),
+        )
+        with self.assertRaises(UnsupportedOperatorError):
+            self.import_exported(ep)
+
+    # ------------------------------------------------------------------
+    # 统计：var / std
+    # ------------------------------------------------------------------
+
+    def test_var_std_match_torch(self):
+        """two-pass 方差：分母是 ``n - correction``，keepdim 与 dim 组合逐一验证。"""
+
+        x = torch.randn(2, 5, 4)
+
+        cases = (
+            (torch.var, {"dim": 1}),
+            (torch.var, {"dim": (0, 2), "keepdim": True}),
+            (torch.var, {"dim": 2, "correction": 0}),
+            (torch.std, {"dim": 1}),
+            (torch.std, {"dim": (1, 2), "keepdim": True}),
+            (torch.std, {"dim": 0, "correction": 0}),
+        )
+        for fn, kwargs in cases:
+            with self.subTest(fn=fn.__name__, kwargs=kwargs):
+
+                class M(nn.Module):
+                    def forward(self, v):
+                        return fn(v, **kwargs)
+
+                _, expected, got = self._import_and_run(M().eval(), (x,))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_var_all_dims_yields_scalar(self):
+        """全归约：keepdim=False 时输出 0 维标量，与 torch 一致。"""
+
+        x = torch.randn(3, 4)
+
+        class M(nn.Module):
+            def forward(self, v):
+                return torch.var(v)
+
+        _, expected, got = self._import_and_run(M().eval(), (x,))
+        self.assertEqual(got.shape, ())
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_std_correction_nonpositive_is_rejected(self):
+        """分母必须为正：否则结果是 inf/NaN，应在构图期拒绝。"""
+
+        from aetherflow.frontend.torch_export import UnsupportedOperatorError
+
+        class M(nn.Module):
+            def forward(self, v):
+                return torch.std(v, dim=1, correction=5)
+
+        ep = torch.export.export(M().eval(), (torch.randn(2, 5),))
+        with self.assertRaisesRegex(UnsupportedOperatorError, "correction"):
+            self.import_exported(ep)
+
 
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):
