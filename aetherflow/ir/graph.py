@@ -319,6 +319,8 @@ class Graph:
           复合后恰好是恒等置换；
         - ``slice(x, 整条轴)``（``start=0`` 且 ``stop`` 取到该维长度）；
         - ``broadcast_to(x, x.shape)`` 与只有一个输入的 ``concat([x], axis)``；
+        - ``where(cond, x, x)``（两个分支是同一个值）；
+        - ``repeat_interleave(x, 1, axis)``（每个元素重复一次）；
         - ``reshape(reshape(x, s), x.shape)`` 成对回到原形状（见下）；
         - 与标量常量组成的单位元算术：``x * 1`` / ``x / 1`` / ``x - 0``，
           乘法左右两侧都认（见 ``_cancel_unit``）。
@@ -340,11 +342,24 @@ class Graph:
         if op_name == "concat":
             # 只拼一个输入，输出就是那个输入本身（拼接维求和后不变）。
             return args[0] if len(args) == 1 and out_type == args[0].type else None
+        if op_name == "where":
+            # ``where(cond, x, x)``：条件取哪边都是同一个值。条件与两个分支
+            # 会三方广播，只有输出类型仍与分支完全相等时才成立；条件把结果
+            # 撑大时要保留（那等价于一次 broadcast_to）。
+            if len(args) == 3 and args[1] is args[2] and out_type == args[1].type:
+                return args[1]
+            return None
         if len(args) == 2:
             return Graph._cancel_unit(op_name, args, out_type)
         if len(args) != 1:
             return None
         src = args[0]
+
+        if op_name == "repeat_interleave":
+            # 每个元素重复一次，输出与输入逐位相同（轴只影响重复次数）。
+            if attrs.get("repeats") == 1 and out_type == src.type:
+                return src
+            return None
 
         if op_name in ("cast", "broadcast_to"):
             # 同 dtype 的 cast；broadcast_to 到源形状（不扩维、不变形）。

@@ -526,6 +526,64 @@ class TestShapeAlgebraCancellation(unittest.TestCase):
         out = ReferenceBackend().execute(g, {"a": av, "b": bv})["y"]
         np.testing.assert_array_equal(out, np.concatenate([av, bv], axis=0))
 
+    def test_where_with_identical_branches_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        cond = g.lt(g.input("a", f32[2, 3]), g.input("b", f32[2, 3]))
+        y = g.where(cond, x, x)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        # cond 的计算仍在，但已没有消费者（执行计划会剪掉）。
+        self.assertEqual([n.op.name for n in g.nodes], ["lt"])
+
+    def test_where_whose_condition_broadcasts_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3])
+        cond = g.lt(g.input("a", f32[1, 3]), g.input("b", f32[1, 3]))
+        y = g.where(cond, x, x)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["lt", "where"])
+        xv = np.array([1.0, 2.0, 3.0], np.float32)
+        av = np.array([[0.0, 3.0, 0.0]], np.float32)
+        bv = np.array([[1.0, 1.0, 1.0]], np.float32)
+        out = ReferenceBackend().execute(g, {"x": xv, "a": av, "b": bv})["y"]
+        np.testing.assert_array_equal(out, np.broadcast_to(xv, (1, 3)))
+
+    def test_where_with_different_branches_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        z = g.input("z", f32[2, 3])
+        y = g.where(g.lt(x, z), x, z)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["lt", "where"])
+        xv = np.arange(6, dtype=np.float32).reshape(2, 3)
+        zv = xv[::-1].copy()
+        out = ReferenceBackend().execute(g, {"x": xv, "z": zv})["y"]
+        np.testing.assert_array_equal(out, np.minimum(xv, zv))
+
+    def test_repeat_interleave_once_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        y = g.repeat_interleave(x, repeats=1, axis=1)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_repeat_interleave_twice_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        y = g.repeat_interleave(x, repeats=2, axis=0)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["repeat_interleave"])
+        xv = np.arange(6, dtype=np.float32).reshape(2, 3)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, np.repeat(xv, 2, axis=0))
+
 
 class TestExecutorPlanCache(unittest.TestCase):
     """执行计划按图缓存，图结构变了必须失效（5.72）。"""

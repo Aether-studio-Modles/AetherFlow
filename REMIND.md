@@ -2554,3 +2554,36 @@ conv 输出，被消掉后两段卷积连通成一段，中间少了一对边界
   （`TestHipDeviceStateTraining::test_sgd_trajectory_matches_host`、
   `TestHipReduceTuning::test_reduce_block_override_reaches_launch`）；
   stash 回退到 64121c3 后同样失败，属既有环境问题。
+
+## 5.26 `where(cond, x, x)` 与 `repeat_interleave(x, 1)` 在构图期抵消
+
+**问题**：`where(cond, x, x)` 两个分支是同一个值，条件取哪边结果都一样；
+`repeat_interleave(x, 1, axis)` 每个元素只重复一次。两者在模板/自动微分里都
+会自然出现，但设备端各占一次真实内核：`where` 要读条件与两个分支、写输出
+（4 路 `n` 元素访存），`repeat_interleave` 是一次物料化拷贝。
+
+**做法**：并入 `_cancel_identity`：
+
+- `where`（三输入分支）：`args[1] is args[2]` 且 `out_type == args[1].type`
+  时返回该分支。条件与分支是**三方广播**，条件把结果撑大时
+  （如 `cond: (1,3)`、分支 `(3,)`）输出类型与分支不同，此时不抵消——那等价
+  于一次 `broadcast_to`，归 5.23 的规则管；
+- `repeat_interleave`：`repeats == 1` 且 `out_type == src.type` 时返回输入。
+  轴只影响重复次数，取哪条轴结果都一样。
+
+语义上都是逐位恒等（不做类型转换、不做数值运算），与 5.21 ~ 5.24 的视图类
+抵消同一口径。
+
+**单测**（`test_ir.py::TestShapeAlgebraCancellation`，新增 5 个）：同分支
+`where` 抵消且只剩无消费者的 `cond` 计算、条件广播撑大输出时保留且数值对
+参考、不同分支保留且数值等于 `minimum`、`repeat_interleave(1)` 抵消、重复 2
+次保留且数值对参考。
+
+**收益**（本机 HIP / gfx1102，同进程交错、40 轮取中位数，`(16,256,256) f32`，
+`execute_device` 含 3 个输入共 192 MB 的 H2D）：`lt -> where(cond, x, x)` 两个
+节点降到 0 个，11.3681 ms -> 9.4693 ms，省 1.899 ms，即 `lt` 与 `where` 两次
+逐元素内核。`repeat_interleave(1)` 没有单独计时；从实现看它是逐元素读写一遍
+的物料化拷贝，量级同 5.23 的单次 64 MB 拷贝（约 0.5 ms）。
+
+**回归**：本机 HIP 全量 `3300 passed / 475 skipped / 504 subtests`，0 失败
+（比 5.25 多 5 个）。
