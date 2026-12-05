@@ -335,6 +335,9 @@ def search(
     ``staged`` 为真时改用两阶段搜索（``tune_staged``）：先扫一个键、再在赢家
     下扫剩下的键，最后做一次"默认 vs 组合"的两候选对照。它把 conv2d 的 45
     个候选拆成 4 + 11 + 2，单轮跨度从 2.2～2.5 秒降到 0.6 秒以内（5.144）。
+    空间里有 ``impl`` 时（conv2d，5.41）第一阶段固定先扫它：实现决定走哪条
+    内核，``tile_w`` / ``roc`` / ``cb`` 只对分块核有意义，顺序反了等于在给
+    用不上的旋钮计时。
     ``repeats`` > 1 时改用跨采集复现（``tune_replicated``）：同一空间独立采
     ``repeats`` 次，只有每次都判更快的候选才替换默认；与 ``staged`` 互斥
     （两阶段的候选集可能每次不同，无法逐候选对齐，5.146）。
@@ -410,8 +413,13 @@ def search(
                     min_same_sign=min_same_sign,
                 )
             elif paired and staged:
+                # conv2d 的空间里有 impl：它决定走哪条内核，而 tile_w/roc/cb
+                # 只对分块核有意义。必须先把实现定下来，再在赢家下调线程铺法；
+                # 否则"候选值最少"的默认挑法可能先扫一个对当前实现无效的旋钮。
+                first = ("impl",) if "impl" in space.names() else None
                 result = tune_staged(
                     space, measure_config, op=f"{case.name}:{case.op}",
+                    first=first,
                     rounds=rounds, noise_floor=noise_floor, order=order,
                     warmup_rounds=warmup_rounds,
                     max_round_seconds=max_round_seconds,
@@ -454,6 +462,31 @@ def search(
     return store
 
 
+#: 实现类旋钮（conv2d 的 ``impl``）的验收口径。im2col / implicit / winograd /
+#: 分组走的是不同的累加顺序，同一个卷积在这几条路径上最后几位必然不同——
+#: 逐位对拍会把"实现正确但舍入不同"报成 bug。这里按 f32 的量级留出舍入
+#: 余量；走错实现或算错卷积的偏差是 O(1)，仍然会被抓住。
+CONV_IMPL_RTOL = 1e-3
+CONV_IMPL_ATOL = 1e-4
+
+
+def _mismatch(case, config, expected, actual) -> Optional[str]:
+    """应用 ``config`` 后与默认结果是否一致；一致返回 ``None``。"""
+    left = np.asarray(expected)
+    right = np.asarray(actual)
+    if left.shape != right.shape:
+        return (
+            f"{case.name}（{case.op}）：应用 {dict(config)} 后形状从 "
+            f"{left.shape} 变成 {right.shape}"
+        )
+    if case.op == "conv2d" and "impl" in config:
+        if np.allclose(left, right, rtol=CONV_IMPL_RTOL, atol=CONV_IMPL_ATOL):
+            return None
+    elif np.array_equal(left, right):
+        return None
+    return f"{case.name}（{case.op}）：应用 {dict(config)} 后与默认结果不一致"
+
+
 def apply_and_verify(
     backend,
     store: ConfigStore,
@@ -464,7 +497,9 @@ def apply_and_verify(
     """应用库里命中的配置，并用默认配置对拍数值。
 
     返回 ``(命中数, 问题列表)``。未命中的用例不算问题——配置库本来就可能
-    只覆盖部分形状；但如果命中后数值不一致，那是必须修的问题。
+    只覆盖部分形状；但如果命中后数值不一致，那是必须修的问题。含 ``impl``
+    的 conv2d 配置按容差对拍（``_mismatch``）：换了实现就有舍入差，逐位比
+    一定会误报。
     """
     _require_tunable(backend)
     device = _device_name(backend)
@@ -488,10 +523,9 @@ def apply_and_verify(
         finally:
             backend.clear_tuning(case.op)
 
-        if not np.array_equal(np.asarray(expected), np.asarray(actual)):
-            problems.append(
-                f"{case.name}（{case.op}）：应用 {dict(record.config)} 后与默认结果不一致"
-            )
+        problem = _mismatch(case, record.config, expected, actual)
+        if problem is not None:
+            problems.append(problem)
         if progress is not None:
             progress(case, record, default_ms, tuned_ms)
 

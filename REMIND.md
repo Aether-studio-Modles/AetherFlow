@@ -3222,5 +3222,54 @@ vec=...)`，conv2d 用的是 `conv2d_signature(...)`。两边**不同源**，离
 外部脚本依赖会在导入期直接失败，比静默 miss 更早暴露；配置库仍不参与
 编译流水线。
 
+## 5.41 conv2d 的实现选择进离线调优空间，验收口径按实现区分
+
+**问题**：5.37 让 conv2d 的 `impl` 能通过配置库在执行期命中，5.39 把
+matmul 的展开方式放进离线空间，但 conv2d 的 `impl` 一直留在空间外——
+离线搜索只能调线程铺法（`tile_w` / `roc` / `cb`），改不了"走哪条内核"。
+5.40 的"明确没做"写明了原因：不同实现（im2col 的 GEMM、implicit、
+Winograd 的变换域）累加顺序不同，`apply_and_verify` 的逐位对拍必然误报。
+
+**做法**：
+
+- `device_backend`：
+  - 构造时记 `_conv_impl_base`；`clear_tuning("conv2d")` 与全局清理都回到
+    这个基线（构造时指定 `winograd` 的人，撤掉一轮覆盖后不该被改回
+    `auto`），与 matmul 的 `_matmul_mode_base` 同口径。
+  - `tuning_space("conv2d")` 从三键变四键：`impl` 的首候选是当前实现，其余
+    来自后端自己的 `CONV_IMPLS`（CUDA 八条，多出 `cudnn` / `winograd_fused` /
+    `grouped`；HIP 五条，多出 `grouped`）。
+  - `set_tuning("conv2d", {"impl": ...})`：字符串且必须在 `CONV_IMPLS` 里，
+    `auto` 合法（撤掉实现覆盖）；它与三个旋钮一起**先整份校验再落库**，
+    `{"impl": "tiled", "tile_w": 0}` 不会留下半应用的实现。
+  - `tuning_config()` 里 `impl` 与构造基线不同才出现——它没有 `None` 语义，
+    不能用"非 None 才出现"的规则。
+- `benchmarks/tune.py`：
+  - 新增 `_mismatch`：含 `impl` 的 conv2d 记录用
+    `np.allclose(rtol=1e-3, atol=1e-4)`，其余仍 `array_equal`；形状变化先抓。
+    口径依据：换内核只改变舍入（f32 下约 1e-6 量级），走错实现或算错卷积
+    的偏差是 O(1) 量级，1e-3 的相对余量不该放过后者。
+  - `staged` 搜索对有 `impl` 的空间传 `first=("impl",)`：实现决定走哪条内核，
+    而 `tile_w` / `roc` / `cb` 只对分块核有意义；默认"候选最少"的挑法可能
+    先扫一个对当前实现无效的旋钮。
+- `tests/test_cuda_backend.py` 的 conv 空间断言同步为四键。
+
+**验证**：
+
+- `TestConvImplTuning` 10 条：首候选跟随构造实现、`set_tuning` 生效并进
+  快照、显式实现优先于库（`lookup == 0`）、`clear_tuning` 回构造基线、
+  `auto` 是"覆盖成自动"而不是撤回基线、坏值 / 半应用 / 未知键 / 空配置
+  全部拒绝。
+- `TestTuneVerification` 4 条：逐位相同通过；5e-5 的相对偏差只在含 `impl`
+  时放过，`tile_w` 与非卷积 op 仍逐位；1% 的偏差与形状变化都能抓住。
+- `tests/test_schedule_policy.py` 单文件 `77 tests OK`；全量回归
+  `3970 tests / OK / 491 skipped`；ruff 通过。
+- 本地无 GPU，未跑真机 impl 搜索；本轮不动任何内核，只动空间与验收口径，
+  `winograd` / `cudnn` 的实际最优留到下次真机调优复测。
+
+**明确没做**：不同实现之间仍是"容差等价"而不是逐位等价；`apply_and_verify`
+不检查性能回退（那是搜索的职责，验收只看结果对不对）；配置库仍不参与编译
+流水线；真机上的 impl 搜索未复跑。
+
 
 

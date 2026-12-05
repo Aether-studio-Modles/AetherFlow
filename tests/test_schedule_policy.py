@@ -11,6 +11,8 @@
 import json
 import unittest
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from aetherflow.backends.device_backend import DeviceBackend
@@ -21,7 +23,7 @@ from aetherflow.tuning.signature import (
     conv2d_signature,
     matmul_signature,
 )
-from benchmarks.tune import TUNE_CASES
+from benchmarks.tune import TUNE_CASES, _mismatch
 
 
 class _FakeDevice:
@@ -71,6 +73,8 @@ def _bare_backend(store=None, *, block=None, name="cuda"):
     backend._conv_tile = None
     backend._conv_roc = None
     backend._conv_cb = None
+    backend.conv_impl = "auto"
+    backend._conv_impl_base = "auto"
     backend._config_epoch = 0
     backend._graph_plans = {}
     backend._graph_failures = {}
@@ -456,6 +460,112 @@ class TestConvImplFromStore(unittest.TestCase):
         self.assertEqual(self._resolve(backend, groups=2), "im2col")
 
 
+class TestConvImplTuning(unittest.TestCase):
+    """conv2d 的 ``impl`` 进调优空间（5.41）。
+
+    它和分块核三个旋钮放在同一个空间里，但语义不同：``impl`` 回到
+    ``"auto"`` 而不是 ``None``，且 ``clear_tuning`` 要回到构造参数基线——
+    构造时指定了实现的人，撤掉一轮覆盖后不该被改回自动。
+    """
+
+    SHAPE = (2, 3, 8, 8)
+    WEIGHT = (4, 3, 3, 3)
+
+    def _backend(self, impl="auto"):
+        backend = _bare_backend()
+        backend.conv_impl = impl
+        backend._conv_impl_base = impl
+        return backend
+
+    def test_space_puts_current_impl_first(self):
+        backend = self._backend()
+        space = backend.tuning_space("conv2d")
+        self.assertEqual(space.names()[0], "impl")
+        values = space.values("impl")
+        self.assertEqual(values[0], "auto")
+        self.assertEqual(set(values), set(backend.CONV_IMPLS))
+
+    def test_space_follows_constructed_impl(self):
+        backend = self._backend("winograd")
+        self.assertEqual(backend.tuning_space("conv2d").values("impl")[0], "winograd")
+
+    def test_set_tuning_changes_impl_and_snapshot(self):
+        backend = self._backend()
+        backend.set_tuning("conv2d", {"impl": "tiled"})
+        self.assertEqual(backend.conv_impl, "tiled")
+        self.assertEqual(backend.tuning_config(), {"conv2d": {"impl": "tiled"}})
+
+    def test_set_tuning_impl_wins_over_store(self):
+        store = ConfigStore()
+        store.put(
+            _record(
+                "conv2d",
+                conv2d_signature(self.SHAPE, self.WEIGHT, dtype="float32"),
+                {"impl": "im2col"},
+            )
+        )
+        backend = _bare_backend(store)
+        backend.set_tuning("conv2d", {"impl": "tiled"})
+        resolved = backend._resolve_conv_impl(
+            self.SHAPE,
+            self.WEIGHT,
+            stride=(1, 1),
+            padding=(0, 0),
+            dilation=(1, 1),
+            groups=1,
+            dtype="float32",
+            layout="nchw",
+        )
+        self.assertEqual(resolved, "tiled")
+        self.assertEqual(backend.schedule_policy().stats()["lookup"], 0)
+
+    def test_clear_returns_to_constructed_impl(self):
+        backend = self._backend("winograd")
+        backend.set_tuning("conv2d", {"impl": "tiled", "tile_w": 32})
+        self.assertEqual(
+            backend.tuning_config(),
+            {"conv2d": {"impl": "tiled", "tile_w": 32}},
+        )
+        backend.clear_tuning("conv2d")
+        self.assertEqual(backend.conv_impl, "winograd")
+        self.assertIsNone(backend._conv_tile)
+        self.assertEqual(backend.tuning_config(), {})
+
+    def test_auto_means_drop_the_override_not_the_baseline(self):
+        backend = self._backend("winograd")
+        backend.set_tuning("conv2d", {"impl": "auto"})
+        # 显式压成 auto：快照里要看得见；clear 之后才回构造基线
+        self.assertEqual(backend.tuning_config(), {"conv2d": {"impl": "auto"}})
+        backend.clear_tuning("conv2d")
+        self.assertEqual(backend.conv_impl, "winograd")
+        self.assertEqual(backend.tuning_config(), {})
+
+    def test_bad_impl_is_rejected(self):
+        backend = self._backend()
+        for value in ("bogus", None, 128, True, 1.5):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    backend.set_tuning("conv2d", {"impl": value})
+        self.assertEqual(backend.conv_impl, "auto")
+
+    def test_half_valid_config_is_not_applied(self):
+        backend = self._backend()
+        with self.assertRaises(ValueError):
+            backend.set_tuning("conv2d", {"impl": "tiled", "tile_w": 0})
+        self.assertEqual(backend.conv_impl, "auto")
+        self.assertIsNone(backend._conv_tile)
+
+    def test_unknown_key_still_rejected(self):
+        backend = self._backend()
+        with self.assertRaises(ValueError):
+            backend.set_tuning("conv2d", {"impl": "tiled", "nope": 1})
+
+    def test_empty_config_is_rejected(self):
+        backend = self._backend()
+        with self.assertRaises(ValueError):
+            backend.set_tuning("conv2d", {})
+
+
 class TestMatmulModeFromStore(unittest.TestCase):
     """matmul 的批量维展开方式也能由配置库覆盖（5.38）。
 
@@ -602,6 +712,56 @@ class TestMatmulTuningKnob(unittest.TestCase):
             "loop",
         )
         self.assertEqual(backend.schedule_policy().stats()["hit"], 1)
+
+
+class TestTuneVerification(unittest.TestCase):
+    """实现类旋钮的验收口径（5.41）：换实现只放过舍入差。
+
+    逐位对拍适用于"同一个内核换线程铺法"——``tile_w`` 不改变累加顺序。
+    ``impl`` 换的是内核本身（im2col 的 GEMM vs implicit vs Winograd 的
+    变换域），最后几位必然不同；这里钉住"舍入差放过、走错实现不放"。
+    """
+
+    @staticmethod
+    def _case(op):
+        return SimpleNamespace(name="case", op=op)
+
+    def test_identical_results_pass_for_any_config(self):
+        expected = np.arange(12, dtype=np.float32).reshape(3, 4)
+        self.assertIsNone(
+            _mismatch(self._case("add"), {"block": 128}, expected, expected.copy())
+        )
+        self.assertIsNone(
+            _mismatch(
+                self._case("conv2d"), {"impl": "winograd"}, expected, expected.copy()
+            )
+        )
+
+    def test_rounding_difference_only_allowed_for_impl(self):
+        expected = np.ones((4, 4), dtype=np.float32)
+        rounded = expected * np.float32(1.0 + 5e-5)
+        self.assertIsNone(
+            _mismatch(self._case("conv2d"), {"impl": "winograd"}, expected, rounded)
+        )
+        # 同一份偏差：分块旋钮仍逐位对拍，非卷积 op 也不吃这条容差
+        self.assertIsNotNone(
+            _mismatch(self._case("conv2d"), {"tile_w": 32}, expected, rounded)
+        )
+        self.assertIsNotNone(
+            _mismatch(self._case("add"), {"block": 128}, expected, rounded)
+        )
+
+    def test_wrong_implementation_is_caught(self):
+        expected = np.ones((4, 4), dtype=np.float32)
+        actual = expected * np.float32(1.01)
+        problem = _mismatch(self._case("conv2d"), {"impl": "winograd"}, expected, actual)
+        self.assertIn("winograd", problem)
+
+    def test_shape_change_is_caught(self):
+        expected = np.ones((4, 4), dtype=np.float32)
+        actual = np.ones((4, 5), dtype=np.float32)
+        problem = _mismatch(self._case("conv2d"), {"impl": "tiled"}, expected, actual)
+        self.assertIn("形状", problem)
 
 
 class TestTuneCaseSignatures(unittest.TestCase):

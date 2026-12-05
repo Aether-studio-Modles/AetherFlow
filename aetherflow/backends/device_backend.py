@@ -239,6 +239,9 @@ class DeviceBackend(
         self.block = block
         self.max_blocks = max_blocks
         self.conv_impl = conv_impl
+        # 构造参数是基线，``set_tuning("conv2d", {"impl": ...})`` 只覆盖它；
+        # ``clear_tuning`` 撤回到基线而不是硬编码回 ``auto``（与 matmul 同口径）。
+        self._conv_impl_base = conv_impl
         self.sparse_impl = sparse_impl
         # 批量维展开方式。``auto`` 与 5.38 之前逐位一致；另外两个值是显式
         # 对照实验用的，优先级见 ``_resolve_matmul_mode``。
@@ -1015,11 +1018,14 @@ class DeviceBackend(
     def tunable_ops(self) -> FrozenSet[str]:
         """哪些算子有可调参数。
 
-        两类旋钮：``block``（逐元素类与归约类共用同一个参数名），以及 conv2d
-        分块核的线程铺法、matmul 的批量维展开方式。归约类的 shared 暂存区是
-        固定大小（``REDUCE_SCRATCH``），不随 block 变化，因此与逐元素类一起
-        开放；两者的差别只在默认值怎么来——逐元素按元素数自动选，归约按列数
-        取 2 的幂。这个集合只回答"有没有旋钮"，具体参数用 ``tuning_space``。
+        三类旋钮：``block``（逐元素类与归约类共用同一个参数名），conv2d
+        分块核的线程铺法，以及 matmul 的批量维展开方式。conv2d 同时还开放
+        实现选择（``impl``）：im2col / tiled / implicit / winograd 的取舍属于
+        同一张"这个形状该怎么算"的表，只有放在同一个空间里才能一起测。
+        归约类的 shared 暂存区是固定大小（``REDUCE_SCRATCH``），不随 block
+        变化，因此与逐元素类一起开放；两者的差别只在默认值怎么来——逐元素按
+        元素数自动选，归约按列数取 2 的幂。这个集合只回答"有没有旋钮"，
+        具体参数用 ``tuning_space``。
         """
         return _ALL_TUNABLE_OPS
 
@@ -1031,10 +1037,17 @@ class DeviceBackend(
         都和后端此刻真正在跑的东西一致。若把固定候选表的第一项当默认，
         在一个自动选 block 的后端上就会推荐 128，凭空制造一个"默认值"。
 
-        conv2d 的空间是三个参数，且每个的首候选都可能是 ``None``：分块核的
-        ``tile_w`` / ``roc`` / ``cb`` 的默认值都随形状变化（W 小于 tile 时会被
-        截断、``toc`` 随 OC 与核面积变化），而调优空间不知道形状，所以"自动"
-        本身必须是一个候选。
+        conv2d 的空间是四个参数：``impl`` 与分块核的 ``tile_w`` / ``roc`` /
+        ``cb``。``impl`` 的首候选是当前生效的实现（构造参数或上一轮
+        ``set_tuning`` 的结果），其余候选来自后端自己的 ``CONV_IMPLS``——
+        CUDA 多出 ``cudnn`` / ``winograd_fused``，HIP 多出 ``grouped``。
+        分块核三个旋钮的首候选都可能是 ``None``：它们的默认值随形状变化
+        （W 小于 tile 时会被截断、``toc`` 随 OC 与核面积变化），而调优空间
+        不知道形状，所以"自动"本身必须是一个候选。
+
+        ``impl`` 决定"走哪条内核"，``tile_w`` / ``roc`` / ``cb`` 只对分块核
+        有意义；搜索器因此应先用 ``tune_staged(first=("impl",))`` 把它单独
+        扫一段，再在赢家实现下调线程铺法（见 ``benchmarks.tune.search``）。
 
         逐元素类的 ``block`` 同理：默认（``block=None``）是按规模自动选，
         一个形状一个值，钉不成常数，因此首候选也是 ``None``。归约类共用同一个
@@ -1048,7 +1061,10 @@ class DeviceBackend(
         与另外两个显式方式并列，而不是像 ``block=None`` 那样表示"撤掉覆盖"。
         """
         if op == _CONV_TILE_OP:
-            options: Dict[str, Tuple[Any, ...]] = {}
+            options: Dict[str, Tuple[Any, ...]] = {
+                "impl": (self.conv_impl,)
+                + tuple(v for v in self.CONV_IMPLS if v != self.conv_impl)
+            }
             for name, (field, candidates) in _CONV_KNOBS.items():
                 current = getattr(self, field)
                 options[name] = (current,) + tuple(v for v in candidates if v != current)
@@ -1067,7 +1083,8 @@ class DeviceBackend(
 
         ``block=None`` 表示"回到自动"：它不是一个能存下来的覆盖，而是把该
         算子的覆盖撤掉——因此 ``tuning_config()`` 里不会出现这一项。matmul 的
-        ``mode`` 没有这个歧义：``"auto"`` 本身就是自动，直接写回基线。
+        ``mode`` 与 conv2d 的 ``impl`` 没有这个歧义：``"auto"`` 本身就是自动，
+        直接写回基线。
         """
         if op == _CONV_TILE_OP:
             self._set_conv_tuning(config)
@@ -1095,30 +1112,45 @@ class DeviceBackend(
         self._invalidate_plans()
 
     def _set_conv_tuning(self, config: Mapping[str, Any]) -> None:
-        """conv2d 的覆盖：``tile_w`` / ``roc`` / ``cb``，各自为正整数或 ``None``。
+        """conv2d 的覆盖：``impl`` 与 ``tile_w`` / ``roc`` / ``cb``。
 
-        三个旋钮可以只给其中任意一部分；``None`` 表示撤掉该项覆盖、回到计划层
-        的按形状推导。这里只做"值本身合法"的判断——``tile_w * block_y`` 是否超
-        block 上限、``roc`` 能否整除 OC tile、``cb`` 能否放进 shared 预算，都
-        取决于具体卷积的形状，由 ``plan.plan_conv_tiled`` 在 launch 前判定。
+        ``impl`` 是字符串，必须在后端自己的 ``CONV_IMPLS`` 里；``auto`` 合法，
+        它表示撤掉实现覆盖、回到按形状自动选。其余三个各自为正整数或
+        ``None``，可以只给其中任意一部分；``None`` 表示撤掉该项覆盖、回到
+        计划层的按形状推导。这里只做"值本身合法"的判断——``tile_w * block_y``
+        是否超 block 上限、``roc`` 能否整除 OC tile、``cb`` 能否放进 shared
+        预算、某个实现能否接住这个形状，都取决于具体卷积，由
+        ``plan.plan_conv_*`` 或派发处判定。
         """
-        unknown = sorted(set(config) - set(_CONV_KNOBS))
+        unknown = sorted(set(config) - (set(_CONV_KNOBS) | {"impl"}))
         if unknown:
             raise ValueError(
                 f"conv2d 不认识调优参数 {unknown}；"
-                f"它只接受 {sorted(_CONV_KNOBS)}（收到 {dict(config)}）"
+                f"它只接受 impl 与 {sorted(_CONV_KNOBS)}（收到 {dict(config)}）"
             )
         if not config:
-            raise ValueError(f"conv2d 的配置至少要有一个参数：{sorted(_CONV_KNOBS)}")
+            raise ValueError(
+                f"conv2d 的配置至少要有一个参数：{['impl'] + sorted(_CONV_KNOBS)}"
+            )
         # 先整份校验再落库：中间某个值非法时，不能留下半应用的配置。
+        if "impl" in config:
+            impl = config["impl"]
+            if not isinstance(impl, str) or impl not in self.CONV_IMPLS:
+                raise ValueError(f"impl 必须是 {self.CONV_IMPLS} 之一，收到 {impl!r}")
         for name, value in config.items():
+            if name == "impl":
+                continue
             if value is not None and (
                 isinstance(value, bool) or not isinstance(value, int) or value < 1
             ):
                 raise ValueError(f"{name} 必须是正整数或 None，收到 {value!r}")
+        if "impl" in config:
+            self.conv_impl = config["impl"]
         for name, value in config.items():
+            if name == "impl":
+                continue
             setattr(self, _CONV_KNOBS[name][0], value)
-        # 三个旋钮同样决定 launch 铺法：已捕获的计划不能留着
+        # 实现与三个旋钮同样决定 launch 铺法：已捕获的计划不能留着
         self._invalidate_plans()
 
     def _set_matmul_tuning(self, config: Mapping[str, Any]) -> None:
@@ -1145,22 +1177,26 @@ class DeviceBackend(
         self._invalidate_plans()
 
     def clear_tuning(self, op: Optional[str] = None) -> None:
-        """清掉一条或全部覆盖；之后回到 ``self.block`` 或按规模的自动选择。
+        """清掉一条或全部覆盖；之后回到构造参数基线或按形状的自动选择。
 
-        matmul 清的是 ``set_tuning`` 改过的 ``mode``，回到构造参数的基线；
-        ``set_tuning`` 收到 ``block=None`` 时走的就是这里：自动不是一个能存下来的
-        覆盖，撤掉覆盖才是它的准确表示。
+        conv2d 清的是 ``impl`` 与三个分块旋钮：``impl`` 回到构造参数
+        ``conv_impl``（不是硬编码回 ``auto``），其余三项回到 ``None``。
+        matmul 清的是 ``mode``，同样回到构造参数的基线。``set_tuning`` 收到
+        ``block=None`` 时走的就是这里：自动不是一个能存下来的覆盖，撤掉覆盖
+        才是它的准确表示。
         """
         if op is None:
             self._blocks.clear()
             for field, _ in _CONV_KNOBS.values():
                 setattr(self, field, None)
+            self.conv_impl = getattr(self, "_conv_impl_base", "auto")
             self.matmul_mode = getattr(self, "_matmul_mode_base", "auto")
             self._invalidate_plans()
             return
         if op == _CONV_TILE_OP:
             for field, _ in _CONV_KNOBS.values():
                 setattr(self, field, None)
+            self.conv_impl = getattr(self, "_conv_impl_base", "auto")
             self._invalidate_plans()
             return
         if op == _MATMUL_OP:
@@ -1181,6 +1217,10 @@ class DeviceBackend(
             op: {"block": block} for op, block in self._blocks.items()
         }
         conv: Dict[str, Any] = {}
+        # ``impl`` 的基线是构造参数，只有被 ``set_tuning`` 改过才算"当前覆盖"；
+        # 它没有 None 语义，所以不能用下面"非 None 才出现"的规则。
+        if self.conv_impl != getattr(self, "_conv_impl_base", "auto"):
+            conv["impl"] = self.conv_impl
         for name, (field, _) in _CONV_KNOBS.items():
             value = getattr(self, field)
             # None 不是"能存下来的覆盖"，而是"回到自动"，因此不出现在快照里。
@@ -1200,8 +1240,9 @@ class DeviceBackend(
         → 配置库 → 按规模自动。前两者是人当场下的指令，库是过去测出来的
         建议，自动是没人说话时的兜底——库排在自动前面，但不越过人。
 
-        conv2d 只在三个旋钮都为 ``None`` 时查库：手动调过其中任意一项，
-        说明调用方正在做 A/B，此时混入库里的值会让"这次改了什么"说不清。
+        conv2d 只在四个参数都为"未覆盖"时查库（``impl`` 是 ``auto`` 且三个
+        旋钮都为 ``None``）：手动调过其中任意一项，说明调用方正在做 A/B，
+        此时混入库里的值会让"这次改了什么"说不清。
         matmul 同一口径：显式 ``matmul_mode`` 时不再查库。
 
         本方法只换策略对象并作废派生缓存，不校验库里的几何约束——那些要在

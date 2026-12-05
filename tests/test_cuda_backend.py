@@ -5513,13 +5513,14 @@ class TestCudaTuning(unittest.TestCase):
         self.assertEqual(self.backend.tuning_config(), {})
 
     def test_conv_tuning_space_and_validation(self):
-        """conv2d 的旋钮是分块核的三个参数，不是 block；非法值明确拒绝。"""
+        """conv2d 的旋钮是实现选择 + 分块核三个参数，不是 block；非法值明确拒绝。"""
         self.assertIn("conv2d", self.backend.tunable_ops())
         space = self.backend.tuning_space("conv2d")
-        self.assertEqual(space.names(), ("tile_w", "roc", "cb"))
-        # 无覆盖时首候选是"自动"：默认值随形状变，不能钉成某个常数
+        self.assertEqual(space.names(), ("impl", "tile_w", "roc", "cb"))
+        # 无覆盖时 impl 取后端当前实现（auto），三个分块旋钮的首候选是"自动"
         self.assertEqual(
-            space.default(), {"tile_w": None, "roc": None, "cb": None}
+            space.default(),
+            {"impl": "auto", "tile_w": None, "roc": None, "cb": None},
         )
         with self.assertRaises(ValueError):
             self.backend.set_tuning("conv2d", {"block": 256})
@@ -5536,7 +5537,7 @@ class TestCudaTuning(unittest.TestCase):
             )
             self.assertEqual(
                 self.backend.tuning_space("conv2d").default(),
-                {"tile_w": 16, "roc": None, "cb": None},
+                {"impl": "auto", "tile_w": 16, "roc": None, "cb": None},
             )
             self.backend.set_tuning("conv2d", {"roc": 2, "cb": 4})
             self.assertEqual(
@@ -5553,7 +5554,7 @@ class TestCudaTuning(unittest.TestCase):
             self.backend.clear_tuning("conv2d")
         self.assertEqual(
             self.backend.tuning_space("conv2d").default(),
-            {"tile_w": None, "roc": None, "cb": None},
+            {"impl": "auto", "tile_w": None, "roc": None, "cb": None},
         )
 
     def test_dropout_mask_is_block_independent(self):
