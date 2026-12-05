@@ -4433,5 +4433,48 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 `y=inf` 时与 torch 不等价（torch 返回 x，组合式返回 nan），需要新增 IR 原子算子
 （ops / vjp / device 内核 / conformance 一整套），留到后续批次。
 
+## 5.70 前端降解：flip / argmin / amin / logsumexp / dist / 对数家族 / cross_entropy
+
+**背景**：IR 里早就有 `log1p` / `log2` / `log10` / `argmin` / `logsumexp` / `atan2` /
+`flip` 的原子算子与设备端内核，但前端映射表一直没接。本批只补前端，不碰内核。
+
+**新增分支**（`frontend/torch_export.py`）：
+- 一元族加入 `aten.log1p.default` / `aten.log2.default` / `aten.log10.default`，
+  并**删掉原来的 `log(1+x)` 组合**：小量上组合会丢相对精度，IR 有原生内核就走原生。
+- `aten.sgn.default` → `g.sign`（IR 只有实数）。
+- `aten.atan2.default`：`atan2(input, other)` 的 input 是 y，与 IR 顺序一致。
+- `aten.isneginf` / `aten.isposinf` → `eq(x, ±inf)`，非浮点输入拒绝（返回 bool）。
+- `aten.flip`：IR 只翻单轴，dims 列表逐轴应用；重复轴翻两次等价于不翻。
+- `aten.argmin`：dim=None 时按静态元素数摊平再取 axis=0（与 argmax 同构）。
+- `aten.amin`：IR 没有 reduce_min，用 `-max(-x)`；`np.max` 与 `torch.amin`
+  在 NaN 上都透传，取负不改变这一点。
+- `aten.logsumexp`：IR 只承接单轴，多轴显式拒绝。
+- `aten.dist`：两输入必须同形状（torch 本身也不广播），对差的全体元素取 p 范数。
+- `aten.cross_entropy_loss`：见下。
+
+**cross_entropy 的布局差异（易错）**：
+torch 的 `cross_entropy` 把类别维放在 **dim=1**（`(N, C, d1, ...)`），而 IR 的
+`cross_entropy` 原子算子放在**最后一维**（`(..., V)`，target 是 `logits.shape[:-1]`）。
+rank>2 时必须先 `transpose(perm=(0, 2, 3, ..., 1))` 再调用，否则 IR 会在
+infer 阶段报 target 形状不符。rank<=2 时两种布局重合，不用置换。
+另外：带 `weight`、`label_smoothing != 0`、非默认 `ignore_index` 一律显式拒绝；
+默认 `ignore_index=-100` 时 IR 不跳过该标签，数据里真出现 -100 会在执行器入口
+按越界报错（显式失败，不静默给出与 torch 不同的值）。
+
+**测试**（`tests/test_frontend.py`，1 条 22 个 case）：
+`test_flip_reduce_and_cross_entropy_match_torch` 覆盖 flip 多轴/负轴、argmin 三种形态、
+amin 两种、logsumexp、dist p1/p2、atan2、log1p（1e-6 量级）、log2/log10、sgn、
+isneginf/isposinf（含 ±inf 与 0）、cross_entropy 的 mean/sum/none 与 3D 输入。
+
+**踩坑**：cross_entropy 的 ND 用例一开始写成 `(2, 6, 5)` + `(2, 6)`，被 torch 解释成
+`(N=2, C=6, d=5)`，target 应为 `(2, 5)`；改成 `(2, 5, 6)` + `(2, 6)` 才对上。
+
+**验证**：定向 1 条通过；全量 `4116 tests / OK / 499 skipped`；ruff 通过。
+
+**剩余候选**（都需要新原语或有数据依赖，先不碰）：`fmod`（新原子算子）、
+`median` / `cummax` / `cummin`（NaN 与逐步扫描语义）、`copysign`（-0 符号位）、
+`scatter` / `index_add`（散射类新原语）、`embedding_bag`。
+
+
 
 

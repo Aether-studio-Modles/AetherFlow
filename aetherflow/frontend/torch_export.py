@@ -1634,8 +1634,28 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
     if target in ("aten.tanh.default", "aten.exp.default", "aten.log.default",
                   "aten.neg.default", "aten.neg_.default", "aten.sqrt.default",
                   "aten.erf.default", "aten.sign.default", "aten.round.default",
-                  "aten.floor.default", "aten.ceil.default"):
+                  "aten.floor.default", "aten.ceil.default",
+                  "aten.log1p.default", "aten.log2.default", "aten.log10.default"):
         return g.add_node(target.split(".")[1].rstrip("_"), [a(0)])
+
+    if target == "aten.sgn.default":
+        # IR 只有实数；实数的 sgn 就是 sign（复数不支持，导入层也不承接复数）。
+        return g.sign(a(0))
+
+    if target == "aten.atan2.default":
+        _reject_unknown_kwargs(node, kwargs, set())
+        # aten.atan2(input, other)：input 是 y、other 是 x，与 IR 的参数顺序一致。
+        return g.atan2(a(0), a(1))
+
+    if target in ("aten.isneginf.default", "aten.isposinf.default"):
+        x = a(0)
+        neg = target.startswith("aten.isneginf")
+        if not x.type.dtype.is_float:
+            name = "isneginf" if neg else "isposinf"
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 {name} 需要浮点输入，得到 {x.type.dtype.value}"
+            )
+        return g.eq(x, _scalar(g, -math.inf if neg else math.inf, x.type.dtype))
 
     if target in ("aten.abs.default", "aten.abs_.default"):
         # abs(x) = relu(x) + relu(-x)：两段互补，合起来精确等于 |x|
@@ -1653,11 +1673,6 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
     if target == "aten.square.default":
         x = a(0)
         return g.mul(x, x)
-
-    if target == "aten.log1p.default":
-        # log(1+x)：IR 没有 log1p 的专门内核，展开是同一个数学函数。
-        x = a(0)
-        return g.log(g.add(x, _const_like(g, x, 1.0, node, "log1p 的常量")))
 
     if target == "aten.expm1.default":
         x = a(0)
@@ -2212,6 +2227,43 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         squared = g.mul(diff, diff)
         return _loss_reduction(
             g, squared, _aten_arg(args, kwargs, 2, "reduction", 1), node, "mse_loss"
+        )
+
+    if target == "aten.cross_entropy_loss.default":
+        # IR 的 cross_entropy 只承接"整数 target + 无权重 + 无平滑"的形态。
+        # ignore_index=-100 时 IR 不会跳过该标签：数据里真出现 -100 会在执行器
+        # 入口按越界报错（显式失败），而不是静默给出与 torch 不同的值。
+        _reject_unknown_kwargs(
+            node, kwargs, {"weight", "reduction", "ignore_index", "label_smoothing"}
+        )
+        if _aten_arg(args, kwargs, 2, "weight", None) is not None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cross_entropy_loss 带 weight；"
+                "IR 的 cross_entropy 原子算子没有逐类权重"
+            )
+        ignore_index = _aten_arg(args, kwargs, 4, "ignore_index", -100)
+        if int(ignore_index) != -100:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cross_entropy_loss 使用 ignore_index={ignore_index}；"
+                "IR 的 cross_entropy 不跳过任何标签"
+            )
+        if float(_aten_arg(args, kwargs, 5, "label_smoothing", 0.0)) != 0.0:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cross_entropy_loss 带 label_smoothing；"
+                "IR 的 cross_entropy 未包含平滑项"
+            )
+        x, tgt = a(0), a(1)
+        if x.type.rank > 2:
+            # torch 把类别维放在 dim=1（(N, C, d1, ...)），IR 的 cross_entropy
+            # 把它放在最后一维。置换一下，语义就对齐了。
+            rank = x.type.rank
+            x = g.transpose(x, perm=(0,) + tuple(range(2, rank)) + (1,))
+        return _loss_reduction(
+            g,
+            g.cross_entropy(x, tgt),
+            _aten_arg(args, kwargs, 3, "reduction", 1),
+            node,
+            "cross_entropy_loss",
         )
 
     if target == "aten.binary_cross_entropy.default":
@@ -2884,6 +2936,40 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             )
         return g.reduce_max(x, axis=axes, keepdims=keepdim)
 
+    if target == "aten.amin.default":
+        # IR 没有 reduce_min：min(x) = -max(-x)。np.max 与 torch.amin 都在
+        # 遇到 NaN 时把 NaN 透传，取负不改变这一点。
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "keepdim"})
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        if dim is None or (isinstance(dim, (list, tuple)) and not dim):
+            axes = tuple(range(x.type.rank))
+        else:
+            axes = tuple(
+                _norm_dim(int(d), x.type.rank)
+                for d in (dim if isinstance(dim, (list, tuple)) else (dim,))
+            )
+        return g.neg(g.reduce_max(g.neg(x), axis=axes, keepdims=keepdim))
+
+    if target == "aten.logsumexp.default":
+        # IR 的 logsumexp 只承接单轴；多轴请先 reshape 再调用。
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "keepdim"})
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        if isinstance(dim, (list, tuple)):
+            if len(dim) != 1:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 logsumexp 只承接单个轴，得到 {dim!r}"
+                )
+            dim = dim[0]
+        if dim is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 logsumexp 需要显式轴"
+            )
+        return g.logsumexp(x, axis=_norm_dim(int(dim), x.type.rank), keepdims=keepdim)
+
     if target == "aten.max.dim":
         # (values, indices)：两个槽位都用 IR 已有算子精确给出，而不是把 indices
         # 填 None——那样下游一取下标就变成"未支持的多输出槽位"。
@@ -2935,6 +3021,21 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             flat = g.reshape(x, shape=(x.type.numel(),))
             return g.argmax(flat, axis=0, keepdims=False)
         return g.argmax(x, axis=_norm_dim(int(dim), x.type.rank), keepdims=keepdim)
+
+    if target == "aten.argmin.default":
+        # 与 argmax 同构；IR 的 argmin 同样只接受单轴，全归约时先摊平。
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "keepdim"})
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        if dim is None:
+            if not all(isinstance(d, int) for d in x.type.shape):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的全局 argmin 需要静态形状，得到 {x.type.shape}"
+                )
+            flat = g.reshape(x, shape=(x.type.numel(),))
+            return g.argmin(flat, axis=0, keepdims=False)
+        return g.argmin(x, axis=_norm_dim(int(dim), x.type.rank), keepdims=keepdim)
 
     # ------------------------------------------------------------------
     # 掩码、前缀和与补齐
@@ -4055,6 +4156,21 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             order.insert(dst, src)
         return g.transpose(x, perm=tuple(order))
 
+    if target == "aten.flip.default":
+        # IR 的 flip 只翻转单个轴；aten.flip 接受 dims 列表，逐轴应用即可
+        # （各轴翻转互不影响，重复轴翻两次等价于不翻）。
+        x = a(0)
+        dims = _aten_arg(args, kwargs, 1, "dims", None)
+        if dims is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 flip 需要显式 dims"
+            )
+        order = dims if isinstance(dims, (list, tuple)) else (dims,)
+        result = x
+        for d in order:
+            result = g.flip(result, axis=_norm_dim(int(d), x.type.rank))
+        return result
+
     if target == "aten.fliplr.default":
         x = a(0)
         if x.type.rank < 2:
@@ -4338,6 +4454,23 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         )
         product = g.matmul(l_flat, r_flat)
         return g.reshape(product, shape=outer + outer_right)
+
+    if target == "aten.dist.default":
+        x = a(0)
+        y = a(1)
+        if tuple(x.type.shape) != tuple(y.type.shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 dist 要求两个输入同形状，"
+                f"得到 {x.type.shape} 与 {y.type.shape}"
+            )
+        if x.type.rank < 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 dist 需要至少 1 维输入"
+            )
+        p = _aten_arg(args, kwargs, 2, "p", 2.0)
+        return _vector_norm(
+            g, g.sub(x, y), p, tuple(range(x.type.rank)), False, node
+        )
 
     if target == "aten.pdist.default":
         x = a(0)

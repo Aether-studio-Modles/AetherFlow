@@ -2631,6 +2631,73 @@ class TestTorchExport(unittest.TestCase):
                     got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
                 )
 
+    def test_flip_reduce_and_cross_entropy_match_torch(self):
+        """flip / argmin / amin / logsumexp / dist / 对数家族 / 交叉熵。"""
+
+        x = torch.randn(3, 4)
+        y = torch.randn(3, 4) + 2.0
+        logits = torch.randn(3, 5)
+        cls = torch.tensor([0, 2, 4])
+        logits_nd = torch.randn(2, 5, 6)
+        cls_nd = torch.randint(0, 5, (2, 6))
+        infs = torch.tensor([[-float("inf"), 0.0, float("inf")]])
+        cases = (
+            ("flip_two_dims", lambda a: torch.flip(a, (0, 1)), (x,)),
+            ("flip_negative", lambda a: torch.flip(a, [-1]), (x,)),
+            ("argmin_dim", lambda a: torch.argmin(a, dim=1), (x,)),
+            ("argmin_flat", lambda a: torch.argmin(a), (x,)),
+            ("argmin_keepdim", lambda a: torch.argmin(a, dim=0, keepdim=True), (x,)),
+            ("amin_dim", lambda a: torch.amin(a, dim=1), (x,)),
+            ("amin_all", lambda a: torch.amin(a), (x,)),
+            ("logsumexp_dim", lambda a: torch.logsumexp(a, dim=1), (x,)),
+            (
+                "logsumexp_keepdim",
+                lambda a: torch.logsumexp(a, dim=1, keepdim=True),
+                (x,),
+            ),
+            ("dist_p2", lambda a, b: torch.dist(a, b), (x, y)),
+            ("dist_p1", lambda a, b: torch.dist(a, b, p=1), (x, y)),
+            ("atan2", lambda a, b: torch.atan2(a, b), (x, y - 2.0)),
+            # log1p 必须走专用算子：小量上 log(1+x) 的组合会丢相对精度。
+            ("log1p", lambda a: torch.log1p(a), (x * 1e-6,)),
+            ("log2", lambda a: torch.log2(a.abs() + 1.0), (x,)),
+            ("log10", lambda a: torch.log10(a.abs() + 1.0), (x,)),
+            ("sgn", lambda a: torch.sgn(a), (x,)),
+            ("isneginf", lambda a: torch.isneginf(a), (infs,)),
+            ("isposinf", lambda a: torch.isposinf(a), (infs,)),
+            (
+                "cross_entropy_mean",
+                lambda a, t: F.cross_entropy(a, t),
+                (logits, cls),
+            ),
+            (
+                "cross_entropy_sum",
+                lambda a, t: F.cross_entropy(a, t, reduction="sum"),
+                (logits, cls),
+            ),
+            (
+                "cross_entropy_none",
+                lambda a, t: F.cross_entropy(a, t, reduction="none"),
+                (logits, cls),
+            ),
+            (
+                "cross_entropy_nd",
+                lambda a, t: F.cross_entropy(a, t),
+                (logits_nd, cls_nd),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), inputs)
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
 
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 CUDA")
 class TestTorchExportOnCuda(unittest.TestCase):
