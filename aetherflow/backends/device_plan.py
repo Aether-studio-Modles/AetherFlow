@@ -234,7 +234,12 @@ class _PlanMixin:
                         # conv 内核的写回点（见 ``_planned_conv_epilogue``）。
                         group.fused = self._planned_conv_epilogue(group)
                     elif group.nodes[0].op.name == "transpose":
-                        group.fused = self._planned_transpose_matmul(group)
+                        if group.nodes[-1].op.name == "matmul":
+                            group.fused = self._planned_transpose_matmul(group)
+                        elif group.nodes[1].op.name == "mul":
+                            # transpose + mul + reduce_sum：转置只为这条归约
+                            # 服务时折进行号映射（见 ``_planned_mul_reduce``）。
+                            group.fused = self._planned_mul_reduce(group)
                     elif group.nodes[0].op.name == "pad":
                         # pad + 同形 add：一个内核直接写 ``y + pad(x)``，不再
                         # 为零填充物化中间块（见 ``_planned_pad_add``）。
@@ -820,6 +825,11 @@ class _PlanMixin:
         静态前提与 ``_merge_pad_add`` 一致：``mul`` 的输出只被这个归约使用、
         不是图输出、且两者都静态。能否真正融合由 ``_planned_mul_reduce`` 定型，
         失败只退回逐节点执行。
+
+        紧邻其前的 ``transpose`` 若只被这个 ``mul`` 使用，也一并并进组里：
+        SSM 里 ``transpose(scan_out)`` 的唯一消费者就是这条归约，转置物化
+        的那一整块 ``(B,T,D,N)`` 可以直接省掉（见 ``_planned_mul_reduce``
+        的行映射）。是否真能吸收同样由计划期判定。
         """
         users: Dict[int, List[Node]] = {}
         for node in graph.nodes:
@@ -841,7 +851,17 @@ class _PlanMixin:
                     and mul.output.type.is_static
                     and nxt[0].output.type.is_static
                 ):
-                    merged.append(group + nxt)
+                    head: tuple = ()
+                    if (
+                        merged
+                        and len(merged[-1]) == 1
+                        and merged[-1][0].op.name == "transpose"
+                        and merged[-1][0].output.id not in out_ids
+                        and users.get(merged[-1][0].output.id) == [mul]
+                        and merged[-1][0].output.type.is_static
+                    ):
+                        head = merged.pop()
+                    merged.append(head + group + nxt)
                     i += 2
                     continue
             merged.append(group)
@@ -858,9 +878,22 @@ class _PlanMixin:
 
         目前只融合 f32：这是训练图的主体精度，f16 的逐位对拍还要另外确立
         容差口径，先不放进这条路径（不命中的图仍是原来的两段执行）。
+
+        组里若带一个前置 ``transpose``（SSM 的 ``transpose(scan)`` 只为这条
+        归约服务），则把转置折进行号映射、直接读转置前的布局：省掉
+        ``(T,B,D,N) -> (B,T,D,N)`` 的整块拷贝。只认"交换前两维、保持末维
+        归约"这一形态，其余仍让转置单独执行。
         """
         nodes = group.nodes
-        mul, red = nodes[0], nodes[1]
+        if len(nodes) == 2:
+            pre = None
+            mul, red = nodes
+        elif len(nodes) == 3:
+            pre, mul, red = nodes
+            if pre.op.name != "transpose":
+                return None
+        else:
+            return None
         out_type = mul.output.type
         red_type = red.output.type
         if not out_type.is_static or not red_type.is_static:
@@ -889,6 +922,28 @@ class _PlanMixin:
         else:
             return None
         y_idx = 1 - base_idx
+        swap = False
+        x_shape = shape
+        x_s0 = x_s1 = x_s2 = 1
+        if pre is not None:
+            perm = tuple(int(p) for p in pre.attrs.get("perm", ()))
+            # 只接受"交换前两维、其余顺序不变"：归约轴必须仍在末维，
+            # 这样列内偏移与源布局一致，只有行号需要映射。
+            if perm != (1, 0) + tuple(range(2, rank)):
+                return None
+            if mul.inputs[base_idx].id != pre.output.id:
+                return None
+            src = pre.inputs[0].type
+            if not src.is_static or src.dtype is not DType.F32:
+                return None
+            x_shape = tuple(int(dim) for dim in src.shape)
+            if len(x_shape) != rank or any(dim <= 0 for dim in x_shape):
+                return None
+            if (x_shape[1], x_shape[0]) + x_shape[2:] != shape:
+                return None
+            x_s0, x_s1 = x_shape[0], x_shape[1]
+            x_s2 = _prod(x_shape[2:-1])
+            swap = True
         trip = _mul_reduce_triplet(shape, sides[y_idx], axis)
         if trip is None:
             return None
@@ -901,6 +956,9 @@ class _PlanMixin:
         cp_dtype = self.cp.float32
         render_dtype = np.dtype(cp_dtype)
         spatial = axis != rank - 1
+        if swap and spatial:
+            # 吸收转置要求归约轴在末维（见上）；非末维不做。
+            return None
         if not spatial:
             rows, cols = outer, reduce_len
             if rows <= 0 or cols <= 0:
@@ -916,6 +974,8 @@ class _PlanMixin:
                 kernel_name = "mul_reduce_sum_last"
                 grid = (rows,)
                 block = (self._reduce_block("reduce_sum", cols),)
+            if swap:
+                kernel_name += "_swap"
             launch = (np.int64(rows), np.int64(cols))
         else:
             total = outer * inner
@@ -938,19 +998,25 @@ class _PlanMixin:
         extra = (np.int64(y_odiv), np.int64(y_so), np.int64(y_sr))
         if spatial:
             extra += (np.int64(y_si),)
+        if swap:
+            extra += (np.int64(x_s0), np.int64(x_s1), np.int64(x_s2))
         holder: List[Any] = [None]
+        mul_pos = 1 if pre is not None else 0
 
         def call(args):
-            mul_args = args[0]
+            mul_args = args[mul_pos]
             if len(mul_args) < 2:
                 return None
             x = mul_args[base_idx]
             y = mul_args[y_idx]
+            if swap and x is None:
+                # 转置被并进本组：它的输出没有物化，直接读转置前的数组。
+                x = args[0][0]
             if x is None or y is None:
                 return None
             if x.dtype != cp_dtype or y.dtype != cp_dtype:
                 return None
-            if tuple(x.shape) != shape or tuple(y.shape) != sides[y_idx]:
+            if tuple(x.shape) != x_shape or tuple(y.shape) != sides[y_idx]:
                 return None
             if not x.flags.c_contiguous or not y.flags.c_contiguous:
                 return None

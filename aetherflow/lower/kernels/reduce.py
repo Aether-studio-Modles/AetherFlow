@@ -213,19 +213,45 @@ _MUL_PARAMS = (
     Scalar("long long", "y_sr"),
 )
 
+#: 吸收前置转置时的行映射参数（见 :func:`_mul_x_row`）。
+_MUL_SWAP_PARAMS = (
+    Scalar("long long", "x_s0"),
+    Scalar("long long", "x_s1"),
+    Scalar("long long", "x_s2"),
+)
 
-def mul_reduce_sum_last() -> Kernel:
-    """末维求和，乘法内联：``reduce_sum(x * y, -1)`` 只写回归约结果。
 
-    与 ``reduce_sum_last`` 唯一的差别是每一步的加数改成两个输入之积。省掉的
-    是 ``mul`` 的整块写回与随后的整块读入——``(B,T,D,N)`` 这类张量在整条
-    链上的搬运量因此少一半。数值上 f32 逐位相同；f16 只在读入时展开成
-    float，比"先舍入到 f16 再读回"少一次舍入（更接近参考实现）。
+def _mul_x_row(row: Expr, swap: bool) -> Expr:
+    """第一操作数（与 ``mul`` 同形的那一侧）在源张量里的行号。
+
+    ``swap=False`` 时它就是归约行号本身——源张量与 ``mul`` 输出同形、连续。
+    ``swap=True`` 时源张量是 ``(A,B,D...)`` 而 ``mul`` 输出是转置后的
+    ``(B,A,D...)``：调用方省掉了这次转置拷贝，由内核按
+    ``(i0,i1,rest) -> (i1,i0,rest)`` 直接读源布局。
+
+    输出行号 ``row = (i0*A + i1)*s2 + rest``，源侧是
+    ``(i1*B + i0)*s2 + rest``（``A`` / ``B`` 分别是源的第 0 / 1 维，
+    ``s2`` 是其余前导维之积）。只交换前导两维、归约轴（末维）不变，
+    因此列内偏移对两种布局一致。
     """
+    if not swap:
+        return row
+    q = Bin("/", row, Var("x_s2"))
+    rest = Bin("%", row, Var("x_s2"))
+    swapped = Bin(
+        "+", Bin("*", Bin("%", q, Var("x_s0")), Var("x_s1")), Bin("/", q, Var("x_s0"))
+    )
+    # ``swapped * x_s2`` 必须显式加括号：``*`` 与 ``/`` 同级左结合，否则会渲染成
+    # ``(q%x_s0)*x_s1 + (q/x_s0)*x_s2``，只有除项被乘上 s2。
+    return Bin("+", Bin("*", Paren(swapped), Var("x_s2")), rest)
+
+
+def _mul_reduce_last_kernel(name: str, swap: bool) -> Kernel:
     # ``x`` 侧用指针步进（与 ``_reduce_last`` 相同），``y`` 侧按广播映射取址。
     load = Bin("*", Load("xr", Var("i")), Load("y", _mul_y_off(Var("row"), Var("i"), None)))
+    extra = _MUL_SWAP_PARAMS if swap else ()
     return Kernel(
-        name="mul_reduce_sum_last",
+        name=name,
         params=(
             Tensor("x"),
             Tensor("y"),
@@ -233,11 +259,16 @@ def mul_reduce_sum_last() -> Kernel:
             Scalar("long long", "rows"),
             Scalar("long long", "cols"),
             *_MUL_PARAMS,
+            *extra,
         ),
         body=(
             Let("long long", "row", Axis("bid")),
             If(Bin(">=", Var("row"), Var("rows")), (Return(),)),
-            Ptr("xr", "x", Bin("*", Var("row"), Var("cols"))),
+            Ptr(
+                "xr",
+                "x",
+                Bin("*", Paren(_mul_x_row(Var("row"), swap)), Var("cols")),
+            ),
             Shared("float", "smem", REDUCE_SCRATCH),
             Let("float", "s", Num("0.f")),
             For("i", Axis("tid"), Var("cols"), Axis("bdim"), (AugAssign(Var("s"), "+", load),)),
@@ -250,14 +281,31 @@ def mul_reduce_sum_last() -> Kernel:
     )
 
 
-def mul_reduce_sum_rows() -> Kernel:
+def mul_reduce_sum_last(*, swap: bool = False) -> Kernel:
+    """末维求和，乘法内联：``reduce_sum(x * y, -1)`` 只写回归约结果。
+
+    与 ``reduce_sum_last`` 唯一的差别是每一步的加数改成两个输入之积。省掉的
+    是 ``mul`` 的整块写回与随后的整块读入——``(B,T,D,N)`` 这类张量在整条
+    链上的搬运量因此少一半。数值上 f32 逐位相同；f16 只在读入时展开成
+    float，比"先舍入到 f16 再读回"少一次舍入（更接近参考实现）。
+
+    ``swap=True`` 是给 SSM 的 ``reduce_sum(mul(cv, transpose(scan)))`` 用的：
+    ``x`` 侧改成读转置前的 ``(T,B,D,N)``，于是那条转置不必物化。
+    """
+    return _mul_reduce_last_kernel(
+        "mul_reduce_sum_last_swap" if swap else "mul_reduce_sum_last", swap
+    )
+
+
+def mul_reduce_sum_rows(*, swap: bool = False) -> Kernel:
     """窄末维的双输入求和：与 ``reduce_sum_rows`` 同骨架，加数为两输入之积。"""
     def _row_ok() -> Expr:
         return Bin("<", Var("row"), Var("rows"))
 
     load = Bin("*", Load("xr", Var("i")), Load("y", _mul_y_off(Var("r"), Var("i"), None)))
+    extra = _MUL_SWAP_PARAMS if swap else ()
     return Kernel(
-        name="mul_reduce_sum_rows",
+        name="mul_reduce_sum_rows_swap" if swap else "mul_reduce_sum_rows",
         params=(
             Tensor("x"),
             Tensor("y"),
@@ -265,6 +313,7 @@ def mul_reduce_sum_rows() -> Kernel:
             Scalar("long long", "rows"),
             Scalar("long long", "cols"),
             *_MUL_PARAMS,
+            *extra,
         ),
         body=(
             Let(
@@ -285,7 +334,11 @@ def mul_reduce_sum_rows() -> Kernel:
                 "r",
                 Cond(_row_ok(), Var("row"), Bin("-", Var("rows"), Num("1"))),
             ),
-            Ptr("xr", "x", Bin("*", Var("r"), Var("cols"))),
+            Ptr(
+                "xr",
+                "x",
+                Bin("*", Paren(_mul_x_row(Var("r"), swap)), Var("cols")),
+            ),
             Shared("float", "smem", REDUCE_SCRATCH),
             Let("float", "s", Num("0.f")),
             If(

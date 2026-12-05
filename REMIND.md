@@ -2229,3 +2229,67 @@ outer 中间广播拒绝、`mul` 输出被两个 reduce 消费时不合并且逐
 重建要点见上文「临时脚本」一段，入口改为自建 CE 图（`keepdims=False`，Trainer 只收
 标量损失），A/B 用 `--fused on|off` 各起一个进程（同一进程内第二次 capture 会撞
 「arena 容量没覆盖捕获轮」，与本次改动无关）。
+
+## 5.19.2 SSM `hs` 物化消除：`transpose` 并入 `mul→reduce_sum`
+
+**问题**：SSM 的 `hs = transpose(scan, (1,0,2,3))` 在第 5.18 的融合之后仍要先
+物化一整块 `(B,T,D,N)`（大档 64×8×192×16 ≈ 6.29 MB），随后那条
+`reduce_sum(cv * hs, axis=3)` 再把它整块读回来。`hs` 的唯一消费者就是这条
+`mul`，这份拷贝在图上没有别的意义。
+
+**做法**：执行计划层把 `[transpose]` 也吸进组
+（`device_plan.py::_merge_mul_reduce`），组变成
+`[transpose, mul, reduce_sum]`；`_planned_mul_reduce` 识别
+`perm == (1,0) + range(2, rank)`、转置输出只被这条 `mul` 消费、且
+`(x.shape[1], x.shape[0]) + x.shape[2:]` 恰为目标形状时，改用 `swap` 内核：
+内核里把线性下标 `row` 按 `x_s0`/`x_s1`/`x_s2` 换成源布局的行号，
+直接读 `(T,B,D,N)`，归约仍在末维上做。省掉的是一次整块写 + 整块读。
+
+**内核参数**：`mul_reduce_sum_last_swap` / `mul_reduce_sum_rows_swap`
+（`lower/kernels/reduce.py`，CUDA 出源码、HIP 复用）在原有
+`(x, y, out, rows, cols, y_odiv, y_so, y_sr)` 后追加
+`(x_s0, x_s1, x_s2)`；`_mul_x_row` 的映射是
+`m = ((row % x_s2 % x_s0) * x_s1 + (row % x_s2) / x_s0) * x_s2 + row % x_s2`
+（转置只交换前两维，尾部 `x_s2` 是其余前导维之积）。
+
+**两个 `Paren` 是修复关键**：`Bin` 渲染不加括号，而 `*` 与 `/` 同级左结合。
+`Bin("*", swapped, x_s2)` 会被读成 `... + (q/x_s0)*x_s2`，`Ptr` 里
+`Bin("*", _mul_x_row(...), cols)` 会被读成 `... + rest*cols`。两处都显式包
+`Paren` 后，逐位对拍才通过。这是本轮唯一两个真 bug，探针分别观测到
+`m=(t*B+b)+d` 与 `S=20t+5b+16d`（期望 `m=(t*B+b)+d*cols` 与
+`S=((t*B+b)*N+d)`）。
+
+**保守拒绝**：`swap` 与「非末维 + tiled/spatial」组合直接返回 `None`；
+`perm` 不是前两维交换、转置输出另有消费者/是图输出、形状对不上，都退回
+「转置物化 + 两节点融合」的旧路径。
+
+**单测**（`test_hip_backend.py::TestHipMulReduceTransposeFusion`，4 个）：
+逐位对拍（末维 cols>32 / cols≤32 / 负轴）、转置在 `mul` 左侧、
+非交换 `perm` 回落、转置共享时不吸收且两个输出都对参考后端。
+
+**性能（本机 gfx1102，同进程交错 replay，30 轮中位数）**：
+`(T,B,D,N)=(64,8,192,16)` 的 SSM 子图上，旧路径 0.470 ms → 吸收后 0.423 ms，
+**-0.047 ms/层（约 -10%）**。仅注入一次转置的额外读写即
+6.29 MB × 2 ≈ 12.6 MB，按本机带宽约 0.04 ms，量级吻合。注意单进程内不同批次
+测得的绝对值会漂移（曾见 0.526/0.371），**只能信同进程交错 A/B 的差值**。
+
+**回归**：本机 HIP 全量 `3261 passed / 475 skipped / 495 subtests`，0 失败
+（skipped 比上轮多 4 个，即新增的 4 个测试在全量会话里被 `skipUnless` 跳过，
+原因见下条）。
+
+**环境限制（pre-existing，与本次改动无关，记录备查）**：
+
+1. **全量 pytest 会话里 `HIP_AVAILABLE` 会变 False**。会话开始时
+   （`pytest_configure`）探测为 True；跑过 `test_example_hardware.py` /
+   `test_hardware_package.py` 这类会起子进程、装临时硬件包的用例后，
+   `aetherflow.backends.hip` 被重新导入时 `hipGetDeviceCount` 不再成功，
+   于是该文件里所有 HIP 测试（含本轮新增的 4 个）整体 skip。单文件跑
+   `pytest tests/test_hip_backend.py -k MulReduce` 正常：9 passed。
+   结论：**新增 HIP 测试必须带 `@unittest.skipUnless(HIP_AVAILABLE, ...)`**，
+   与文件里其它类一致；不要指望全量会话覆盖 HIP 数值路径。
+2. **Helix 全模型在 `capture` warmup 时**
+   `hipblasSgemmStridedBatched` 报 `HIPBLAS_STATUS_INTERNAL_ERROR（code=6）`。
+   失败参数 `a=(2,8,32), b=(32,64), out=(2,8,64), batch=2, stride_a=256,
+   stride_b=0, stride_c=512`，三个指针 256 对齐、三数组 contiguous、stream
+   非空。同样 broadcast GEMM 在独立小图（默认流 / 自定义流 / arena 分配器）
+   都能跑通，关闭融合也照样失败，故与本次改动无关，未在本轮处理。

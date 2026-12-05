@@ -2265,6 +2265,21 @@ def mul_reduce_sum_rows_source() -> Kernel:
     return mul_reduce_sum_rows()
 
 
+def mul_reduce_sum_last_swap_source() -> Kernel:
+    """``reduce_sum(x * transpose(y), -1)``：吸收前置转置，直接读转置前布局。
+
+    计划层把 ``transpose`` 并进 ``mul + reduce_sum`` 组后启用（见
+    ``device_plan._planned_mul_reduce``），省掉 ``(T,B,D,N) -> (B,T,D,N)``
+    这次整块拷贝；归约轴的列内偏移两种布局一致，只有行号需要映射。
+    """
+    return mul_reduce_sum_last(swap=True)
+
+
+def mul_reduce_sum_rows_swap_source() -> Kernel:
+    """``mul_reduce_sum_rows`` 的吸收转置版本（窄末维）。"""
+    return mul_reduce_sum_rows(swap=True)
+
+
 def mul_reduce_sum_axis_source() -> Kernel:
     """非末维版本的 ``reduce_sum(x * y, axis)``：一个线程一个输出元素。"""
     return mul_reduce_sum_axis()

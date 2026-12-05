@@ -1417,5 +1417,131 @@ class TestHipMulReduceFusion(unittest.TestCase):
         self.assertTrue(all(p.fused is None for p in plan))
 
 
+@unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
+class TestHipMulReduceTransposeFusion(unittest.TestCase):
+    """``reduce_sum(mul(cv, transpose(h)), -1)`` 吸收前置转置（SSM 的 ``hs``）。
+
+    ``transpose`` 的唯一消费者是这条归约时，内核按前两维交换的行映射直接读
+    转置前的 ``(T,B,D,N)``，不再物化 ``(B,T,D,N)`` 副本。数值上仍是同一批
+    乘法与同一次折半树，必须与"转置 + 物化 + 归约"逐位相同。
+    """
+
+    @staticmethod
+    def _build(src_shape, perm=(1, 0, 2, 3), axis=-1, keepdims=False):
+        """SSM 的同形图：``reduce_sum(cv * transpose(x), axis)``。
+
+        ``cv`` 在归约轴的前一维为 1（``(B,T,1,N)`` 那种广播侧），与
+        ``nucleus/text/helix_af.py`` 里 ``hs`` 的用法一致——只有基准侧才是
+        转置输出，计划期才会把它与前置 ``transpose`` 绑在一起。
+        """
+        t_shape = tuple(src_shape[p] for p in perm)
+        axis_n = axis % len(t_shape)
+        cv_shape = list(t_shape)
+        cv_shape[axis_n - 1] = 1
+        cv_shape = tuple(cv_shape)
+        g = Graph("mul_reduce_transpose")
+        x = g.input("x", f32[src_shape])
+        cv = g.input("cv", f32[cv_shape])
+        g.output(
+            g.reduce_sum(
+                g.mul(cv, g.transpose(x, perm=perm)), axis=axis, keepdims=keepdims
+            ),
+            "out",
+        )
+        rng = np.random.default_rng(23)
+        feed = {
+            "x": rng.random(src_shape, dtype=np.float32),
+            "cv": rng.random(cv_shape, dtype=np.float32),
+        }
+        return g, feed
+
+    def test_absorbs_transpose_bitwise(self):
+        # (T,B,D,N) -> (B,T,D,N)，末维归约；cols 16 走 rows 路径、48 走 last 路径。
+        for src_shape, axis in [
+            ((6, 4, 5, 16), 3),
+            ((6, 4, 5, 48), 3),
+            ((3, 2, 5, 8), -1),
+        ]:
+            with self.subTest(src_shape=src_shape):
+                g, feed = self._build(src_shape, axis=axis)
+                fused = HipBackend()
+                plain = HipBackend()
+                plain._merge_mul_reduce = lambda graph, groups: groups
+
+                plan = fused._plan(g)
+                self.assertEqual([len(p.nodes) for p in plan], [3])
+                got = fused.execute(g, feed)["out"]
+                self.assertTrue(plan[0].fused is not None)
+                np.testing.assert_array_equal(got, plain.execute(g, feed)["out"])
+                np.testing.assert_allclose(
+                    got,
+                    ReferenceBackend().execute(g, feed)["out"],
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_transpose_first_operand_is_absorbed(self):
+        """``mul`` 的基准侧在前（``transpose(x) * cv``）时同样吸收。"""
+        src_shape = (6, 4, 5, 16)
+        t_shape = (4, 6, 5, 16)
+        g = Graph("mul_reduce_transpose_order")
+        x = g.input("x", f32[src_shape])
+        cv = g.input("cv", f32[4, 6, 1, 16])
+        g.output(
+            g.reduce_sum(g.mul(g.transpose(x, perm=(1, 0, 2, 3)), cv), axis=3),
+            "out",
+        )
+        rng = np.random.default_rng(29)
+        feed = {
+            "x": rng.random(src_shape, dtype=np.float32),
+            "cv": rng.random((4, 6, 1, 16), dtype=np.float32),
+        }
+        backend = HipBackend()
+        plan = backend._plan(g)
+        self.assertEqual([len(p.nodes) for p in plan], [3])
+        self.assertTrue(plan[0].fused is not None)
+        got = backend.execute(g, feed)["out"]
+        self.assertEqual(got.shape, t_shape[:3])
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_other_permutation_falls_back(self):
+        """不是"交换前两维"的转置仍要算对，只是不吸收（逐节点执行）。"""
+        src_shape = (4, 6, 5, 16)
+        g, feed = self._build(src_shape, perm=(0, 2, 1, 3), axis=3)
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertEqual([len(p.nodes) for p in plan], [3])
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_shared_transpose_is_not_absorbed(self):
+        """转置结果还有别的消费者时不能并进组里（物化点必须保留）。"""
+        g = Graph("mul_reduce_transpose_shared")
+        x = g.input("x", f32[6, 4, 5, 8])
+        cv = g.input("cv", f32[4, 6, 1, 8])
+        h = g.transpose(x, perm=(1, 0, 2, 3))
+        g.output(g.reduce_sum(g.mul(cv, h), axis=3), "out")
+        g.output(h, "h")
+        rng = np.random.default_rng(31)
+        feed = {
+            "x": rng.random((6, 4, 5, 8), dtype=np.float32),
+            "cv": rng.random((4, 6, 1, 8), dtype=np.float32),
+        }
+        backend = HipBackend()
+        plan = backend._plan(g)
+        self.assertEqual([len(p.nodes) for p in plan], [1, 2])
+        # 转置单独成组（必须物化），其后的 mul+reduce 仍可融合。
+        self.assertIsNotNone(plan[1].fused)
+        got = backend.execute(g, feed)
+        ref = ReferenceBackend().execute(g, feed)
+        np.testing.assert_allclose(got["out"], ref["out"], rtol=1e-5, atol=1e-6)
+        np.testing.assert_array_equal(got["h"], ref["h"])
+
+
 if __name__ == "__main__":
     unittest.main()
