@@ -370,6 +370,85 @@ class TestShapeAlgebraCancellation(unittest.TestCase):
         self.assertIs(y, x)
         self.assertIs(g.find("kept"), x)
 
+    def test_neutral_elements_are_cancelled(self):
+        for op_name, c in (("mul", 1.0), ("div", 1.0), ("sub", 0.0)):
+            with self.subTest(op=op_name):
+                g = Graph()
+                x = g.input("x", f32[3, 4])
+                k = g.constant(c)
+                y = g.add_node(op_name, [x, k])
+                g.output(y, "y")
+
+                self.assertIs(y, x)
+                # 常量节点仍在图里，但已没有消费者（执行计划会剪掉）。
+                self.assertEqual([n.op.name for n in g.nodes], ["constant"])
+
+    def test_neutral_element_on_symbolic_shape_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32["B", 4])
+        y = g.mul(x, g.constant(1.0))
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual([n.op.name for n in g.nodes], ["constant"])
+
+    def test_constant_one_on_the_left_of_mul_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        y = g.mul(g.constant(1.0), x)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+
+    def test_non_neutral_arithmetic_is_kept(self):
+        for op_name, c in (("mul", 2.0), ("div", 2.0), ("sub", 1.0)):
+            with self.subTest(op=op_name):
+                g = Graph()
+                x = g.input("x", f32[4])
+                y = g.add_node(op_name, [x, g.constant(c)])
+                g.output(y, "y")
+
+                self.assertEqual([n.op.name for n in g.nodes], ["constant", op_name])
+
+    def test_sub_zero_on_the_left_is_kept(self):
+        """``0 - x`` 是取负，不能当作恒等抵消。"""
+        g = Graph()
+        x = g.input("x", f32[4])
+        y = g.sub(g.constant(0.0), x)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["constant", "sub"])
+        out = ReferenceBackend().execute(g, {"x": np.array([1.0, -2.0, 0.0, -0.0], np.float32)})["y"]
+        np.testing.assert_array_equal(out, np.array([-1.0, 2.0, -0.0, 0.0], np.float32))
+
+    def test_add_zero_is_kept(self):
+        """``x + 0`` 不抵消：``-0.0 + 0.0`` 是 ``+0.0``，与输入不逐位相同。"""
+        g = Graph()
+        x = g.input("x", f32[4])
+        y = g.add(x, g.constant(0.0))
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["constant", "add"])
+        out = ReferenceBackend().execute(g, {"x": np.array([-0.0, 0.0, 1.0, -1.0], np.float32)})["y"]
+        self.assertFalse(np.signbit(out[0]))
+
+    def test_neutral_elements_are_bitwise_identity(self):
+        """抵消的前提：乘除 1、减 0 对 NaN / Inf / -0 都保持位模式。
+
+        常量换成图输入后再执行，构图期抵消不生效，走的是真实的逐元素内核。
+        """
+        for op_name, c in (("mul", 1.0), ("div", 1.0), ("sub", 0.0)):
+            with self.subTest(op=op_name):
+                g = Graph()
+                x = g.input("x", f32[6])
+                k = g.input("k", f32[()])
+                y = g.add_node(op_name, [x, k])
+                g.output(y, "y")
+
+                xv = np.array([np.nan, np.inf, -np.inf, -0.0, 0.0, 1.5], np.float32)
+                out = ReferenceBackend().execute(g, {"x": xv, "k": np.array(c, np.float32)})["y"]
+                np.testing.assert_array_equal(out.view(np.uint32), xv.view(np.uint32))
+
 
 class TestExecutorPlanCache(unittest.TestCase):
     """执行计划按图缓存，图结构变了必须失效（5.72）。"""

@@ -312,12 +312,14 @@ class Graph:
     ) -> Optional[Value]:
         """形状 / 类型上的恒等变换直接返回输入，不新建节点。
 
-        覆盖三种"结果类型与输入完全相同"的写法：
+        覆盖这些"结果与输入完全相同"的写法：
 
         - ``cast(x, 同 dtype)``；
         - ``transpose(x, 恒等置换)``，以及 ``transpose(transpose(x, p1), p2)``
           复合后恰好是恒等置换；
-        - ``slice(x, 整条轴)``（``start=0`` 且 ``stop`` 取到该维长度）。
+        - ``slice(x, 整条轴)``（``start=0`` 且 ``stop`` 取到该维长度）；
+        - 与标量常量组成的单位元算术：``x * 1`` / ``x / 1`` / ``x - 0``，
+          乘法左右两侧都认（见 ``_cancel_unit``）。
 
         都要求 ``out_type`` 与返回的 ``Value`` 类型**完全相等**：任何一维对不上
         （符号表达式未归一、dtype 变化）就放过原图，交给后端照常执行。
@@ -331,6 +333,8 @@ class Graph:
         区域边界（见 ``passes/layout.py``）；保留它才能让两侧的卷积各自翻成
         NHWC，而不是被一个"看不见的"视图节点连成一整段。
         """
+        if len(args) == 2:
+            return Graph._cancel_unit(op_name, args, out_type)
         if len(args) != 1:
             return None
         src = args[0]
@@ -367,6 +371,46 @@ class Graph:
             return base if out_type == base.type else None
 
         return None
+
+    @staticmethod
+    def _cancel_unit(
+        op_name: str,
+        args: Sequence[Value],
+        out_type: TensorType,
+    ) -> Optional[Value]:
+        """``x * 1`` / ``x / 1`` / ``x - 0`` 直接返回 ``x``。
+
+        只认 shape 为空、由 ``value`` 填充的常量：``data`` 形式的标量常量在
+        JSON 里是嵌套 tuple，判断成本高于它可能省下的那一次逐元素派发；
+        形状非空的常量会参与广播，是否恒等取决于具体维度，也放过。
+
+        ``x + 0`` 刻意不在其中：``-0.0 + 0.0`` 是 ``+0.0``，与输入不逐位
+        相同；乘除 1 与减 0 则对 NaN、无穷与 ``-0.0`` 都保持 IEEE-754 位模式
+        （见 ``test_neutral_elements_are_bitwise_identity``）。减法只认常量
+        在右侧，``0 - x`` 是取负而不是恒等。
+        """
+        if len(args) != 2 or op_name not in ("mul", "div", "sub"):
+            return None
+        a, b = args
+        identity = 0.0 if op_name == "sub" else 1.0
+        if out_type == a.type and Graph._scalar_value(b) == identity:
+            return a
+        # 乘法可交换：常量写在左侧同样成立。
+        if op_name == "mul" and out_type == b.type and Graph._scalar_value(a) == identity:
+            return b
+        return None
+
+    @staticmethod
+    def _scalar_value(value: Value) -> Optional[float]:
+        """常量节点若是标量填充，返回它的值；其余一律返回 ``None``。"""
+        node = value.producer
+        if node is None or node.op.name != "constant":
+            return None
+        if tuple(node.attrs.get("shape", ())) != ():
+            return None
+        if "data" in node.attrs:
+            return None
+        return float(node.attrs["value"])
 
     def output(self, value: Value, name: Optional[str] = None) -> None:
         """声明图输出。name 只是对外暴露的别名，不改变 SSA 名。
