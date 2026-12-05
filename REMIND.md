@@ -2133,3 +2133,36 @@ reduce_sum→reduce_sum 36（第二个是长度 1 轴的 no-op）。
 读 3.1MB 下标表，反向还要原子累加争用，比连续 concat 拷贝更贵。已完整回退。
 
 **注意**：`g:\Cloumi\Nucleus` 里有用户自己未提交的改动，不要提交、不要 reset，只放临时脚本。
+
+---
+
+## HelixLM 跨框架对比（2026-12-05）
+
+**A800 同机实测（优化前代码，`verify_af_helix_gpu.py --device-state`）**：
+
+| 配置 | 节点 / 参数 | AF device-state | torch eager | 比值 |
+|---|---|---|---|---|
+| vocab 4096 / embed 32 / layers 2 | 254 / 0.280M | 9.224 ms | 13.103 ms | AF 快 1.42× |
+| vocab 8192 / embed 192 / layers 4 | 502 / 4.215M | 33.738 ms | 29.998 ms | AF 慢 ~12% |
+| embed 256 / layers 8 / seq 8 / batch 2 / vocab 24 | — / 4.281M | 26.07 ms | 41.68 ms | AF 快 1.60× |
+
+host-state 同口径的比率（0.325× / 0.526×）只说明「每步 D2H 回传」的代价，
+不是框架效率；对外比较一律用 device-state 对 device-state。
+
+**本轮优化只影响主机派发段**：Adam update 1.863 → 0.74 ms、总步 -3%
+（本机 27.5 → 26.7 ms）。按同比例**推算** A800 大档 33.7 → 约 32.6–33.2 ms，
+仍落后 torch eager 约 9–11%；小档优势会进一步扩大。这是推算，不是实测。
+
+**缺失的数据**：仓库没有 Helix 的 torch.compile / JAX 对照。`framework_compare.py`
+只测 matmul / conv / transformer_block / lenet / MLP 单步，且 `--device` 只有
+cuda/cpu，不支持 HIP，也不认识 Helix 图。torch.compile 的逐元素链融合正是
+小档 AF「图重放」优势的主要竞争者，这一块只能上真机量。
+
+**本机 torch GPU 不可用（已核实，不必重试）**：WSL 里 torch 2.10.0+rocm7.0，
+设备实际为 `gfx1102`（RX 7650 GRE），`torch.cuda.device_count()==0`、
+`is_available()==False`，告警 `Can't initialize amdsmi - Error code: 4294967295`。
+monkeypatch `torch.cuda._device_count_amdsmi` 后 count 变 1，但
+`torch.empty(device="cuda")` 仍在 `_C._cuda_init` 抛
+`RuntimeError: No HIP GPUs are available`；加 `HSA_OVERRIDE_GFX_VERSION=11.0.0`
+同样无效。AF 的 HIP 后端（直接用 `libamdhip64`）不受影响。因此本机只能做
+AF 自身的 A/B，torch 对照必须在 A800 / V100 真机上跑。
