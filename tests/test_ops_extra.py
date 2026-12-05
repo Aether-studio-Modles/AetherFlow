@@ -1521,6 +1521,38 @@ class TestArgSort(unittest.TestCase):
             g.argsort(x, axis=(0, 1))
 
 
+class TestAbs(unittest.TestCase):
+    """``abs``：参考语义、sign 反向与零点的导数口径。"""
+
+    def test_forward_matches_numpy(self):
+        xs = np.array([-3.0, -0.0, 0.0, 2.5, np.nan, -np.inf, np.inf])
+        g = Graph("abs_fwd")
+        x = g.input("x", f64[7])
+        g.output(g.abs(x), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_array_equal(out, np.abs(xs))
+        # -0 必须变成 +0：符号位不能留在结果里（fabsf 的口径）
+        self.assertFalse(bool(np.signbit(out[1])))
+
+    def test_backward_is_sign(self):
+        xs = np.array([-2.0, -0.5, 0.25, 1.5])
+        g = Graph("abs_grad")
+        x = g.input("x", f64[4])
+        g.output(g.abs(x), "y")
+        analytic = _analytic_grad(g, {"x": xs.copy()}, ["x"])[0]
+        np.testing.assert_allclose(analytic, np.sign(xs), rtol=0, atol=1e-12)
+        numeric = _numeric_grad(g, {"x": xs.copy()}, "x")
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-6, atol=1e-8)
+
+    def test_zero_gradient_at_zero(self):
+        """|x| 在 0 处不可导，按项目口径取 sign(0) = 0（与 torch 一致）。"""
+        g = Graph("abs_zero")
+        x = g.input("x", f64[3])
+        g.output(g.abs(x), "y")
+        got = _analytic_grad(g, {"x": np.zeros(3)}, ["x"])[0]
+        np.testing.assert_array_equal(got, np.zeros(3))
+
+
 class TestArgMin(unittest.TestCase):
     """``argmin``：输出 i32，并列取第一次出现，不可导。"""
 

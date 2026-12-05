@@ -2298,6 +2298,8 @@ def default_cases() -> List[Case]:
               note="输入必须为正，否则参考实现自己就出 NaN"),
         _case("sqrt", _positive_unary("sqrt", (6, 8))),
         _case("neg", _unary("neg", (6, 8))),
+        _case("abs", _unary("abs", (6, 8), scale=2.0),
+              note="fabsf：-0 归一成 +0、NaN 透传；反向是 sign(x)"),
         _case("sin", _unary("sin", (6, 8), scale=2.0),
               note="RoPE 位置表的一半；cos 与它配对构成旋转矩阵"),
         _case("cos", _unary("cos", (6, 8), scale=2.0)),

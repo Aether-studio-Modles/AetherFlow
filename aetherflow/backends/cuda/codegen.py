@@ -506,6 +506,8 @@ UNARY_EXPR = {
     "sin": "sinf(x)",
     "cos": "cosf(x)",
     "neg": "-x",
+    # fabsf：-0 归一成 +0、NaN 透传，与 np.abs / torch.abs 一致。
+    "abs": "fabsf(x)",
     "tanh": "tanhf(x)",
     "sigmoid": "1.f / (1.f + expf(-x))",
     "erf": "erff(x)",

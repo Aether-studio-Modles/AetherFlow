@@ -380,6 +380,13 @@ def _gelu(ctx):
     return (b.add_node("mul", [g, b.add_node("add", [first, second])]),)
 
 
+@vjp("abs")
+def _abs(ctx):
+    """d/dx |x| = sign(x)：x = 0 处取 0（与 torch 一致），NaN 由 sign 透传。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    return (b.add_node("mul", [g, b.add_node("sign", [x])]),)
+
+
 @vjp("exp")
 def _exp(ctx):
     return (ctx.b.add_node("mul", [ctx.g, ctx.output]),)

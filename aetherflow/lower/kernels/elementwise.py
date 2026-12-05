@@ -149,6 +149,8 @@ UNARY_EXPR = {
     "sin": lambda x: Call("sinf", (x,)),
     "cos": lambda x: Call("cosf", (x,)),
     "neg": lambda x: Neg(x),
+    # fabsf：-0 归一成 +0、NaN 透传，与 np.abs / torch.abs 一致。
+    "abs": lambda x: Call("fabsf", (x,)),
     "tanh": lambda x: Call("tanhf", (x,)),
     "sigmoid": lambda x: Bin(
         "/",

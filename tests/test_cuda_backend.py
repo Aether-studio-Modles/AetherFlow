@@ -4051,6 +4051,32 @@ class TestDeviceSortKernel(unittest.TestCase):
             )
 
 
+class TestDeviceAbsKernel(unittest.TestCase):
+    """设备端 abs 的静态约束：fabsf 渲染、各精度登记。不需要 GPU。"""
+
+    def test_renders_fabsf_for_f32_f16_and_hip(self):
+        from aetherflow.backends.cuda import codegen
+        from aetherflow.backends.hip import codegen as hip_codegen
+
+        f32 = codegen.render(codegen.unary_source("abs"), np.float32)
+        self.assertIn("fabsf", f32)
+        for leftover in ("%T%", "%LD%", "%ST%", "%PRELUDE%"):
+            self.assertNotIn(leftover, f32)
+        f16 = codegen.render(codegen.unary_source("abs"), np.float16)
+        self.assertIn("af_ld_h", f16)
+        self.assertTrue(f16.isascii())
+        hip = hip_codegen.render(hip_codegen.unary_source("abs"), np.float16)
+        self.assertIn("fabsf", hip)
+        self.assertIn("_Float16", hip)
+
+    def test_registered_for_f32_f16_and_bf16(self):
+        from aetherflow.backends.device_shared import GPU_OPS
+        from aetherflow.backends.cuda.backend import BF16_OPS, CUDA_OPS
+
+        for ops in (GPU_OPS, CUDA_OPS, BF16_OPS):
+            self.assertIn("abs", ops)
+
+
 class TestDeviceArgsortKernel(unittest.TestCase):
     """设备端 argsort 的静态约束，不需要 GPU：渲染 + 共享内存预算。
 

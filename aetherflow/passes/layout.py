@@ -65,6 +65,7 @@ _ELEMENTWISE_OPS: FrozenSet[str] = frozenset(
         "sin",
         "cos",
         "neg",
+        "abs",
         "erf",
         "step",
         "spike",

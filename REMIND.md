@@ -3865,3 +3865,34 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
   轴长 >4096（显式拒绝）。
 - 全量回归 `4057 tests / OK / 499 skipped`（新增 7 + 4 条），ruff 0.17.6
   通过。
+
+## 5.56 abs（一元，2026-12-05）
+
+**动机**：PyTorch / numpy 最常用的一元算子之一（L1 损失、幅度、量化尺度
+估计都离不开它），IR 里此前没有——只能拿 `where(ge(x,0), x, neg(x))` 拼，
+既多两个节点，设备端也无法参与一元融合。
+
+**语义**：
+- 参考 `np.abs`：负数取相反数、`-0` 归一成 `+0`、NaN / ±inf 透传。
+- 反向 `sign(x)`；x = 0 处取 0（与 torch 一致，`|x|` 在该点本就不可导）。
+
+**改动面**（一元算子要登记的六处，缺一处就会"参考层能跑、设备端不支持"
+或反过来）：
+- `ir/ops.py` 一元表加 `("abs", np.abs, ...)`；
+- `ir/grad_rules.py` 加 `@vjp("abs")` → `g * sign(x)`；
+- `lower/kernels/elementwise.py` 的 `UNARY_EXPR` 加 `fabsf`（融合路径）；
+- `backends/cuda/codegen.py` 的 `UNARY_EXPR` 同步（逐 token 对齐）；
+- `backends/device_elementwise.py` 加 `_op_abs`，`device_backend.py` 注册；
+- 精度面：`GPU_OPS` / `CUDA_OPS` / `BF16_OPS` 都加 `abs`（bf16 早就支持
+  sign / floor 等一元，abs 同样只是 f32 计算 + 16 位存储）；
+- `passes/layout.py` 的 `_ELEMENTWISE_OPS` 加 `abs`，NHWC pass 不必在它处
+  断链；conformance 加 1 条（scale=2 的正负随机值）。
+
+**验证**：
+- `TestAbs` 3 条：前向对拍（含 -0 / NaN / ±inf，并断言 -0 结果的符号位为
+  0）、反向与数值梯度对拍、x = 0 处导数为 0。
+- `TestDeviceAbsKernel` 2 条：f32 / f16 / HIP 渲染含 `fabsf` 且无占位符
+  残留、f16 走 `af_ld_h`、HIP 用 `_Float16`；三张精度表都含 `abs`。
+- 明确没做：真机执行（本机无 GPU）；复数 `abs`（项目无复数 IR）。
+- 全量回归 `4062 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
+  通过。

@@ -304,6 +304,10 @@ class _ElementwiseMixin:
     def _op_neg(self, node, args, attrs):
         return self._unary("neg", args)
 
+    def _op_abs(self, node, args, attrs):
+        """绝对值：fabsf 对 -0 返回 +0、NaN 透传，与参考层 np.abs 一致。"""
+        return self._unary("abs", args)
+
     def _op_sin(self, node, args, attrs):
         """正弦；RoPE 的位置表用它与 cos 按 token 位置生成。"""
         return self._unary("sin", args)

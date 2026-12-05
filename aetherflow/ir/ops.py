@@ -762,6 +762,7 @@ for _name, _ref, _doc in (
     ("sin", _ieee_math(np.sin), "正弦"),
     ("cos", _ieee_math(np.cos), "余弦"),
     ("neg", lambda a, at: -a[0], "取负"),
+    ("abs", lambda a, at: np.abs(a[0]), "绝对值 |x|：负零归一成 +0，NaN 透传"),
     ("tanh", lambda a, at: np.tanh(a[0]), "双曲正切"),
     ("sigmoid", _sigmoid_ref, "logistic 函数 1/(1+e^-x)"),
     ("erf", _erf_ref, "误差函数 erf(x)"),

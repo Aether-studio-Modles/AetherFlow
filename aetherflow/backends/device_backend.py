@@ -475,6 +475,7 @@ class DeviceBackend(
         r.register("sin", self._op_sin)
         r.register("cos", self._op_cos)
         r.register("neg", self._op_neg)
+        r.register("abs", self._op_abs)
         r.register("tanh", self._op_tanh)
         r.register("sigmoid", self._op_sigmoid)
         r.register("erf", self._op_erf)
