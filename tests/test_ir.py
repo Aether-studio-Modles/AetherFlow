@@ -183,6 +183,79 @@ class TestGraphAndVerifier(unittest.TestCase):
         self.assertEqual(g.revision, 3)
 
 
+class TestSlicePadCancellation(unittest.TestCase):
+    """``slice(pad(x))`` 精确切回原区域时在构图期抵消成 ``x``。"""
+
+    def test_exact_cover_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        padded = g.pad(x, dim=0, before=2, after=1)
+        y = g.slice(padded, dim=0, start=2, stop=5)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual([n.op.name for n in g.nodes], ["pad"])
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, xv)
+
+    def test_default_stop_without_trailing_pad_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        padded = g.pad(x, dim=1, before=1, after=0)
+        y = g.slice(padded, dim=1, start=1)  # stop 缺省 = 前补 + 原长度
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual([n.op.name for n in g.nodes], ["pad"])
+
+    def test_offset_start_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        padded = g.pad(x, dim=0, before=1, after=1)
+        y = g.slice(padded, dim=0, start=0, stop=3)  # 含前补零行：不是原区域
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["pad", "slice"])
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, np.pad(xv, ((1, 1), (0, 0)))[0:3])
+
+    def test_slice_on_another_axis_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        padded = g.pad(x, dim=0, before=1, after=1)
+        # 切 dim=1 的整条轴：pad 留在 dim=0，输出形状与 x 不同，不能抵消
+        y = g.slice(padded, dim=1, start=0, stop=4)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["pad", "slice"])
+        self.assertEqual(y.type.shape, (5, 4))
+
+    def test_symbolic_dim_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32["B", 4])
+        padded = g.pad(x, dim=1, before=1, after=1)
+        y = g.slice(padded, dim=1, start=1, stop=5)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["pad", "slice"])
+
+    def test_pad_stays_for_other_users(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        padded = g.pad(x, dim=0, before=1, after=1)
+        y = g.slice(padded, dim=0, start=1, stop=4)
+        g.output(padded, "p")
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        res = ReferenceBackend().execute(g, {"x": xv})
+        np.testing.assert_array_equal(res["y"], xv)
+        np.testing.assert_array_equal(res["p"], np.pad(xv, ((1, 1), (0, 0))))
+
+
 class TestExecutorPlanCache(unittest.TestCase):
     """执行计划按图缓存，图结构变了必须失效（5.72）。"""
 

@@ -225,6 +225,20 @@ class Graph:
                 raise ValueError(f"算子 {op_name} 引用了不属于本图的 Value: %{a.name}")
 
         out_type = op.infer(tuple(a.type for a in args), attrs)
+
+        # ``slice(pad(x))`` 恰好切回原区域时就是 ``x``：pad 两侧补的是零，
+        # 切片把它们原样切掉。在构图期直接抵消，设备端就不必先把张量扩大
+        # 写一遍再读回来。只认"完全覆盖原区域"这一种最保守的情形。
+        cancelled = self._cancel_slice_of_pad(op_name, args, attrs, out_type)
+        if cancelled is not None:
+            if name is not None:
+                if name in self._by_name:
+                    raise ValueError(f"名字重复: {name}")
+                # 抵消掉的节点没有自己的 SSA 名，但反序列化会按名字解析它
+                # 的引用；把名字登记成别名，旧存档回读时仍能找到这条边。
+                self._by_name[name] = cancelled
+            return cancelled
+
         index = len(self._values)
         if name is None:
             # 自动 SSA 名必须避开用户已经用掉的名字。用户完全可以把输入命名为
@@ -247,6 +261,45 @@ class Graph:
         self._by_name[name] = out
         self._revision += 1
         return out
+
+    @staticmethod
+    def _cancel_slice_of_pad(
+        op_name: str,
+        args: Sequence[Value],
+        attrs: dict,
+        out_type: TensorType,
+    ) -> Optional[Value]:
+        """``slice(pad(x))`` 精确切回原区域时返回 ``x``，否则返回 ``None``。
+
+        条件缺一不可：切片与 pad 作用在同一条轴上、``start`` 等于 pad 的
+        前补量、``stop`` 等于前补量加原长度。最后再比一次结果类型——只要
+        有一维对不上（符号维、dtype 变化），说明这次抵消不成立，放过原图。
+
+        这里只做"完全覆盖原区域"这一种最保守的代数恒等；切片只取回一部分
+        原区域时仍会保留 pad 与 slice 两个节点。
+        """
+        if op_name != "slice" or len(args) != 1:
+            return None
+        src = args[0]
+        pad = src.producer
+        if pad is None or pad.op.name != "pad" or len(pad.inputs) != 1:
+            return None
+        base = pad.inputs[0]
+        if not base.type.is_static:
+            return None
+        rank = src.type.rank
+        dim = int(attrs["dim"]) % rank
+        if int(pad.attrs["dim"]) % rank != dim:
+            return None
+        before = int(pad.attrs.get("before", 0))
+        start = int(attrs.get("start", 0))
+        stop = attrs.get("stop")
+        stop = src.type.shape[dim] if stop is None else int(stop)
+        if start != before or stop != before + base.type.shape[dim]:
+            return None
+        if out_type != base.type:
+            return None
+        return base
 
     def output(self, value: Value, name: Optional[str] = None) -> None:
         """声明图输出。name 只是对外暴露的别名，不改变 SSA 名。
