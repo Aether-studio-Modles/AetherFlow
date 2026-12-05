@@ -761,6 +761,16 @@ for _name, _ref, _doc in (
     ("log2", _ieee_math(np.log2), "以 2 为底的对数"),
     ("log10", _ieee_math(np.log10), "以 10 为底的对数"),
     ("sqrt", _ieee_math(np.sqrt), "平方根"),
+    # 平方 / 倒数 / 平方根倒数。三者都是归一化、注意力缩放与 RMSNorm 里
+    # 反复出现的形态，设备端各有一条单指令（``x*x`` / ``1/x`` / ``rsqrtf``），
+    # 定义域外（除以 0、对负数开方）按 IEEE 返回 inf / NaN，与 sqrt 同口径。
+    ("square", _ieee_math(np.square), "平方 x²"),
+    ("reciprocal", _ieee_math(lambda x: 1.0 / x), "倒数 1/x：0 处为 inf"),
+    (
+        "rsqrt",
+        _ieee_math(lambda x: 1.0 / np.sqrt(x)),
+        "平方根倒数 1/sqrt(x)：0 处为 inf，负数出 NaN",
+    ),
     # 三角族。RoPE 的位置编码要按位置算 sin / cos，缺了它构建 Llama / Qwen
     # 的前向就得把整张表退化成"主机算好再喂常量"，图就无法按 seq_len 重建。
     # 定义域外的 inf 按 IEEE 返回 NaN（与设备端 sinf / cosf 一致），

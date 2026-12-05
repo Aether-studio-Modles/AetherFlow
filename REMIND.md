@@ -3922,3 +3922,35 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
 - 明确没做：真机执行（本机无 GPU）。
 - 全量回归 `4067 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
   通过。
+
+### 5.58 square / reciprocal / rsqrt 一元算子（2026-12-05）
+
+**语义**：
+- 参考 `np.square`、`1/x`、`1/np.sqrt(x)`。后两者定义域外按 IEEE 返回：
+  0 的倒数是 inf，负数开方是 NaN；用 `_ieee_math` 包住，宿主上不打
+  RuntimeWarning，与 `log` / `sqrt` 同口径。
+- 反向：`d(x²)/dx = 2x`；`d(1/x)/dx = -1/x²`；
+  `d(x^-0.5)/dx = -0.5/(x·sqrt(x))`。最后一条刻意不写 `x ** -1.5`——
+  IR 没有 pow，且 `x·sqrt(x)` 在设备端复用已有的 `mul` / `sqrt` 语义
+  （负数时两边都出 NaN）。
+
+**改动面**：与 5.56 / 5.57 同一条登记面——`ir/ops.py` 一元表、
+`ir/grad_rules.py` 的 `@vjp`、`lower/kernels/elementwise.py` 与
+`backends/cuda/codegen.py` 两处 `UNARY_EXPR`、`device_elementwise.py` 的
+`_op_*` 与 `device_backend.py` 注册、`GPU_OPS` / `_ELEMENTWISE_TUNABLE_OPS` /
+`BF16_OPS` / `_ELEMENTWISE_OPS`。conformance 加 3 条；`reciprocal` /
+`rsqrt` 的输入取正，避开 0 处的 inf 与负数处的 NaN——确定性检查用
+`np.array_equal`，NaN 会被误判成"两次结果不同"。
+
+**验证**：
+- `TestSquareReciprocalRsqrt` 3 条：前向与 numpy 对拍（含 f64 的
+  `1e-15` 相对误差）；`rsqrt` 的 0 → inf、负数 → NaN、4 → 0.5；三个反向
+  与解析式、数值梯度对拍。
+- `TestDeviceSquareReciprocalRsqrtKernel` 2 条：f32 / f16 / HIP 渲染含
+  `(x) * (x)` / `1.f / (x)` / `rsqrtf(x)` 且无占位符残留、f16 走
+  `af_ld_h`、HIP 用 `_Float16`；三张精度表与可调优表都登记。
+- 明确没做：真机执行（本机无 GPU）。
+- README 里顺带校正了三处随算子增长而滞后的计数：IR 139、CUDA 承接
+  137、bf16 52、VJP 84。
+- 全量回归 `4072 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
+  通过。

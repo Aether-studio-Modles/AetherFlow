@@ -1593,6 +1593,53 @@ class TestLogFamily(unittest.TestCase):
             np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
 
 
+class TestSquareReciprocalRsqrt(unittest.TestCase):
+    """``square`` / ``reciprocal`` / ``rsqrt``：前向语义与导数。"""
+
+    def test_forward_matches_numpy(self):
+        xs = np.array(
+            [[-2.5, -0.5, 0.25, 0.5], [1.0, 2.0, 4.0, 8.0]], dtype=np.float64
+        )
+        cases = (
+            ("square", np.square, xs),
+            ("reciprocal", lambda v: 1.0 / v, xs),
+            ("rsqrt", lambda v: 1.0 / np.sqrt(v), np.abs(xs) + 0.25),
+        )
+        for name, fn, values in cases:
+            g = Graph(name + "_fwd")
+            x = g.input("x", f64[2, 4])
+            g.output(g.add_node(name, [x]), "y")
+            out = _run(g, {"x": values})["y"]
+            np.testing.assert_allclose(out, fn(values), rtol=1e-15, atol=0)
+
+    def test_domain_edges_follow_ieee(self):
+        """0 的倒数 / 平方根倒数为 inf，负数开方为 NaN，且不打运行时警告。"""
+        xs = np.array([0.0, -1.0, 4.0], dtype=np.float64)
+        g = Graph("rsqrt_edges")
+        x = g.input("x", f64[3])
+        g.output(g.add_node("rsqrt", [x]), "y")
+        out = _run(g, {"x": xs})["y"]
+        self.assertTrue(np.isinf(out[0]) and out[0] > 0)
+        self.assertTrue(np.isnan(out[1]))
+        np.testing.assert_allclose(out[2], 0.5, rtol=1e-15)
+
+    def test_backward_matches_analytic(self):
+        xs = np.array([0.25, 0.5, 1.0, 2.0])
+        cases = (
+            ("square", xs, lambda v: 2.0 * v),
+            ("reciprocal", xs, lambda v: -1.0 / (v * v)),
+            ("rsqrt", xs, lambda v: -0.5 / (v * np.sqrt(v))),
+        )
+        for name, values, expected in cases:
+            g = Graph(name + "_grad")
+            x = g.input("x", f64[4])
+            g.output(g.add_node(name, [x]), "y")
+            analytic = _analytic_grad(g, {"x": values.copy()}, ["x"])[0]
+            np.testing.assert_allclose(analytic, expected(values), rtol=1e-12, atol=1e-12)
+            numeric = _numeric_grad(g, {"x": values.copy()}, "x")
+            np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
+
+
 class TestArgMin(unittest.TestCase):
     """``argmin``：输出 i32，并列取第一次出现，不可导。"""
 

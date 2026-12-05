@@ -311,6 +311,17 @@ class _ElementwiseMixin:
     def _op_sqrt(self, node, args, attrs):
         return self._unary("sqrt", args)
 
+    def _op_square(self, node, args, attrs):
+        return self._unary("square", args)
+
+    def _op_reciprocal(self, node, args, attrs):
+        """倒数：0 处按 IEEE 得 inf，与参考层的 ``1/x`` 同口径。"""
+        return self._unary("reciprocal", args)
+
+    def _op_rsqrt(self, node, args, attrs):
+        """平方根倒数：``rsqrtf`` 在 0 处得 inf、负数出 NaN。"""
+        return self._unary("rsqrt", args)
+
     def _op_neg(self, node, args, attrs):
         return self._unary("neg", args)
 

@@ -44,7 +44,8 @@ CUDA_OPS: FrozenSet[str] = GPU_OPS
 # 不在表里的 bf16 算子会被 ``invoke`` 明确拒绝（不做隐式降级）。
 BF16_OPS: FrozenSet[str] = frozenset({
     "add", "sub", "mul", "div", "eq", "ne", "lt", "le", "gt", "ge", "where",
-    "relu", "silu", "exp", "log", "log1p", "log2", "log10", "sqrt", "sin", "cos", "neg", "abs",
+    "relu", "silu", "exp", "log", "log1p", "log2", "log10", "sqrt", "square",
+    "reciprocal", "rsqrt", "sin", "cos", "neg", "abs",
     "tanh", "sigmoid", "erf", "gelu", "clamp", "step", "spike",
     "sign", "round", "floor", "ceil",
     "constant", "cast", "broadcast_to", "reshape", "transpose", "slice",

@@ -148,6 +148,10 @@ UNARY_EXPR = {
     "log2": lambda x: Call("log2f", (x,)),
     "log10": lambda x: Call("log10f", (x,)),
     "sqrt": lambda x: Call("sqrtf", (x,)),
+    # 平方 / 倒数 / 平方根倒数：与 ``cuda/codegen.py`` 的一元表逐 token 对齐。
+    "square": lambda x: Bin("*", Paren(x), Paren(x)),
+    "reciprocal": lambda x: Bin("/", Num("1.f"), Paren(x)),
+    "rsqrt": lambda x: Call("rsqrtf", (x,)),
     # 三角族：RoPE 的 sin / cos 表由这两个算子按位置生成。
     "sin": lambda x: Call("sinf", (x,)),
     "cos": lambda x: Call("cosf", (x,)),

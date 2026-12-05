@@ -442,6 +442,36 @@ def _sqrt(ctx):
     return (b.add_node("div", [ctx.g, b.add_node("mul", [two, ctx.output])]),)
 
 
+@vjp("square")
+def _square(ctx):
+    """d/dx x² = 2x。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    two = _const(b, 2.0, ctx.output.type.dtype)
+    return (b.add_node("mul", [g, b.add_node("mul", [two, x])]),)
+
+
+@vjp("reciprocal")
+def _reciprocal(ctx):
+    """d/dx (1/x) = -1/x²。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    denom = b.add_node("mul", [x, x])
+    return (b.add_node("neg", [b.add_node("div", [g, denom])]),)
+
+
+@vjp("rsqrt")
+def _rsqrt(ctx):
+    """d/dx x^-0.5 = -0.5·x^-1.5 = -0.5/(x·sqrt(x))。
+
+    不写 ``x ** -1.5``：IR 没有 pow，且 ``x·sqrt(x)`` 在设备端是两次单指令，
+    与 ``rsqrt`` 本身共用同一套 sqrt 语义（负数时两边都出 NaN）。
+    """
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    half = _const(b, 0.5, ctx.output.type.dtype)
+    denom = b.add_node("mul", [x, b.add_node("sqrt", [x])])
+    scaled = b.add_node("mul", [half, b.add_node("div", [g, denom])])
+    return (b.add_node("neg", [scaled]),)
+
+
 @vjp("erf")
 def _erf(ctx):
     """d/dx erf(x) = 2/sqrt(pi) * exp(-x^2)。"""
