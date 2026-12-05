@@ -3417,5 +3417,37 @@ NHWC 图上的 3x3 宽通道形状只能退回分块或 im2col。
 Winograd；HIP 仍未开放 winograd 实现。
 
 
+## 5.46 NHWC 融合版 Winograd
+
+**问题**：5.45 只接了四段版；显式 `conv_impl="winograd_fused"` 在 NHWC 图上
+仍被入口拒绝，想做 fused 的对照实验只能换回 NCHW。
+
+**做法**：
+- 内核：`winograd_fused(layout="nhwc")` 复用 5.45 的两组寻址——输入
+  `((n*H+ih)*W+iw)*C+c`、四个输出像素 `((n*HO+oh)*WO+ow)*O+oo`；`sv` / `U`
+  与线程分工（`TT*O` 个线程、共享内存 `16*C*TT*4`）完全不变。四个 `Store`
+  统一收口到 `to_out(oh, ow)`，NCHW 分支展开与改动前逐字相同。内核名带
+  `_nhwc` 后缀。
+- 设备路径：`_conv2d_winograd_fused(layout=...)` 只做三件事——`out` 形状切成
+  `(N,HO,WO,O)`、源码参数带 layout、launch 缓存键带 layout。权重变换与 `U`
+  驻留逻辑不受影响。
+- 入口：NHWC 白名单加入 `winograd_fused`，与四段版合并成同一分支（同样的
+  groups=1、f32、3x3 / stride=1 / dilation=1 判据，bias 融进写回）。auto
+  仍不选 Winograd。
+- HIP 不变：`_HIP_CONV_IMPLS` 本来就不含 winograd / winograd_fused。
+
+**验证**：
+- `tests/test_nhwc_native.py`：融合版的 `base` / `obase` / 四个 `Store` 渲染
+  断言与内核名；显式分派的实现选择按 `impl` 参数化，bias 与布局透传；几何 /
+  f16 / groups 三类拒绝同时对两个版本断言；未知实现改用 `cudnn`。
+- `tests/test_cuda_backend.py`：`TestCudaConvWinograd` 参数化到两个实现，
+  真机上均要求 NHWC 与 NCHW 逐位相等，并与参考实现按 1e-4 对拍。
+- 全量回归 `3999 tests / OK / 499 skipped`；ruff 通过。
+
+**明确没做**：NHWC 的 auto 仍不选 Winograd；HIP 仍未开放 winograd；融合版
+的 NHWC 路径暂不接执行计划的 `resident` 权重盒（NHWC 入口本来就不经过
+`_prepare_plan` 的卷积融合，行为与 5.45 的 NHWC 四段版一致）。
+
+
 
 

@@ -1861,29 +1861,32 @@ class TestCudaConvWinograd(CudaTestCase):
         return g, feed
 
     def test_nhwc_matches_nchw(self):
-        backend = CudaBackend(conv_impl="winograd")
-        for bias in (False, True):
-            with self.subTest(bias=bias):
-                g, feed = self._build(None, bias)
-                want = backend.execute(g, feed)["y"]
-                g2, feed2 = self._build("nhwc", bias)
-                feed2["x"] = np.transpose(feed["x"], (0, 2, 3, 1))
-                got = backend.execute(g2, feed2)["y"]
-                self.assertEqual(got.shape, (2, 8, 8, 4))
-                np.testing.assert_array_equal(
-                    np.transpose(got, (0, 3, 1, 2)), want
-                )
+        for impl in ("winograd", "winograd_fused"):
+            backend = CudaBackend(conv_impl=impl)
+            for bias in (False, True):
+                with self.subTest(impl=impl, bias=bias):
+                    g, feed = self._build(None, bias)
+                    want = backend.execute(g, feed)["y"]
+                    g2, feed2 = self._build("nhwc", bias)
+                    feed2["x"] = np.transpose(feed["x"], (0, 2, 3, 1))
+                    got = backend.execute(g2, feed2)["y"]
+                    self.assertEqual(got.shape, (2, 8, 8, 4))
+                    np.testing.assert_array_equal(
+                        np.transpose(got, (0, 3, 1, 2)), want
+                    )
 
     def test_matches_reference(self):
         """系数矩阵本身的正确性：与参考实现的直接卷积对拍。"""
-        backend = CudaBackend(conv_impl="winograd")
-        g, feed = self._build(None, True)
-        np.testing.assert_allclose(
-            backend.execute(g, feed)["y"],
-            self.ref.execute(g, feed)["y"],
-            rtol=1e-4,
-            atol=1e-4,
-        )
+        for impl in ("winograd", "winograd_fused"):
+            with self.subTest(impl=impl):
+                backend = CudaBackend(conv_impl=impl)
+                g, feed = self._build(None, True)
+                np.testing.assert_allclose(
+                    backend.execute(g, feed)["y"],
+                    self.ref.execute(g, feed)["y"],
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
 
 
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 cupy 与 CUDA 设备")

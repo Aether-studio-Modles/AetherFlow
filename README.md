@@ -263,7 +263,7 @@ fp8 QAT 的 conformance 与 QAT 小图前向 / 反向也在 V100 上对拍过，
 | 多卡 | 设备枚举 / 切换、跨卡拷贝、NCCL / RCCL 设备侧集合通信绑定（AllReduce / AllGather / ReduceScatter / Broadcast）、数据并行（5.331 起库可加载时**默认设备侧归约**：单进程多卡自动 `ncclCommInitAll`、每进程一卡自动 `ncclCommInitRank`；库缺失或显式 `collective="host"` 才经主机中转）、ZeRO-1/2/3 分片、GPipe / 1F1B 流水、张量并行（列 / 行并行 + attention 头切分，仅前向） |
 | 推理 | 固定块预填充、跨请求图缓存与权重驻留、前缀缓存、批量解码、**设备态解码**（`LMRunner(device_state=True)` / `ServingEngine(device_state=True)`：decode 状态常驻显存、每步只取回 logits，DESIGN 5.279～5.281；空闲 A800 24 层 81.2 → 8.2 ms/token，连续批处理 cap=8 时 66.1 → 491.6 tok/s）、束搜索、连续批处理、分块预填充（`ServingEngine(chunked_prefill=True)`：长 prompt 拆到多个解码步推进，已就绪的请求照常出 token，5.344）、采样面（top-p / 重复惩罚）、分页 KV cache + 增量注意力解码（含换出 / 换入、LRU 调度与共享前缀 `fork` / 写时复制：`PagedCacheManager` / `PagedDecodeScheduler`）、分页 KV 上的贪心生成闭环与自动前缀缓存（`PagedGenerator`：token 进 token 出，5.310 / 5.335）、落盘 / 跨进程前缀缓存（`DiskPrefixCache`，5.337/5.339）、贪心投机解码、OpenAI 兼容 HTTP 接口（`aetherflow.serve`：`/v1/completions`、`/v1/chat/completions`、SSE 流式） |
 | 调优 | 与后端无关的参数空间 / 搜索 / 配置库；逐元素 block、归约 block、conv2d 的 tile/roc/cb 与实现选择（tiled / im2col / implicit / winograd / grouped，5.37，实现并作为候选进离线搜索空间 5.41）、matmul 的批量维展开方式（strided / loop，5.38，并作为候选进离线搜索空间 5.39）；roofline 式成本模型（六项分解 + 可行性剪枝）先算再测，按估算排序只测前 N 个；配置库经 `SchedulePolicy` 在**执行期按形状签名命中**（显式 `set_tuning` → 构造参数 → 库 → 自动，5.333）；离线调优脚本与执行期共用 `signature.py` 的同一签名入口（5.40），写进去的键运行时能命中；实现类旋钮按容差对拍（换内核只差舍入，逐位比会误报，5.41） |
-| 工程 | conformance 套件、模糊测试、边界值用例、趋势聚合、Chrome Trace 导出（`python -m aetherflow.runtime.trace telemetry.json`）、NHWC 布局传播（`LayoutPropagation`）与设备端原生 NHWC 内核（conv2d 分块直算 + 5.42 分组直算 + 5.44 隐式 GEMM + 5.45 Winograd 四段版 + 池化前向 / 反向，5.334）、CI 四作业（含 wheel 构建与安装冒烟）、部署包、zip 硬件包 |
+| 工程 | conformance 套件、模糊测试、边界值用例、趋势聚合、Chrome Trace 导出（`python -m aetherflow.runtime.trace telemetry.json`）、NHWC 布局传播（`LayoutPropagation`）与设备端原生 NHWC 内核（conv2d 分块直算 + 5.42 分组直算 + 5.44 隐式 GEMM + 5.45 Winograd 四段版 + 5.46 融合版 + 池化前向 / 反向，5.334）、CI 四作业（含 wheel 构建与安装冒烟）、部署包、zip 硬件包 |
 
 ## 5. 性能现状（同机口径，不跨机外推）
 
@@ -348,7 +348,8 @@ GEMM + 输出变换
 L1/L2 吸收。5.45 把四段版接到 NHWC：显式 `conv_impl="winograd"` 且
 `layout="nhwc"` 时，输入变换按 `((n*H+ih)*W+iw)*C+c` 读、输出变换按
 `((n*HO+oh)*WO+ow)*O+o` 写，`U` / `V` / `M` 与 NCHW 完全一致，因此两种布局
-的结果逐位相等；auto 仍不选 Winograd，融合版 `winograd_fused` 也保持 NCHW。
+的结果逐位相等；5.46 把融合版也接到 NHWC（`conv_impl="winograd_fused"`），
+同样只换寻址，与四段版逐位一致。auto 仍不选 Winograd。
 复现：`python -m benchmarks.winograd_compare --rounds 3`（前两列是显式融合版，
 auto 的实际比值看 `benchmarks.conv_compare`）。
 
@@ -432,8 +433,9 @@ TVM 的主要差距：
   也有直算核；池化前向与反向均走 5.29 的原生 NHWC；f16 的 auto 仍走 im2col，
   5.43 起显式 `grouped` 可用直算核；5.44 起隐式 GEMM 也有 NHWC 版，分组时
   调用方逐组切片；5.45 起显式 `conv_impl="winograd"` 的四段版也有 NHWC 版，
-  只换输入读与输出写的寻址，`U` / `V` / `M` 仍是内部布局）。
-  NHWC 的 im2col 是逐 batch GEMM，融合版 Winograd（`winograd_fused`）、cuDNN
+  只换输入读与输出写的寻址，`U` / `V` / `M` 仍是内部布局；5.46 起融合版
+  `winograd_fused` 同样支持 NHWC，与四段版逐位一致）。
+  NHWC 的 im2col 是逐 batch GEMM，cuDNN
   与 NHWC 分块核的分组形态仍只有 NCHW；池化反向的原子累加不保证顺序。越界请求在算子入口显式报错，
   也没有 GEMM epilogue；
 - **国产卡后端**：天数（Iluvatar CoreX）与沐曦（MetaX C500）两个硬件包已各自

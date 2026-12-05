@@ -2995,14 +2995,15 @@ def winograd_output_source(epilogue=None, extra=(), layout: str = "nchw") -> Ker
     return winograd_output_transform(epilogue=epilogue, extra=extra, layout=layout)
 
 
-def winograd_fused_source(epilogue=None, extra=()) -> Kernel:
+def winograd_fused_source(epilogue=None, extra=(), layout: str = "nchw") -> Kernel:
     """融合版 Winograd：输入变换 + 乘加 + 输出变换，一次 launch。
 
     与上面三个内核只差"在哪算"：``V`` 不进全局缓冲而是留在共享内存，
     ``M`` 不进全局缓冲而是留在寄存器。数值与四段版逐位一致（同一组
     ``B`` / ``A`` / ``G`` 系数、同样的求和顺序）。
+    ``layout="nhwc"``（5.46）只换输入读与输出写的寻址。
     """
-    return winograd_fused(epilogue=epilogue, extra=extra)
+    return winograd_fused(epilogue=epilogue, extra=extra, layout=layout)
 
 
 def attention_source() -> Kernel:

@@ -2712,7 +2712,7 @@ def winograd_output_transform(epilogue=None, extra=(), layout: str = "nchw") -> 
     )
 
 
-def winograd_fused(epilogue=None, extra=()) -> Kernel:
+def winograd_fused(epilogue=None, extra=(), layout: str = "nchw") -> Kernel:
     """融合版 F(2x2,3x3)：一次 launch 走完输入变换、乘加与输出变换。
 
     4 段版（``winograd_input`` + 16 个 cuBLAS GEMM + ``winograd_output``）
@@ -2738,7 +2738,15 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
     边界与四段版逐条一致：越界采样读 0、``HO`` / ``WO`` 为奇数时最后一个
     tile 的右 / 下沿不写。``TT`` 是运行期标量，网格与线程数由调用方按
     ``TT * O`` 铺。
+
+    ``layout="nhwc"``（5.46）只换三处寻址：输入按
+    ``((n*H+ih)*W+iw)*C+c`` 读、四个输出像素按
+    ``((n*HO+oh)*WO+ow)*O+o`` 写、``out`` 的形状由调用方改成
+    ``(N,HO,WO,O)``。``sv`` / ``U`` 与布局无关，线程分工不变。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
     cell = _wino_cell
     acc = lambda row, col: Index("acc", _wino_pos(row, col))
     sv = lambda p, c, lt: Bin(
@@ -2760,11 +2768,22 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
         Bin("+", Bin("*", Var("tw"), Num("2")), Var("jj")),
         Var("PW"),
     )
-    src = Bin(
-        "+",
-        Var("base"),
-        Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw),
-    )
+    if nhwc:
+        src = Bin(
+            "+",
+            Var("base"),
+            Bin(
+                "*",
+                Paren(Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw)),
+                Var("C"),
+            ),
+        )
+    else:
+        src = Bin(
+            "+",
+            Var("base"),
+            Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw),
+        )
 
     def epi(value, channel):
         """写回前的 epilogue：把后继逐元素链（BN / 激活）内联在这里。
@@ -2773,6 +2792,13 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
         ``channel`` 是当前输出通道变量（``oo``），逐通道参数的索引由它给出。
         """
         return value if epilogue is None else epilogue(value, channel)
+
+    def to_out(oh, ow):
+        """输出像素地址：NCHW 是 ``obase + oh*WO + ow``，NHWC 再乘 ``O``。"""
+        offset = Bin("+", Bin("*", oh, Var("WO")), ow)
+        if nhwc:
+            return Bin("+", Var("obase"), Bin("*", Paren(offset), Var("O")))
+        return Bin("+", Var("obase"), offset)
 
     body = (
         Shared("float", "sv", extern=True),
@@ -2796,19 +2822,35 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
                 Let(
                     "const long long",
                     "base",
-                    Bin(
-                        "*",
-                        Cast(
-                            "long long",
-                            Paren(
+                    (
+                        Bin(
+                            "+",
+                            Bin(
+                                "*",
                                 Bin(
-                                    "+",
-                                    Bin("*", Var("n"), Var("C")),
-                                    Var("c"),
-                                )
+                                    "*",
+                                    Bin("*", Cast("long long", Var("n")), Var("H")),
+                                    Var("W"),
+                                ),
+                                Var("C"),
                             ),
-                        ),
-                        Bin("*", Var("H"), Var("W")),
+                            Var("c"),
+                        )
+                        if nhwc
+                        else Bin(
+                            "*",
+                            Cast(
+                                "long long",
+                                Paren(
+                                    Bin(
+                                        "+",
+                                        Bin("*", Var("n"), Var("C")),
+                                        Var("c"),
+                                    )
+                                ),
+                            ),
+                            Bin("*", Var("H"), Var("W")),
+                        )
                     ),
                 ),
                 ArrayDecl("float", "d", 16, None),
@@ -3094,16 +3136,32 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
         Let(
             "const long long",
             "obase",
-            Bin(
-                "*",
-                Paren(
+            (
+                Bin(
+                    "+",
                     Bin(
-                        "+",
-                        Bin("*", Cast("long long", Var("n")), Var("O")),
-                        Var("oo"),
-                    )
-                ),
-                Bin("*", Cast("long long", Var("HO")), Var("WO")),
+                        "*",
+                        Bin(
+                            "*",
+                            Bin("*", Cast("long long", Var("n")), Var("HO")),
+                            Var("WO"),
+                        ),
+                        Var("O"),
+                    ),
+                    Var("oo"),
+                )
+                if nhwc
+                else Bin(
+                    "*",
+                    Paren(
+                        Bin(
+                            "+",
+                            Bin("*", Cast("long long", Var("n")), Var("O")),
+                            Var("oo"),
+                        )
+                    ),
+                    Bin("*", Cast("long long", Var("HO")), Var("WO")),
+                )
             ),
         ),
         Let("const int", "oy", Bin("*", Var("th"), Num("2"))),
@@ -3118,30 +3176,14 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
                     (
                         Store(
                             "out",
-                            Bin(
-                                "+",
-                                Var("obase"),
-                                Bin(
-                                    "+",
-                                    Bin("*", Var("row1"), Var("WO")),
-                                    Var("col1"),
-                                ),
-                            ),
+                            to_out(Var("row1"), Var("col1")),
                             epi(Bin("+", Var("y11"), Var("bv")), Var("oo")),
                         ),
                     ),
                 ),
                 Store(
                     "out",
-                    Bin(
-                        "+",
-                        Var("obase"),
-                        Bin(
-                            "+",
-                            Bin("*", Var("row1"), Var("WO")),
-                            Var("ox"),
-                        ),
-                    ),
+                    to_out(Var("row1"), Var("ox")),
                     epi(Bin("+", Var("y10"), Var("bv")), Var("oo")),
                 ),
             ),
@@ -3151,31 +3193,19 @@ def winograd_fused(epilogue=None, extra=()) -> Kernel:
             (
                 Store(
                     "out",
-                    Bin(
-                        "+",
-                        Var("obase"),
-                        Bin(
-                            "+",
-                            Bin("*", Var("oy"), Var("WO")),
-                            Var("col1"),
-                        ),
-                    ),
+                    to_out(Var("oy"), Var("col1")),
                     epi(Bin("+", Var("y01"), Var("bv")), Var("oo")),
                 ),
             ),
         ),
         Store(
             "out",
-            Bin(
-                "+",
-                Var("obase"),
-                Bin("+", Bin("*", Var("oy"), Var("WO")), Var("ox")),
-            ),
+            to_out(Var("oy"), Var("ox")),
             epi(Bin("+", Var("y00"), Var("bv")), Var("oo")),
         ),
     )
     return Kernel(
-        name="winograd_fused",
+        name="winograd_fused_nhwc" if nhwc else "winograd_fused",
         params=(
             Tensor("x", type_name="float"),
             Tensor("w", type_name="float"),

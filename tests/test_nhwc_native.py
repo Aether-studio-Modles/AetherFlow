@@ -24,6 +24,7 @@ from aetherflow.lower.kernels.conv import (
     conv2d_implicit,
     conv2d_tiled,
     im2col,
+    winograd_fused,
     winograd_input_transform,
     winograd_output_transform,
 )
@@ -61,6 +62,8 @@ class TestKernelDescriptions(unittest.TestCase):
         self.assertEqual(
             winograd_output_transform(layout="nhwc").name, "winograd_output_nhwc"
         )
+        self.assertEqual(winograd_fused().name, "winograd_fused")
+        self.assertEqual(winograd_fused(layout="nhwc").name, "winograd_fused_nhwc")
 
     def test_unknown_layout_is_refused(self):
         for factory in (
@@ -71,6 +74,7 @@ class TestKernelDescriptions(unittest.TestCase):
             avgpool2d,
             winograd_input_transform,
             winograd_output_transform,
+            winograd_fused,
         ):
             with self.assertRaises(ValueError):
                 factory(layout="chw")
@@ -190,6 +194,16 @@ class TestKernelDescriptions(unittest.TestCase):
         self.assertIn("y[obase + (long long)(oh) * WO + ow]", nchw_out)
         self.assertIn("y[obase + ((long long)(oh) * WO + ow) * O]", nhwc_out)
 
+        nchw_f = _src(winograd_fused())
+        nhwc_f = _src(winograd_fused(layout="nhwc"))
+        self.assertIn("winograd_fused", nchw_f)
+        self.assertNotIn("winograd_fused_nhwc", nchw_f)
+        self.assertIn("winograd_fused_nhwc", nhwc_f)
+        self.assertIn("(long long)(n * C + c) * H * W", nchw_f)
+        self.assertIn("(long long)n * H * W * C + c", nhwc_f)
+        self.assertIn("out[obase + row1 * WO + col1]", nchw_f)
+        self.assertIn("out[obase + (row1 * WO + col1) * O]", nhwc_f)
+
 
 class TestSignature(unittest.TestCase):
     """布局进签名：同一形状的两种排列不能共用调优结果。"""
@@ -230,13 +244,13 @@ class TestEntryRefusals(unittest.TestCase):
         return backend._conv2d_nhwc(x, weight, None, attrs)
 
     def test_unknown_impl_is_refused(self):
-        """NHWC 只认这六种实现；融合版 Winograd 与 cuDNN 仍只有 NCHW。"""
+        """NHWC 只认这七种实现；cuDNN 没有 NHWC 内核，显式指定时明确失败。"""
         x = np.zeros((1, 8, 8, 3), np.float32)
         weight = np.zeros((4, 3, 3, 3), np.float32)
         with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="winograd_fused"), x, weight)
+            self._call(_bare(conv_impl="cudnn"), x, weight)
         self.assertIn("NHWC", str(ctx.exception))
-        self.assertIn("winograd_fused", str(ctx.exception))
+        self.assertIn("cudnn", str(ctx.exception))
 
     def test_indivisible_groups_is_refused(self):
         """5.42：NHWC 分组只要通道能被 groups 整除，不再一律拒绝。"""
@@ -410,46 +424,59 @@ class TestEntryRefusals(unittest.TestCase):
         )
 
     def test_winograd_single_group_uses_layout(self):
-        """5.45：显式 winograd 直接把布局透传给四段版，bias 融进写回。"""
-        backend = _bare(conv_impl="winograd")
-        seen = {}
+        """5.45 / 5.46：显式 winograd 把布局透传给对应版本，bias 融进写回。"""
+        for impl, attr in (
+            ("winograd", "_conv2d_winograd"),
+            ("winograd_fused", "_conv2d_winograd_fused"),
+        ):
+            with self.subTest(impl=impl):
+                backend = _bare(conv_impl=impl)
+                seen = {}
 
-        def fake_winograd(x, weight, bias, *, layout="nchw", **dims):
-            seen.update(dims)
-            seen.update(layout=layout, bias=bias is not None)
-            return np.zeros((dims["n"], dims["ho"], dims["wo"], dims["o"]), np.float32)
+                def fake_winograd(x, weight, bias, *, layout="nchw", **dims):
+                    seen.update(dims)
+                    seen.update(layout=layout, bias=bias is not None)
+                    return np.zeros(
+                        (dims["n"], dims["ho"], dims["wo"], dims["o"]), np.float32
+                    )
 
-        backend._conv2d_winograd = fake_winograd
-        x = np.zeros((1, 8, 8, 3), np.float32)
-        weight = np.zeros((4, 3, 3, 3), np.float32)
-        bias = np.zeros((4,), np.float32)
-        out = backend._conv2d_nhwc(x, weight, bias, {"padding": 1})
-        self.assertEqual(seen["layout"], "nhwc")
-        self.assertTrue(seen["bias"])
-        self.assertEqual((seen["c"], seen["o"], seen["k"]), (3, 4, 27))
-        self.assertEqual(out.shape, (1, 8, 8, 4))
+                setattr(backend, attr, fake_winograd)
+                x = np.zeros((1, 8, 8, 3), np.float32)
+                weight = np.zeros((4, 3, 3, 3), np.float32)
+                bias = np.zeros((4,), np.float32)
+                out = backend._conv2d_nhwc(x, weight, bias, {"padding": 1})
+                self.assertEqual(seen["layout"], "nhwc")
+                self.assertTrue(seen["bias"])
+                self.assertEqual((seen["c"], seen["o"], seen["k"]), (3, 4, 27))
+                self.assertEqual(out.shape, (1, 8, 8, 4))
 
     def test_winograd_geometry_is_refused(self):
         """系数矩阵只对 3x3 / stride=1 / dilation=1 成立，不满足时明确失败。"""
         x = np.zeros((1, 8, 8, 3), np.float32)
         weight = np.zeros((4, 3, 5, 5), np.float32)
-        with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="winograd"), x, weight)
-        self.assertIn("3x3", str(ctx.exception))
+        for impl in ("winograd", "winograd_fused"):
+            with self.subTest(impl=impl):
+                with self.assertRaises(BackendCapabilityError) as ctx:
+                    self._call(_bare(conv_impl=impl), x, weight)
+                self.assertIn("3x3", str(ctx.exception))
 
     def test_float16_winograd_is_refused(self):
         x = np.zeros((1, 8, 8, 3), np.float16)
         weight = np.zeros((4, 3, 3, 3), np.float16)
-        with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="winograd"), x, weight)
-        self.assertIn("float32", str(ctx.exception))
+        for impl in ("winograd", "winograd_fused"):
+            with self.subTest(impl=impl):
+                with self.assertRaises(BackendCapabilityError) as ctx:
+                    self._call(_bare(conv_impl=impl), x, weight)
+                self.assertIn("float32", str(ctx.exception))
 
     def test_grouped_winograd_is_refused(self):
         x = np.zeros((1, 8, 8, 4), np.float32)
         weight = np.zeros((6, 2, 3, 3), np.float32)
-        with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="winograd"), x, weight, groups=2)
-        self.assertIn("groups=1", str(ctx.exception))
+        for impl in ("winograd", "winograd_fused"):
+            with self.subTest(impl=impl):
+                with self.assertRaises(BackendCapabilityError) as ctx:
+                    self._call(_bare(conv_impl=impl), x, weight, groups=2)
+                self.assertIn("groups=1", str(ctx.exception))
 
     def test_grouped_tiled_is_refused(self):
         x = np.zeros((1, 8, 8, 4), np.float32)

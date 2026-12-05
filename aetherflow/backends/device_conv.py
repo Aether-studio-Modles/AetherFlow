@@ -338,7 +338,8 @@ class _ConvMixin:
           也走直算核（存储按 f16 宽度，累加仍是 float）；
         - ``winograd``（5.45）：3x3 / stride=1 / dilation=1、groups=1 的 f32，
           仅显式指定时使用（auto 仍是分块 / im2col 二选一）。四段版
-          与 NCHW 共用同一组系数，只换输入读与输出写的寻址。
+          与 NCHW 共用同一组系数，只换输入读与输出写的寻址；融合版
+          ``winograd_fused`` 自 5.46 起同样支持 NHWC，两者数值逐位一致。
 
         cuDNN 没有 NHWC 内核，显式指定时明确失败，不静默换布局或换实现。
         """
@@ -363,11 +364,19 @@ class _ConvMixin:
             dtype=x.dtype,
             layout="nhwc",
         )
-        if impl not in ("auto", "tiled", "im2col", "grouped", "implicit", "winograd"):
+        if impl not in (
+            "auto",
+            "tiled",
+            "im2col",
+            "grouped",
+            "implicit",
+            "winograd",
+            "winograd_fused",
+        ):
             raise BackendCapabilityError(
                 "conv2d 的 NHWC 内核只有分块直算、im2col、分组直算、隐式 GEMM "
                 "与 Winograd（conv_impl='tiled' / 'im2col' / 'grouped' / "
-                "'implicit' / 'winograd' / 'auto'），"
+                "'implicit' / 'winograd' / 'winograd_fused' / 'auto'），"
                 f"收到 conv_impl={impl!r}"
             )
         x = self._contig(x)
@@ -422,9 +431,9 @@ class _ConvMixin:
                     "conv2d 的 NHWC 分块核只支持 groups=1；"
                     "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
                 )
-            if impl == "winograd":
+            if impl in ("winograd", "winograd_fused"):
                 raise BackendCapabilityError(
-                    "conv2d 的 NHWC Winograd 只支持 groups=1；"
+                    "conv2d 的 NHWC Winograd（四段版与融合版）只支持 groups=1；"
                     "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
                 )
             if impl == "grouped" or (x.dtype != cp.float16 and impl == "auto"):
@@ -460,22 +469,27 @@ class _ConvMixin:
                     )
         elif x.dtype == cp.float16:
             # 分块核与隐式核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
-            if impl in ("tiled", "implicit", "winograd"):
+            if impl in ("tiled", "implicit", "winograd", "winograd_fused"):
                 raise BackendCapabilityError(
                     f"conv2d 的 NHWC {impl} 内核只支持 float32；"
                     "f16 请用 conv_impl='auto' 或 'im2col'"
                 )
             out = self._conv2d_im2col_nhwc(x, weight, **dims)
-        elif impl == "winograd":
-            # 5.45：Winograd 的系数只对 3x3 / stride=1 / dilation=1 成立，
+        elif impl in ("winograd", "winograd_fused"):
+            # 5.45 / 5.46：Winograd 的系数只对 3x3 / stride=1 / dilation=1 成立，
             # 显式指定且不满足时明确失败（与 NCHW 版同一口径）。
             if not conv_winograd_supported(kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw):
                 raise BackendCapabilityError(
-                    "conv2d 的 NHWC winograd 内核只支持 3x3、stride=1、dilation=1，"
+                    f"conv2d 的 NHWC {impl} 内核只支持 3x3、stride=1、dilation=1，"
                     f"收到核 {kh}x{kw}、stride {(sh, sw)}、dilation {(dh, dw)}；"
                     "请用 conv_impl='auto' 或 'im2col'"
                 )
-            out = self._conv2d_winograd(x, weight, bias, layout="nhwc", **dims)
+            run = (
+                self._conv2d_winograd
+                if impl == "winograd"
+                else self._conv2d_winograd_fused
+            )
+            out = run(x, weight, bias, layout="nhwc", **dims)
             bias = None
         elif impl == "implicit":
             # 5.44：显式指定才走隐式 GEMM；auto 不赌未做 NHWC A/B 的选择
@@ -928,6 +942,7 @@ class _ConvMixin:
         epilogue=None,
         extra=(),
         extra_args=(),
+        layout: str = "nchw",
     ):
         """融合版 F(2x2,3x3)：两次 launch（权重变换 + 融合内核）。
 
@@ -949,6 +964,9 @@ class _ConvMixin:
 
         盒子里的 ``U`` 形状/dtype 与本次不符时同样重算并替换：那说明权重
         本身变了，旧 ``U`` 不能再用。
+
+        ``layout="nhwc"``（5.46）只切 ``out`` 形状并让内核按 NHWC 寻址；
+        ``U`` / ``sv`` 与布局无关，权重变换与线程分工都不变。
         """
         cp = self.cp
         th = cdiv(ho, 2)
@@ -981,14 +999,21 @@ class _ConvMixin:
                 else:
                     resident.append(u)
 
-        out = cp.empty((n, o, ho, wo), dtype=x.dtype)
+        out = cp.empty(
+            (n, ho, wo, o) if layout == "nhwc" else (n, o, ho, wo),
+            dtype=x.dtype,
+        )
         key = ("winograd_fused", dtype_key)
+        if layout != "nchw":
+            key += (("layout", layout),)
         if epilogue is not None:
             key += ((tuple(extra),),)
         kernel = self._kernel(
             key,
             lambda: self.codegen.render(
-                self.codegen.winograd_fused_source(epilogue=epilogue, extra=extra),
+                self.codegen.winograd_fused_source(
+                    epilogue=epilogue, extra=extra, layout=layout
+                ),
                 x.dtype,
             ),
             "winograd_fused",
