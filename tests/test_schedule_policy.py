@@ -198,6 +198,36 @@ class TestSchedulePolicy(unittest.TestCase):
         policy = SchedulePolicy.from_backend(_FakeBackend(), ConfigStore())
         self.assertEqual(policy.overlay({"block": None}, {"block": 128}), {"block": None})
 
+    def test_overlay_string_kind(self):
+        """``impl`` 是字符串键：不能按"正整数"校验（5.37）。"""
+        policy = SchedulePolicy.from_backend(_FakeBackend(), ConfigStore())
+        merged = policy.overlay(
+            {"impl": "implicit"},
+            {"impl": None, "tile_w": None},
+            kinds={"impl": str},
+        )
+        self.assertEqual(merged, {"impl": "implicit", "tile_w": None})
+        self.assertEqual(
+            policy.overlay({"impl": None}, {"impl": "tiled"}, kinds={"impl": str}),
+            {"impl": None},
+        )
+
+    def test_overlay_string_kind_rejects_bad_values(self):
+        policy = SchedulePolicy.from_backend(_FakeBackend(), ConfigStore())
+        for value in ("", 128, True, 1.5):
+            with self.assertRaises(ValueError):
+                policy.overlay({"impl": value}, {"impl": None}, kinds={"impl": str})
+
+    def test_overlay_int_keys_keep_old_check_with_kinds(self):
+        """声明了 ``impl`` 是字符串，不影响同一份记录里整型键的校验。"""
+        policy = SchedulePolicy.from_backend(_FakeBackend(), ConfigStore())
+        with self.assertRaises(ValueError):
+            policy.overlay(
+                {"impl": "tiled", "tile_w": 0},
+                {"impl": None, "tile_w": None},
+                kinds={"impl": str},
+            )
+
 
 class TestBackendWiring(unittest.TestCase):
     def test_launch_block_uses_store_when_auto(self):
@@ -279,6 +309,124 @@ class TestBackendWiring(unittest.TestCase):
             {"tile_w": None, "roc": None, "cb": None},
         )
         self.assertEqual(merged, {"tile_w": 32, "roc": 2, "cb": 16})
+
+
+class TestConvImplFromStore(unittest.TestCase):
+    """conv2d 的实现选择也能由配置库覆盖（5.37）。
+
+    优先级与分块核三个旋钮一致：显式构造参数 → 库 → 自动。区别只在签名：
+    实现按整个 ``conv2d_signature``（含 groups / layout）命中，因为同一个形状
+    下分块核能用、Winograd 未必能用。
+    """
+
+    SHAPE = (2, 3, 8, 8)
+    WEIGHT = (4, 3, 3, 3)
+
+    def _backend(self, impl="auto", store=None, conv_impls=None):
+        backend = _bare_backend(store)
+        backend.conv_impl = impl
+        if conv_impls is not None:
+            backend.CONV_IMPLS = conv_impls
+        return backend
+
+    def _resolve(self, backend, **overrides):
+        kwargs = dict(
+            stride=(1, 1),
+            padding=(0, 0),
+            dilation=(1, 1),
+            groups=1,
+            dtype="float32",
+            layout="nchw",
+        )
+        kwargs.update(overrides)
+        shape = kwargs.pop("x_shape", self.SHAPE)
+        weight = kwargs.pop("weight_shape", self.WEIGHT)
+        return backend._resolve_conv_impl(shape, weight, **kwargs)
+
+    def _store(self, config, **signature_overrides):
+        store = ConfigStore()
+        store.put(
+            _record(
+                "conv2d",
+                conv2d_signature(
+                    self.SHAPE, self.WEIGHT, dtype="float32", **signature_overrides
+                ),
+                config,
+            )
+        )
+        return store
+
+    def test_no_policy_returns_auto(self):
+        self.assertEqual(self._resolve(self._backend()), "auto")
+
+    def test_library_impl_is_used(self):
+        backend = self._backend(store=self._store({"impl": "implicit"}))
+        self.assertEqual(self._resolve(backend), "implicit")
+        self.assertEqual(backend.schedule_policy().stats()["hit"], 1)
+
+    def test_library_none_means_auto(self):
+        backend = self._backend(store=self._store({"impl": None}))
+        self.assertEqual(self._resolve(backend), "auto")
+
+    def test_explicit_impl_wins_and_skips_lookup(self):
+        backend = self._backend("im2col", self._store({"impl": "implicit"}))
+        self.assertEqual(self._resolve(backend), "im2col")
+        self.assertEqual(backend.schedule_policy().stats()["lookup"], 0)
+
+    def test_library_impl_must_be_known(self):
+        backend = self._backend(store=self._store({"impl": "bogus"}))
+        with self.assertRaises(ValueError):
+            self._resolve(backend)
+
+    def test_library_rejects_cudnn(self):
+        backend = self._backend(
+            store=self._store({"impl": "cudnn"}),
+            conv_impls=(
+                "auto",
+                "im2col",
+                "tiled",
+                "implicit",
+                "winograd",
+                "cudnn",
+            ),
+        )
+        with self.assertRaises(ValueError):
+            self._resolve(backend)
+
+    def test_library_rejects_grouped_without_groups(self):
+        backend = self._backend(
+            store=self._store({"impl": "grouped"}),
+            conv_impls=(
+                "auto",
+                "im2col",
+                "tiled",
+                "implicit",
+                "winograd",
+                "grouped",
+            ),
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self._resolve(backend)
+        self.assertIn("只适用于分组卷积", str(ctx.exception))
+
+    def test_tile_knobs_in_same_record_are_not_unknown(self):
+        """同一份记录里的分块旋钮属于这个算子，不该记成未知参数。"""
+        backend = self._backend(store=self._store({"impl": "tiled", "tile_w": 32}))
+        self.assertEqual(self._resolve(backend), "tiled")
+        self.assertEqual(backend.schedule_policy().stats()["unknown"], 0)
+
+    def test_layout_part_of_lookup(self):
+        store = self._store({"impl": "implicit"}, layout="nhwc")
+        backend = self._backend(store=store)
+        # NCHW 查不到记录；同一个形状换 NHWC 才能命中（寻址不同，不能复用）
+        self.assertEqual(self._resolve(backend), "auto")
+        self.assertEqual(self._resolve(backend, layout="nhwc"), "implicit")
+
+    def test_groups_part_of_lookup(self):
+        store = self._store({"impl": "im2col"}, groups=2)
+        backend = self._backend(store=store)
+        self.assertEqual(self._resolve(backend), "auto")
+        self.assertEqual(self._resolve(backend, groups=2), "im2col")
 
 
 if __name__ == "__main__":

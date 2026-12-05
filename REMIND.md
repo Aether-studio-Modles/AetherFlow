@@ -3027,5 +3027,52 @@ Transformer 的 attention bias、VAE 的边缘填充里很常见，拒绝意味�
 （输入 dtype 决定常量 dtype，i32 只校验整值）；没有新增设备内核
 （`constant` / `broadcast_to` / `concat` 的既有设备路径直接复用）。
 
+## 5.37 conv2d 的实现选择接入配置库
+
+**问题**：5.333 把配置库接到执行期，但只覆盖逐元素 / 归约的 block 与
+conv2d 的 tile / roc / cb。实现选择（tiled / im2col / implicit / winograd /
+grouped）仍只由构造参数 `conv_impl` 决定：要么全局一刀切，要么改代码。
+离线搜索已经知道某个形状下哪条实现更快，却没有路径落到执行期。
+
+**做法**：
+
+- `SchedulePolicy.overlay` 增加 `kinds` 参数，给字符串键（`impl`）声明类型；
+  其余键仍按"正整数或 None"校验，旧记录的报错口径不变。
+- `_ConvMixin._resolve_conv_impl`：显式 `conv_impl != "auto"` 直接返回（对照
+  实验不受库干扰）；否则按 `conv2d_signature`（含 groups / layout）查库，
+  库里的 `impl` 为 `None` 时回到 auto。入口解析一次，之后所有分派用局部
+  `impl`，不再读 `self.conv_impl`。
+- 白名单用后端自己的 `CONV_IMPLS`，排除 `auto` 与 `cudnn`：前者不是实现，
+  后者要判断运行库是否存在、是否在 CUDA Graph 捕获期，仍走构造参数。
+  非白名单值、以及 groups=1 时的 `grouped` 明确报错，不静默回落。
+- `_pick_conv_kernel` / `_use_tiled_conv` 增加 `impl=None` 参数，`None` 时
+  回退 `self.conv_impl`——执行计划预解析（`_winograd_static`）不查库，保持
+  旧行为。
+- `_conv2d_tiled` 的 overlay 一并申明 `impl` 键，避免同一份记录里的 `impl`
+  被记成未知参数、把 `unknown` 统计冲高。
+- NHWC 入口同样解析；库给出 `implicit` / `winograd` / `grouped` 等 NHWC
+  没有的实现时，沿用原有的明确报错。
+- cuDNN 的自动判断改为 `impl in ("auto", "cudnn")`：库覆盖成自研实现时不再
+  被 `_pick_cudnn` 抢走。
+
+**验证**：
+
+- `tests/test_schedule_policy.py` 新增 13 条：`overlay` 字符串键（合法 / 空串
+  与整型非法 / 同记录整型键仍校验）、库命中 implicit、值为 None 回 auto、
+  显式 `conv_impl` 覆盖且不查库、非白名单与 `cudnn` / `grouped`+groups=1
+  报错、`impl` 与 tile 键同记录时 unknown=0、layout 与 groups 参与命中。
+  单文件 `39 passed`。
+- `tests/test_conv_impl_pick.py` `24 passed`（`_pick_conv_kernel` 新增
+  `impl` 参数后无回归）。
+- 全量回归：`3437 passed / 495 skipped / 583 subtests`，0 失败。
+- WSL HIP 冒烟：`(1,3,8,8)` conv 在库里写 `{"impl": "im2col"}`，入口解析为
+  `im2col`、`unknown=0`，输出与 auto 逐位一致（max diff 0.0）。
+- `README.md` 调优段与差距段同步：conv2d 的实现选择已接库；matmul 仍未接。
+
+**明确没做**：不把 `impl` 放进 `tuning/cost.py` 的搜索空间（成本模型只认
+tiled 的三个旋钮）；不支持库指定 `cudnn`；执行计划的 `_winograd_static`
+仍按构造参数预解析（库覆盖只在执行期生效）；matmul 与 NHWC 分组 / f16 的
+实现选择未接库。
+
 
 

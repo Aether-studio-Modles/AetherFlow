@@ -32,6 +32,74 @@ class _ConvMixin:
     # 卷积：分块直算 / im2col + cuBLAS
     # ------------------------------------------------------------------
 
+    def _resolve_conv_impl(
+        self,
+        x_shape,
+        weight_shape,
+        *,
+        stride,
+        padding,
+        dilation,
+        groups,
+        dtype,
+        layout,
+    ) -> str:
+        """这次 conv2d 用哪条实现：显式构造参数 → 配置库 → ``auto``。
+
+        只有构造时是 ``auto`` 才查库：显式指定实现说明调用方在做对照实验，
+        再叠库里的值会让"这次改了什么"说不清（与分块核三个旋钮同一口径）。
+
+        库里的值必须是本后端 ``CONV_IMPLS`` 中的显式实现。``auto`` 不是实现；
+        ``cudnn`` 也不接受——它要额外判断库是否可用、是否在 CUDA Graph
+        捕获期，这些属于构造参数（``conv_impl="cudnn"``）的职责。
+        """
+        if self.conv_impl != "auto":
+            return self.conv_impl
+        # 单测里用 ``object.__new__`` 拼的假后端没有这个字段；没有策略就是 auto。
+        policy = getattr(self, "_schedule_policy", None)
+        if policy is None or not policy.enabled:
+            return "auto"
+        cfg = self._scheduled_config(
+            "conv2d",
+            conv2d_signature(
+                x_shape,
+                weight_shape,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+                dtype=dtype,
+                layout=layout,
+            ),
+        )
+        if cfg is None:
+            return "auto"
+        # ``tile_w`` 等键一并带上：它们属于同一个算子，不该记成"未知参数"。
+        # 这里只取 ``impl``；分块核的旋钮仍由 ``_conv2d_tiled`` 自己查一次，
+        # 两处用同一个签名，命中同一条记录。
+        merged = policy.overlay(
+            cfg,
+            {"impl": None, "tile_w": None, "roc": None, "cb": None},
+            kinds={"impl": str},
+        )
+        value = merged["impl"]
+        if value is None:
+            return "auto"
+        allowed = tuple(
+            name for name in self.CONV_IMPLS if name not in ("auto", "cudnn")
+        )
+        if value not in allowed:
+            raise ValueError(
+                f"配置库中 conv2d 的 impl 值 {value!r} 不合法：只能是 {allowed} 之一"
+            )
+        if value == "grouped" and groups == 1:
+            # 显式构造参数允许这样写（既有行为），但库记录写错要暴露：
+            # groups=1 时 "grouped" 没有对应路径，静默走分块核等于调优没生效。
+            raise ValueError(
+                "配置库中 conv2d 的 impl='grouped' 只适用于分组卷积，收到 groups=1"
+            )
+        return value
+
     def _op_conv2d(self, node, args, attrs, *, resident=None):
         """NCHW conv2d，两条实现路径语义完全一致（交叉相关、不翻转核）。
 
@@ -114,11 +182,21 @@ class _ConvMixin:
             dw=dw,
             k=k,
         )
+        impl = self._resolve_conv_impl(
+            x.shape,
+            weight.shape,
+            stride=(sh, sw),
+            padding=(ph, pw),
+            dilation=(dh, dw),
+            groups=groups,
+            dtype=x.dtype,
+            layout=layout,
+        )
         # auto 模式下规模够大才用 cuDNN：卷积本体比自研核快数倍（5.69），但
         # 走框架要付描述符 / 算法查询 / 独立 bias 核的固定开销，1 GFLOP 以下
         # 反而更慢（5.252 的同形状 A/B）。加载不到或这一步失败都回落到自研路径。
         flops = 2.0 * n * o * ho * wo * k / 1e9
-        if self._pick_cudnn(x.dtype, groups, flops):
+        if impl in ("auto", "cudnn") and self._pick_cudnn(x.dtype, groups, flops):
             fast = self._conv2d_cudnn(x, weight, bias, **dims)
             if fast is not None:
                 return fast
@@ -126,9 +204,9 @@ class _ConvMixin:
             # 分块核与隐式 GEMM 核的 shared memory 与累加器都是 float，只覆盖
             # f32 路径。f16 走 im2col + hgemm：GEMM 内部同样是 f32 累加，
             # 语义不变。
-            if self.conv_impl in ("tiled", "implicit", "winograd", "winograd_fused"):
+            if impl in ("tiled", "implicit", "winograd", "winograd_fused"):
                 raise BackendCapabilityError(
-                    f"conv2d 的 {self.conv_impl} 内核只支持 float32；"
+                    f"conv2d 的 {impl} 内核只支持 float32；"
                     "f16 请用 conv_impl='auto' 或 'im2col'"
                 )
             kernel_kind = "im2col"
@@ -142,16 +220,16 @@ class _ConvMixin:
             # M40 上测到 cuBLAS 的 im2col 路径反超（g2 0.47×、g4 0.81×），
             # 而 HIP 上同一形状是直算核更快；跨厂商没有统一结论，想省列矩阵
             # 就显式指定 conv_impl="grouped"。im2col 仍是默认回落路径。
-            if self.conv_impl in ("tiled", "implicit", "winograd", "winograd_fused"):
+            if impl in ("tiled", "implicit", "winograd", "winograd_fused"):
                 raise BackendCapabilityError(
-                    f"conv2d 的 {self.conv_impl} 内核只支持 groups=1；"
+                    f"conv2d 的 {impl} 内核只支持 groups=1；"
                     "分组卷积请用 conv_impl='auto'、'grouped' 或 'im2col'"
                 )
-            if self.conv_impl == "grouped" or (self.conv_impl == "auto" and groups == c):
+            if impl == "grouped" or (impl == "auto" and groups == c):
                 kernel_kind = "grouped"
             else:
                 kernel_kind = "im2col"
-        elif self.conv_impl == "winograd":
+        elif impl == "winograd":
             # Winograd 的系数矩阵只对 3x3 / stride=1 / dilation=1 成立，
             # 显式指定时不支持就明确失败，不静默换成别的实现。
             if not conv_winograd_supported(kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw):
@@ -161,7 +239,7 @@ class _ConvMixin:
                     "请用 conv_impl='auto' 或 'im2col'"
                 )
             kernel_kind = "winograd"
-        elif self.conv_impl == "winograd_fused":
+        elif impl == "winograd_fused":
             # 融合版的适用面与四段版相同（同一组系数），额外受 shared 预算
             # 约束：``V`` 要整块留在共享内存里，``16*C*TT*4`` 字节。
             if not conv_winograd_supported(kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw):
@@ -179,7 +257,9 @@ class _ConvMixin:
                 )
             kernel_kind = "winograd_fused"
         else:
-            kernel_kind = self._pick_conv_kernel(weight_resident=resident is not None, **dims)
+            kernel_kind = self._pick_conv_kernel(
+                weight_resident=resident is not None, impl=impl, **dims
+            )
         bias_fused = False
         if kernel_kind == "grouped":
             # 分组直算在写回时融合 bias，与分块 / 隐式核一致
@@ -250,11 +330,24 @@ class _ConvMixin:
                 f"conv2d 的 NHWC 内核只支持 groups=1，收到 groups={groups}；"
                 "分组卷积请用 layout='nchw'"
             )
-        if self.conv_impl not in ("auto", "tiled", "im2col"):
+        sh, sw = _pair(attrs.get("stride", (1, 1)))
+        ph, pw = _pair(attrs.get("padding", (0, 0)))
+        dh, dw = _pair(attrs.get("dilation", (1, 1)))
+        impl = self._resolve_conv_impl(
+            x.shape,
+            weight.shape,
+            stride=(sh, sw),
+            padding=(ph, pw),
+            dilation=(dh, dw),
+            groups=groups,
+            dtype=x.dtype,
+            layout="nhwc",
+        )
+        if impl not in ("auto", "tiled", "im2col"):
             raise BackendCapabilityError(
                 "conv2d 的 NHWC 内核只有分块直算与 im2col"
                 "（conv_impl='tiled' / 'im2col' / 'auto'），"
-                f"收到 conv_impl={self.conv_impl!r}；请改用 layout='nchw'"
+                f"收到 conv_impl={impl!r}；请改用 layout='nchw'"
             )
         x = self._contig(x)
         weight = self._contig(weight)
@@ -264,9 +357,6 @@ class _ConvMixin:
             raise BackendCapabilityError(
                 f"conv2d 的 NHWC 输入通道 {c} 与权重通道 {cw} 不一致"
             )
-        sh, sw = _pair(attrs.get("stride", (1, 1)))
-        ph, pw = _pair(attrs.get("padding", (0, 0)))
-        dh, dw = _pair(attrs.get("dilation", (1, 1)))
         ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
         wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
         if ho <= 0 or wo <= 0:
@@ -298,13 +388,13 @@ class _ConvMixin:
         )
         if x.dtype == cp.float16:
             # 分块核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
-            if self.conv_impl == "tiled":
+            if impl == "tiled":
                 raise BackendCapabilityError(
                     "conv2d 的 NHWC 分块核只支持 float32；"
                     "f16 请用 conv_impl='auto' 或 'im2col'"
                 )
             out = self._conv2d_im2col_nhwc(x, weight, **dims)
-        elif self._use_tiled_conv(**dims):
+        elif self._use_tiled_conv(impl=impl, **dims):
             return self._conv2d_tiled(x, weight, bias, layout="nhwc", **dims)
         else:
             out = self._conv2d_im2col_nhwc(x, weight, **dims)
@@ -312,7 +402,7 @@ class _ConvMixin:
             out = self._binary("add", [out, bias.reshape(1, 1, 1, o)])
         return out
 
-    def _use_tiled_conv(self, *, n, o, k, kh, kw, ho, wo, **_ignored) -> bool:
+    def _use_tiled_conv(self, *, n, o, k, kh, kw, ho, wo, impl=None, **_ignored) -> bool:
         """是否走分块核。
 
         三条规则，每条都对应一个具体的失败模式：
@@ -325,10 +415,15 @@ class _ConvMixin:
         - shared 预算放不下一个输出通道：明确报错，不静默换实现。
 
         强制 ``conv_impl="tiled"`` 时跳过规模判断，只校验 shared 预算。
+
+        ``impl`` 是本次调用解析后的实现名（显式构造参数或配置库）。为
+        ``None`` 时回退到 ``self.conv_impl``，供不查库的调用方（执行计划预解析）
+        沿用旧行为。
         """
-        if self.conv_impl == "im2col":
+        impl = self.conv_impl if impl is None else impl
+        if impl == "im2col":
             return False
-        if self.conv_impl == "auto" and (
+        if impl == "auto" and (
             k < self.CONV_TILED_MIN_K
             or not conv_tiled_preferred(k, n * o * ho * wo)
         ):
@@ -342,7 +437,21 @@ class _ConvMixin:
         return True
 
     def _pick_conv_kernel(
-        self, *, n, o, k, kh, kw, ho, wo, c, sw, dw, weight_resident: bool = False, **_ignored
+        self,
+        *,
+        n,
+        o,
+        k,
+        kh,
+        kw,
+        ho,
+        wo,
+        c,
+        sw,
+        dw,
+        weight_resident: bool = False,
+        impl=None,
+        **_ignored,
     ) -> str:
         """在 winograd / tiled / implicit / im2col 之间选一个实现。
 
@@ -375,11 +484,15 @@ class _ConvMixin:
         ``weight_resident`` 表示这一层的权重来自常量节点、``U`` 可以驻留。
         它只改融合版的下限（c3 也划算，见 5.257），其余判据不变——图输入
         权重无法证明"值没变"，仍按 8 起。
+
+        ``impl`` 是本次调用解析后的实现名（显式构造参数或配置库），``None``
+        时回退到 ``self.conv_impl``——执行计划预解析不查库，沿用旧行为。
         """
-        if self.conv_impl == "implicit":
+        impl = self.conv_impl if impl is None else impl
+        if impl == "implicit":
             return "implicit"
         if (
-            self.conv_impl == "auto"
+            impl == "auto"
             and self.CONV_AUTO_WINOGRAD
             and conv_winograd_fused_preferred(
                 c=c,
@@ -399,13 +512,13 @@ class _ConvMixin:
         ):
             return "winograd_fused"
         if (
-            self.conv_impl == "auto"
+            impl == "auto"
             and self.CONV_AUTO_WINOGRAD
             and conv_winograd_preferred(k=k, kh=kh, kw=kw, sw=sw, dw=dw, work=n * o * ho * wo)
         ):
             return "winograd"
         if (
-            self.conv_impl == "auto"
+            impl == "auto"
             and self.CONV_AUTO_IMPLICIT_MID
             and conv_implicit_preferred(n=n, k=k, kh=kh, kw=kw, ho=ho, wo=wo)
             and conv_implicit_fits(
@@ -421,7 +534,7 @@ class _ConvMixin:
         ):
             return "implicit"
         if (
-            self.conv_impl == "auto"
+            impl == "auto"
             and self.CONV_AUTO_IMPLICIT
             and kh * kw > 1
             and k > CONV_TILED_MAX_K
@@ -437,7 +550,7 @@ class _ConvMixin:
             )
         ):
             return "implicit"
-        if self._use_tiled_conv(n=n, o=o, k=k, kh=kh, kw=kw, ho=ho, wo=wo):
+        if self._use_tiled_conv(n=n, o=o, k=k, kh=kh, kw=kw, ho=ho, wo=wo, impl=impl):
             return "tiled"
         return "im2col"
 
@@ -879,7 +992,11 @@ class _ConvMixin:
                 ),
             )
             if cfg is not None:
-                merged = policy.overlay(cfg, {"tile_w": None, "roc": None, "cb": None})
+                merged = policy.overlay(
+                    cfg,
+                    {"impl": None, "tile_w": None, "roc": None, "cb": None},
+                    kinds={"impl": str},
+                )
                 tile_w, roc, cb = merged["tile_w"], merged["roc"], merged["cb"]
         tiling = plan_conv_tiled(
             kh=kh,

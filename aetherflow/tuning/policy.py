@@ -144,7 +144,11 @@ class SchedulePolicy:
         return dict(config)
 
     def overlay(
-        self, config: Mapping[str, Any], current: Mapping[str, Any]
+        self,
+        config: Mapping[str, Any],
+        current: Mapping[str, Any],
+        *,
+        kinds: Optional[Mapping[str, type]] = None,
     ) -> Dict[str, Any]:
         """把 ``config`` 里**当前认识的键**盖到 ``current`` 上。
 
@@ -155,15 +159,26 @@ class SchedulePolicy:
         "预置的调优覆盖"，写坏了就该在应用它的那一刻暴露，而不是静默退回
         默认值、让人以为调优没生效。``None`` 是合法值，表示该项仍由计划层
         按形状推导。
+
+        ``kinds`` 给非整数的键声明类型（目前只有 conv2d 的 ``impl`` 是字符串）。
+        其余键仍按"正整数或 None"校验，保持旧记录的口径不变。
         """
         if not isinstance(config, Mapping):
             raise TypeError(f"config 必须是映射，得到 {type(config).__name__}")
+        kinds = {} if kinds is None else dict(kinds)
         merged = dict(current)
         for name, value in config.items():
             if name not in merged:
                 self._stats["unknown"] += 1
                 continue
-            if value is not None and (
+            if kinds.get(name) is str:
+                if value is not None and (
+                    not isinstance(value, str) or not value
+                ):
+                    raise ValueError(
+                        f"配置库中 {name} 的值 {value!r} 不合法：必须是非空字符串或 None"
+                    )
+            elif value is not None and (
                 isinstance(value, bool) or not isinstance(value, int) or value < 1
             ):
                 raise ValueError(
