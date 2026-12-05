@@ -1224,6 +1224,70 @@ def _searchsorted(
     return g.cast(total, dtype=i32)
 
 
+def _take_static_index(
+    g: Graph, x: Value, axis: int, index: int, keepdim: bool, node_name: str
+) -> Value:
+    """沿 ``axis`` 取单个静态下标；``keepdim=False`` 时把该维压掉。
+
+    IR 的 ``slice`` 保留维数，压维要再接一个 ``reshape``；两者都要求该维静态。
+    """
+    size = x.type.shape[axis]
+    if not isinstance(size, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 需要在第 {axis} 维取静态下标，但该维是符号维 {size!r}"
+        )
+    if not 0 <= index < size:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的下标 {index} 越界（第 {axis} 维长度 {size}）"
+        )
+    picked = g.slice(x, dim=axis, start=index, stop=index + 1)
+    if keepdim:
+        return picked
+    shape = list(x.type.shape)
+    shape.pop(axis)
+    return g.reshape(picked, shape=tuple(shape))
+
+
+def _median_along(
+    g: Graph, x: Value, axis: int, keepdim: bool, node_name: str
+) -> tuple:
+    """沿单轴取**较小**中位数，返回 ``(values, indices)``，含 NaN 时按 torch 传播。
+
+    torch 的 median 在偶数长度取较小的那个（升序下标 ``(n-1)//2``）。任何 NaN
+    都让值变成 NaN，且 indices 指向**第一个** NaN。IR 的 sort 把 NaN 排在末尾，
+    直接取中间下标在含 NaN 时会选中普通值，所以用掩码覆盖。
+    """
+    size = x.type.shape[axis]
+    if not isinstance(size, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 median 需要静态的第 {axis} 维，得到 {size!r}"
+        )
+    if size <= 0:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 median 不接受长度为 0 的第 {axis} 维"
+        )
+    mid = (size - 1) // 2
+    values = _take_static_index(
+        g, g.sort(x, axis=axis, descending=False), axis, mid, keepdim, node_name
+    )
+    indices = _take_static_index(
+        g, g.argsort(x, axis=axis, descending=False), axis, mid, keepdim, node_name
+    )
+    if x.type.dtype.is_float:
+        nan_mask = g.ne(x, x)
+        # bool 不能直接归约：先 cast 到 f32 再取 max（> 0 即存在 NaN）。
+        has_nan = g.gt(
+            g.reduce_max(g.cast(nan_mask, dtype=f32), axis=axis, keepdims=keepdim),
+            _scalar(g, 0.0, f32),
+        )
+        values = g.where(has_nan, _scalar(g, float("nan"), x.type.dtype), values)
+        first_nan = g.argmax(
+            g.cast(nan_mask, dtype=f32), axis=axis, keepdims=keepdim
+        )
+        indices = g.where(has_nan, first_nan, indices)
+    return values, indices
+
+
 def _logaddexp(g: Graph, a0: Value, a1: Value) -> Value:
     """``max + log1p(exp(-|a-b|))``。
 
@@ -2011,6 +2075,34 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             g.cast(g.logical_not(nan_mask), dtype=dtype), axis=axes, keepdims=keepdim
         )
         return g.div(total, count)
+
+    if target == "aten.nansum.default":
+        x = a(0)
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        dtype_arg = _aten_arg(args, kwargs, 3, "dtype", None)
+        if dtype_arg is not None:
+            x = g.cast(x, dtype=_to_dtype(dtype_arg))
+        elif x.type.dtype is boolean:
+            # torch 的 bool 求和落 int64；IR 只有 i32 载体（与全局口径一致）。
+            x = g.cast(x, dtype=i32)
+        rank = x.type.rank
+        if dim is None:
+            axes = tuple(range(rank))
+        elif isinstance(dim, int):
+            axes = (_norm_dim(dim, rank),)
+        else:
+            axes = tuple(_norm_dim(int(d), rank) for d in dim)
+        if not axes:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 nansum 传入了空 dim；IR 没有“零轴归约”语义"
+            )
+        nan_mask = g.ne(x, x)
+        zero = _scalar(g, 0.0, x.type.dtype)
+        # NaN 位置换成 0 再求和；没有 NaN 时与普通 sum 逐位相同。
+        return g.reduce_sum(
+            g.where(nan_mask, zero, x), axis=axes, keepdims=keepdim
+        )
 
     if target in ("aten.remainder.Tensor", "aten.remainder.Scalar"):
         x = a(0)
@@ -3148,6 +3240,48 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         desc = bool(_aten_arg(args, kwargs, 2, "descending", False))
         return g.argsort(x, axis=dim, descending=desc)
 
+    if target == "aten.kthvalue.default":
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"k", "dim", "keepdim"})
+        k = _aten_arg(args, kwargs, 1, "k", None)
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 2, "dim", -1)), x.type.rank)
+        keepdim = bool(_aten_arg(args, kwargs, 3, "keepdim", False))
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 kthvalue 需要正整数 k，得到 {k!r}"
+            )
+        size = x.type.shape[dim]
+        if isinstance(size, int) and k > size:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 kthvalue k={k} 超过第 {dim} 维长度 {size}"
+            )
+        # 升序排序后第 k 个即下标 k-1；稳定 argsort 的并列次序与 torch CPU 一致
+        # （第一个出现的并列元素）。
+        return (
+            _take_static_index(
+                g, g.sort(x, axis=dim, descending=False), dim, k - 1, keepdim, node.name
+            ),
+            _take_static_index(
+                g, g.argsort(x, axis=dim, descending=False), dim, k - 1, keepdim, node.name
+            ),
+        )
+
+    if target in ("aten.median.dim", "aten.median.default"):
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "keepdim"})
+        if target == "aten.median.default":
+            # 全局 median：先展平成 1D，结果形状为 ()（与 torch 一致）。
+            if not x.type.is_static:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的全局 median 需要静态形状，得到 {x.type.shape}"
+                )
+            flat = g.reshape(x, shape=(x.type.numel(),))
+            values, _ = _median_along(g, flat, 0, False, node.name)
+            return values
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 1, "dim", -1)), x.type.rank)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        return _median_along(g, x, dim, keepdim, node.name)
+
     if target == "aten.searchsorted.Tensor":
         # searchsorted(sorted_sequence, values)：边界在前、待查值在后。
         # bucketize(input, boundaries) 的顺序正好相反，所以两者分开处理。
@@ -3192,6 +3326,15 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         if dtype_arg is not None:
             x = g.cast(x, dtype=_to_dtype(dtype_arg))
         return g.cumsum(x, axis=dim)
+
+    if target == "aten.cumprod.default":
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "dtype"})
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 1, "dim", 0)), x.type.rank)
+        dtype_arg = _aten_arg(args, kwargs, 2, "dtype", None)
+        if dtype_arg is not None:
+            x = g.cast(x, dtype=_to_dtype(dtype_arg))
+        return g.cumprod(x, axis=dim)
 
     if target == "aten.roll.default":
         _reject_unknown_kwargs(node, kwargs, {"shifts", "dims"})
@@ -3724,6 +3867,29 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             f"节点 {node.name} 的常量",
         )
 
+    if target == "aten.linspace.default":
+        start, end, steps = n(0), n(1), n(2)
+        if any(hasattr(v, "name") for v in (start, end, steps)):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 linspace 边界是图内值；IR 的常量构造要求静态取值"
+            )
+        steps = int(steps)
+        if steps < 0:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 linspace steps={steps} 不能为负"
+            )
+        dtype_arg = kwargs.get("dtype")
+        dtype = _to_dtype(dtype_arg) if dtype_arg is not None else f32
+        # 端点与步数都是 Python 标量，整条序列在构图期就能算出来，落成常量节点；
+        # 这样不引入 arange 之外的任何新原语。
+        return _constant_node(
+            g,
+            torch.linspace(
+                start, end, steps, dtype=getattr(torch, _IR_TO_TORCH[dtype.value])
+            ),
+            f"节点 {node.name} 的常量",
+        )
+
     if target == "aten.scalar_tensor.default":
         value = n(0)
         if hasattr(value, "name"):
@@ -4087,8 +4253,54 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         return g.softmax(a(0), axis=dim)
 
     if target in ("aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"):
-        shape = tuple(int(d) for d in n(1))
-        return g.reshape(a(0), shape=shape)
+        # IR 的 reshape 不收 -1（见 ops.reshape 的约定）：构图期按输入元素数推断
+        # 唯一一个未知维，与 torch 的 view/reshape 语义一致；推断不出来就显式拒绝。
+        x = a(0)
+        raw = args[1] if len(args) > 1 else kwargs.get("shape")
+        dims = [int(raw)] if isinstance(raw, int) else [int(d) for d in raw]
+        if dims.count(-1) > 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的目标形状 {dims} 含多个 -1；torch 也只允许一个"
+            )
+        if -1 in dims:
+            if not x.type.is_static:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 -1 推断需要静态输入形状，得到 {x.type.shape}"
+                )
+            total = x.type.numel()
+            known = 1
+            for d in dims:
+                if d != -1:
+                    known *= d
+            if known <= 0 or total % known:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 -1 推断失败：元素数 {total} 不能被已知维"
+                    f"乘积 {known} 整除（目标 {dims}）"
+                )
+            dims[dims.index(-1)] = total // known
+        return g.reshape(x, shape=tuple(dims))
+
+    if target == "aten.repeat_interleave.self_int":
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"repeats", "dim", "output_size"})
+        repeats = _aten_arg(args, kwargs, 1, "repeats", None)
+        if isinstance(repeats, bool) or not isinstance(repeats, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 repeat_interleave 只承接静态整数 repeats，"
+                f"得到 {repeats!r}"
+            )
+        dim_arg = _aten_arg(args, kwargs, 2, "dim", None)
+        if dim_arg is None:
+            # torch 的 dim=None 是先展平成一维再重复；结果是一维张量。
+            if not x.type.is_static:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 repeat_interleave(dim=None) 需要静态形状，"
+                    f"得到 {x.type.shape}"
+                )
+            x = g.reshape(x, shape=(x.type.numel(),))
+            return g.repeat_interleave(x, repeats=repeats, axis=0)
+        dim = _norm_dim(int(dim_arg), x.type.rank)
+        return g.repeat_interleave(x, repeats=repeats, axis=dim)
 
     if target == "aten.flatten.using_ints":
         # CNN 的展平：把 [start, end] 区间合并成一维。IR 的 reshape 需要静态形状，

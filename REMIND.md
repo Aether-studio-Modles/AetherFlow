@@ -4516,5 +4516,75 @@ isneginf/isposinf（含 ±inf 与 0）、cross_entropy 的 mean/sum/none 与 3D 
 `polygamma`（新数学内核）、`fmod` / `copysign` / `scatter` / `index_add`。
 
 
+## 5.72 探测记录（待实现）
+
+批量试探 60+ 常见函数后的缺口清单（`_import_and_run` 之外逐个 `import_exported`）：
+
+**低成本可组合（优先）**：
+- `aten.nansum.default`：`isnan(x)` + `where(mask, 0, x)` + `reduce_sum`（带 dtype 时先 cast）。
+- `aten.fmod.Tensor`：`x - trunc(x/y) * y`。`y=±inf` 时组合式会得到 NaN，必须
+  `where(isinf(y), x, ...)` 修正。整数输入的 div 语义待确认（IR 的 div 是否为整除）。
+- `aten.kthvalue.default`：`sort` / `argsort` + `slice` 取静态 `k-1`，还原 indices。
+- `aten.median.dim` / `aten.median.default`：升序 sort 取 `(n-1)//2`（torch 偶数取
+  较小者）。含 NaN 时 torch 返回 NaN：要 `where(has_nan, nan_const, mid)`，indices
+  用 `argmax(isnan)` 找第一个 NaN 位置。
+- `aten.repeat_interleave.self_int`：repeats 是静态整数，dim 维插一维 broadcast 后
+  reshape 合并。
+- `aten.linspace.default`：`start + arange(n) * step`，`step=(end-start)/(n-1)`；
+  需要确认 IR 的 arange 是否可带浮点 start/step（否则先补）。
+- `aten.cumprod.default`：IR 已有 `cumprod` 内核，**仅缺映射**（cumsum 已在 L3187）。
+
+**通用 bug（优先修）**：
+- `aten.view.default` / `aten.reshape.default` / `aten._unsafe_view.default`（L4089）
+  直接 `int(d)` 后 reshape，遇到 `-1` 没有推断，报「reshape 元素个数不守恒: 384 -> -48」。
+  修复：用 `x.type.numel()` 与已知维乘积推断唯一的 `-1`；多个 -1 或不能整除时显式拒绝。
+
+**中等成本**：
+- `aten.instance_norm.default`：reshape `(1, N*C, ...)` + `batch_norm`，per-channel
+  weight/bias 需要沿 N 展平或 repeat；eps 透传。
+- `aten.upsample_nearest2d.vec`：`mode="nearest"` 且整数 `scale_factor` 时用
+  broadcast+reshape 重复像素；`size` / 非整数 scale / bilinear 显式拒绝。
+
+**高风险/暂缓**：`gather` / `index_add` / `bincount`（散射收集类新原语）、
+`masked_select` / `unique`（输出形状依赖数据）、`mode`（计数）、`quantile`（动态
+取下标）、`tril_indices` / `triu_indices`（需 nonzero）、`cummax` / `cummin`、
+`local_response_norm`（torch 分解依赖 avg_pool3d，先修 view(-1) 再看）。
+
+**探测假阳性**：测试闭包里写 `torch.randn` 会被导出成 `aten.randn.default`，
+不是真实缺口；随机张量要提到闭包外。
+
+
+## 5.72 实现记录
+
+**-1 推断**：`aten.view` / `aten.reshape` / `aten._unsafe_view` 在构图期用
+`x.type.numel()` 与已知维乘积补出唯一一个 `-1`（与 torch 语义一致）；多个 `-1`、
+符号输入形状、已知维乘积为 0 或不能整除时一律 `UnsupportedOperatorError`。
+IR 的 `reshape` 仍保持「不收 -1」的约定，推断只发生在前端。
+
+**cumprod**：映射到 IR 已有内核（`g.cumprod(x, axis=dim)`），`dtype` 先 cast；
+与 `cumsum` 分支同构。
+
+**nansum**：`ne(x, x)` 取 NaN 掩码，`where(mask, 0, x)` 后 `reduce_sum`；`dim=None`
+归约全部轴，bool 输入先 cast 到 i32（torch 的 bool 求和落 int64，IR 只有 i32 载体）。
+
+**kthvalue / median**：都是「升序 sort + 稳定 argsort + 静态下标 slice」。
+偶数长度 median 取 `(n-1)//2`（较小者）；含 NaN 时 sort 把 NaN 排末尾，直接取
+中间下标会选错，所以用 `reduce_max(cast(isnan)) > 0` 做存在性掩码，值覆盖成 NaN、
+indices 覆盖成 `argmax(isnan)`（第一个 NaN），与 torch CPU 一致。`median.default`
+先展平成 1D，结果是 0 维。辅助函数 `_take_static_index` 负责 slice + 按需压维。
+
+**repeat_interleave**：只承接 `self_int`（静态整数 repeats）；`dim=None` 按 torch
+语义先展平成一维，结果是一维张量。
+
+**linspace**：端点与步数在导出图里都是 Python 标量，整条序列构图期可算，直接落成
+`constant` 节点（复用 `_constant_node`，仍受 65536 元素上限约束）；不引入 arange
+之外的任何新原语，f32 / f64 与 torch `linspace` 逐元素一致。
+
+**验证**：`test_reshape_infer_cumprod_nansum_repeat_linspace`、
+`test_kthvalue_median_match_torch` 定向通过；全量 `4119 tests / OK / 499 skipped`；
+ruff 通过。
+
+
+
 
 

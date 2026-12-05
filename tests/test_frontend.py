@@ -2773,6 +2773,147 @@ class TestTorchExport(unittest.TestCase):
                 np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
 
 
+    def test_reshape_infer_cumprod_nansum_repeat_linspace(self):
+        """5.72：-1 推断、cumprod、nansum、repeat_interleave、linspace。"""
+        # -1 推断：IR 的 reshape 不收 -1，前端必须按元素数补出来。
+        for name, fn, shape, expected_shape in (
+            ("view_-1", lambda a: a.view(-1, 4), (2, 3, 4), (6, 4)),
+            ("reshape_-1", lambda a: a.reshape(4, -1), (2, 3, 4), (4, 6)),
+            ("view_-1_last", lambda a: a.view(2, -1), (2, 3, 4), (2, 12)),
+        ):
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, a):
+                        return fn(a)
+
+                _, expected, got = self._import_and_run(
+                    M().eval(), (torch.randn(*shape),)
+                )
+                self.assertEqual(got.shape, expected_shape)
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        cases = (
+            ("cumprod_dim1", lambda a: a.cumprod(1), (torch.randn(2, 4, 3),)),
+            (
+                "cumprod_dtype",
+                lambda a: a.cumprod(-1, dtype=torch.float64),
+                (torch.randn(2, 3, 5),),
+            ),
+            ("repeat_dim", lambda a: a.repeat_interleave(2, 1), (torch.randn(2, 3, 4),)),
+            ("repeat_flat", lambda a: a.repeat_interleave(3), (torch.randn(2, 3),)),
+            (
+                "linspace",
+                lambda a: torch.linspace(0.1, 2.0, 7) + a * 0,
+                (torch.zeros(7),),
+            ),
+            (
+                "linspace_one",
+                lambda a: torch.linspace(0.1, 2.0, 1) + a * 0,
+                (torch.zeros(1),),
+            ),
+            (
+                "linspace_f64",
+                lambda a: torch.linspace(-1.0, 1.0, 5, dtype=torch.float64) + a * 0,
+                (torch.zeros(5, dtype=torch.float64),),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), inputs)
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        # nansum：NaN 位置按 0 计；dim=None 是全归约，dtype 先 cast。
+        nan_tensor = torch.tensor([[1.0, float("nan")], [3.0, 2.0]])
+        for name, fn in (
+            ("nansum_dim", lambda a: torch.nansum(a, dim=1)),
+            ("nansum_all", lambda a: torch.nansum(a)),
+            (
+                "nansum_keepdim_f64",
+                lambda a: torch.nansum(
+                    a, dim=0, keepdim=True, dtype=torch.float64
+                ),
+            ),
+        ):
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, a):
+                        return fn(a)
+
+                _, expected, got = self._import_and_run(
+                    M().eval(), (nan_tensor.clone(),)
+                )
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-6, equal_nan=True
+                )
+
+    def test_kthvalue_median_match_torch(self):
+        """kthvalue / median 的多输出：升序下标与 NaN 传播都要与 torch 一致。"""
+        x = torch.randn(3, 5)
+        ties = torch.tensor([2.0, 1.0, 2.0, 2.0])
+        nan_row = torch.tensor([[3.0, float("nan"), 1.0, float("nan")]])
+
+        def run_multi(model, example):
+            ep = torch.export.export(model, tuple(example))
+            imported = self.import_exported(ep)
+            feed = imported.feed(
+                **{
+                    name: tensor.numpy()
+                    for name, tensor in zip(imported.user_inputs, example)
+                }
+            )
+            with torch.no_grad():
+                raw = model(*example)
+            expected = tuple(t.numpy() for t in raw)
+            result = self.ref.execute(imported.graph, feed)
+            got = [result[name] for name in imported.graph.output_names]
+            return expected, got
+
+        for name, fn, inputs in (
+            ("kthvalue_dim", lambda a: torch.kthvalue(a, 2, 1), (x,)),
+            ("kthvalue_keepdim", lambda a: torch.kthvalue(a, 2, -1, True), (x,)),
+            ("kthvalue_ties", lambda a: torch.kthvalue(a, 2, 0), (ties,)),
+            ("median_dim", lambda a: torch.median(a, 1), (x,)),
+            ("median_dim_keepdim", lambda a: torch.median(a, -1, True), (x,)),
+            ("median_nan", lambda a: torch.median(a, 1), (nan_row,)),
+        ):
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, a):
+                        return fn(a)
+
+                expected, got = run_multi(M().eval(), inputs)
+                for index, (exp, act) in enumerate(zip(expected, got)):
+                    if index == 1:
+                        np.testing.assert_array_equal(act, exp)
+                    else:
+                        np.testing.assert_allclose(
+                            act, exp, rtol=1e-6, atol=1e-6, equal_nan=True
+                        )
+
+        # median.default 是全展平的标量结果（单输出）。
+        class Flat(nn.Module):
+            def forward(self, a):
+                return torch.median(a)
+
+        _, expected, got = self._import_and_run(Flat().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        class FlatNan(nn.Module):
+            def forward(self, a):
+                return torch.median(a)
+
+        _, expected, got = self._import_and_run(FlatNan().eval(), (nan_row,))
+        np.testing.assert_allclose(got, expected, equal_nan=True)
+
+
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 CUDA")
 class TestTorchExportOnCuda(unittest.TestCase):
     def test_block_matches_on_gpu(self):
