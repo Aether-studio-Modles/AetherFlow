@@ -1305,5 +1305,117 @@ class TestHipGpuTiming(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
+class TestHipMulReduceFusion(unittest.TestCase):
+    """``reduce_sum(mul(x, y), axis)`` 只落一次内核（5.18x）。
+
+    融合只跳过中间张量的物化：``mul`` 的输出若只为这个归约服务，归约内核
+    在循环里直接读两路输入相乘，不再先写回整块乘积再读回来。因此数值上必须
+    与"物化 + 归约"逐位相同——乘法与累加的次序完全没动。这里同时盯住三件事：
+    计划确实并成了一组、融合路径与不融合路径逐位一致、以及各种广播形态
+    （归约轴为 1 / outer 末尾为 1 / 非法广播）都还正确。
+    """
+
+    @staticmethod
+    def _build(shape, y_shape, axis, keepdims=False, dtype=f32, np_dtype=np.float32):
+        g = Graph("mul_reduce")
+        x = g.input("x", dtype[shape])
+        y = g.input("y", dtype[y_shape])
+        g.output(g.reduce_sum(g.mul(x, y), axis=axis, keepdims=keepdims), "out")
+        rng = np.random.default_rng(11)
+        feed = {
+            "x": rng.random(shape, dtype=np.float32).astype(np_dtype),
+            "y": rng.random(y_shape, dtype=np.float32).astype(np_dtype),
+        }
+        return g, feed
+
+    @staticmethod
+    def _fusible():
+        # (x 形状, y 形状, axis, keepdims)：覆盖四条归约路径与三种广播位置。
+        return [
+            ((2, 3, 64), (2, 3, 64), -1, False),        # 末维，cols > 32
+            ((2, 3, 4, 16), (2, 3, 4, 16), -1, False),  # 末维，cols <= 32（rows 路径）
+            ((2, 3, 4, 16), (2, 3, 1, 16), -1, False),  # outer 末尾广播 + rows
+            ((2, 4, 6, 5), (2, 4, 6, 5), 2, False),     # 非末维，inner < 16（tiled）
+            ((2, 4, 6, 5), (2, 4, 1, 5), 2, False),     # 归约轴广播 + tiled
+            ((2, 4, 6, 8), (2, 4, 6, 8), 2, True),      # keepdims
+            ((2, 3, 4, 16), (2, 1, 4, 16), 2, False),   # outer 中间维为 1 但仍是后缀
+        ]
+
+    def test_matches_unfused_bitwise(self):
+        for shape, y_shape, axis, keepdims in self._fusible():
+            with self.subTest(shape=shape, y_shape=y_shape, axis=axis):
+                g, feed = self._build(shape, y_shape, axis, keepdims)
+                fused = HipBackend()
+                plain = HipBackend()
+                plain._merge_mul_reduce = lambda graph, groups: groups
+
+                plan = fused._plan(g)
+                self.assertEqual([len(p.nodes) for p in plan], [2])
+                got = fused.execute(g, feed)["out"]
+                # 融合闭包在第一次执行时才绑定（``_prepare_plan``）。
+                self.assertTrue(all(p.fused is not None for p in plan))
+                np.testing.assert_array_equal(
+                    got, plain.execute(g, feed)["out"]
+                )
+                np.testing.assert_allclose(
+                    got,
+                    ReferenceBackend().execute(g, feed)["out"],
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_keeps_shape(self):
+        """``keepdims`` 只影响输出形状，融合后仍要还原。"""
+        g, feed = self._build((2, 4, 6, 8), (2, 4, 6, 8), 2, keepdims=True)
+        got = HipBackend().execute(g, feed)["out"]
+        self.assertEqual(got.shape, (2, 4, 1, 8))
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_illegal_broadcast_falls_back(self):
+        """1 落在 outer 段中间时展平下标无法用单一 stride 表达：不融合但算对。"""
+        shape, y_shape = (2, 3, 4, 5, 16), (2, 1, 4, 5, 16)
+        g, feed = self._build(shape, y_shape, 3)
+        backend = HipBackend()
+        plan = backend._plan(g)
+        self.assertEqual([len(p.nodes) for p in plan], [2])
+        got = backend.execute(g, feed)["out"]
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_float16_is_not_fused(self):
+        """f16 暂不融合（逐位对拍口径未定），回退后结果仍要对。"""
+        g, feed = self._build(
+            (2, 4, 6, 5), (2, 4, 6, 5), 2, dtype=f16, np_dtype=np.float16
+        )
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=2e-2, atol=2e-2
+        )
+
+    def test_consumed_mul_output_is_not_fused(self):
+        """``mul`` 的输出同时被别处使用时不能融合（会改掉它的物化点）。"""
+        g = Graph("mul_reduce_shared")
+        x = g.input("x", f32[2, 3, 8])
+        y = g.input("y", f32[2, 3, 8])
+        product = g.mul(x, y)
+        g.output(g.reduce_sum(product, axis=-1), "a")
+        g.output(g.reduce_sum(product, axis=1), "b")
+        backend = HipBackend()
+        plan = backend._plan(g)
+        backend.execute(g, {
+            "x": np.random.default_rng(1).random((2, 3, 8), dtype=np.float32),
+            "y": np.random.default_rng(2).random((2, 3, 8), dtype=np.float32),
+        })
+        self.assertTrue(all(p.fused is None for p in plan))
+
+
 if __name__ == "__main__":
     unittest.main()

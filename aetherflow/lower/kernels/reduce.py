@@ -183,6 +183,268 @@ def reduce_sum_rows() -> Kernel:
     )
 
 
+def _mul_y_off(o: Expr, r: Expr, i: Expr | None) -> Expr:
+    """双输入归约里第二操作数的地址：``(o / y_odiv) * y_so + r * y_sr``。
+
+    第一操作数（``x``）总是与 ``mul`` 的输出同形、连续，直接按线性下标读；
+    第二操作数可能是广播出来的视图：``(B,T,1,N)`` 乘 ``(B,T,D,N)``、
+    ``(B,H,T,1,hd)`` 乘 ``(B,H,T,W,hd)`` 都是只在一维上为 1。把该侧按
+    ``(outer, reduce, inner)`` 三段写成上面的线性式，就能在归约循环里直接
+    读出乘积项，不必先把 ``mul`` 的整块结果物化到全局内存再读回来。
+
+    ``y_odiv`` 把 outer 段的展平下标除回第二操作数的层级（广播维只允许
+    出现在 outer 段末尾，计划期已校验）；``i`` 为 ``None`` 表示归约轴在末维、
+    没有 inner 段。
+    """
+    off = Bin(
+        "+",
+        Bin("*", Paren(Bin("/", o, Var("y_odiv"))), Var("y_so")),
+        Bin("*", r, Var("y_sr")),
+    )
+    if i is not None:
+        off = Bin("+", off, Bin("*", i, Var("y_si")))
+    return off
+
+
+#: 双输入归约第二操作数的额外参数（顺序与内核签名一致）。
+_MUL_PARAMS = (
+    Scalar("long long", "y_odiv"),
+    Scalar("long long", "y_so"),
+    Scalar("long long", "y_sr"),
+)
+
+
+def mul_reduce_sum_last() -> Kernel:
+    """末维求和，乘法内联：``reduce_sum(x * y, -1)`` 只写回归约结果。
+
+    与 ``reduce_sum_last`` 唯一的差别是每一步的加数改成两个输入之积。省掉的
+    是 ``mul`` 的整块写回与随后的整块读入——``(B,T,D,N)`` 这类张量在整条
+    链上的搬运量因此少一半。数值上 f32 逐位相同；f16 只在读入时展开成
+    float，比"先舍入到 f16 再读回"少一次舍入（更接近参考实现）。
+    """
+    # ``x`` 侧用指针步进（与 ``_reduce_last`` 相同），``y`` 侧按广播映射取址。
+    load = Bin("*", Load("xr", Var("i")), Load("y", _mul_y_off(Var("row"), Var("i"), None)))
+    return Kernel(
+        name="mul_reduce_sum_last",
+        params=(
+            Tensor("x"),
+            Tensor("y"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "rows"),
+            Scalar("long long", "cols"),
+            *_MUL_PARAMS,
+        ),
+        body=(
+            Let("long long", "row", Axis("bid")),
+            If(Bin(">=", Var("row"), Var("rows")), (Return(),)),
+            Ptr("xr", "x", Bin("*", Var("row"), Var("cols"))),
+            Shared("float", "smem", REDUCE_SCRATCH),
+            Let("float", "s", Num("0.f")),
+            For("i", Axis("tid"), Var("cols"), Axis("bdim"), (AugAssign(Var("s"), "+", load),)),
+            Assign(Var("s"), Call("block_reduce_sum", (Var("s"), Var("smem")))),
+            If(
+                Bin("==", Axis("tid"), Num("0")),
+                (Store("out", Var("row"), Var("s")),),
+            ),
+        ),
+    )
+
+
+def mul_reduce_sum_rows() -> Kernel:
+    """窄末维的双输入求和：与 ``reduce_sum_rows`` 同骨架，加数为两输入之积。"""
+    def _row_ok() -> Expr:
+        return Bin("<", Var("row"), Var("rows"))
+
+    load = Bin("*", Load("xr", Var("i")), Load("y", _mul_y_off(Var("r"), Var("i"), None)))
+    return Kernel(
+        name="mul_reduce_sum_rows",
+        params=(
+            Tensor("x"),
+            Tensor("y"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "rows"),
+            Scalar("long long", "cols"),
+            *_MUL_PARAMS,
+        ),
+        body=(
+            Let(
+                "long long",
+                "row",
+                Bin(
+                    "+",
+                    Bin(
+                        "*",
+                        Cast("long long", Axis("bid")),
+                        Cast("long long", Axis("bdim", "y")),
+                    ),
+                    Cast("long long", Axis("tid", "y")),
+                ),
+            ),
+            Let(
+                "long long",
+                "r",
+                Cond(_row_ok(), Var("row"), Bin("-", Var("rows"), Num("1"))),
+            ),
+            Ptr("xr", "x", Bin("*", Var("r"), Var("cols"))),
+            Shared("float", "smem", REDUCE_SCRATCH),
+            Let("float", "s", Num("0.f")),
+            If(
+                _row_ok(),
+                (
+                    For(
+                        "i",
+                        Axis("tid"),
+                        Var("cols"),
+                        Axis("bdim"),
+                        (AugAssign(Var("s"), "+", load),),
+                        type_name="long long",
+                    ),
+                ),
+            ),
+            Assign(Var("s"), Call("block_reduce_sum_x", (Var("s"), Var("smem")))),
+            If(
+                _row_ok(),
+                (
+                    If(
+                        Bin("==", Axis("tid"), Num("0")),
+                        (Store("out", Var("row"), Var("s")),),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def mul_reduce_sum_axis() -> Kernel:
+    """非末维的双输入求和：一个线程一个输出，沿归约轴串行读两路。
+
+    与 ``reduce_axis`` 相同的三段式 ``(outer, reduce, inner)``；第二操作数按
+    ``_mul_y_off`` 的广播映射读。两条路径的乘积都在 float 里做。
+    """
+    x_addr = Bin(
+        "+",
+        Bin(
+            "*",
+            Paren(Bin("+", Bin("*", Var("o"), Var("reduce_len")), Var("r"))),
+            Var("inner"),
+        ),
+        Var("i"),
+    )
+    load = Bin(
+        "*",
+        Load("x", x_addr),
+        Load("y", _mul_y_off(Var("o"), Var("r"), Var("i"))),
+    )
+    return Kernel(
+        name="mul_reduce_sum_axis",
+        params=(
+            Tensor("x"),
+            Tensor("y"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "total"),
+            Scalar("long long", "reduce_len"),
+            Scalar("long long", "inner"),
+            *_MUL_PARAMS,
+            Scalar("long long", "y_si"),
+        ),
+        body=(
+            Let(
+                "long long",
+                "idx",
+                Bin(
+                    "+",
+                    Bin("*", Cast("long long", Axis("bid")), Axis("bdim")),
+                    Axis("tid"),
+                ),
+            ),
+            If(Bin(">=", Var("idx"), Var("total")), (Return(),)),
+            Let("long long", "o", Bin("/", Var("idx"), Var("inner"))),
+            Let("long long", "i", Bin("%", Var("idx"), Var("inner"))),
+            Let("float", "acc", Num("0.f")),
+            For(
+                "r",
+                Num("0"),
+                Var("reduce_len"),
+                Num("1"),
+                (Assign(Var("acc"), Bin("+", Var("acc"), load)),),
+                type_name="long long",
+            ),
+            Store("out", Var("idx"), Var("acc")),
+        ),
+    )
+
+
+def mul_reduce_sum_axis_tiled() -> Kernel:
+    """非末维的双输入求和（两维铺法）：与 ``reduce_axis_tiled`` 同骨架。"""
+    x_addr = Bin(
+        "+",
+        Bin("*", Paren(Bin("+", Var("row"), Var("r"))), Var("inner")),
+        Var("i"),
+    )
+    load = Bin(
+        "*",
+        Load("x", x_addr),
+        Load("y", _mul_y_off(Var("o"), Var("r"), Var("i"))),
+    )
+    return Kernel(
+        name="mul_reduce_sum_axis_tiled",
+        params=(
+            Tensor("x"),
+            Tensor("y"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "reduce_len"),
+            Scalar("long long", "inner"),
+            *_MUL_PARAMS,
+            Scalar("long long", "y_si"),
+        ),
+        body=(
+            Let("long long", "o", Cast("long long", Axis("bid", "x"))),
+            Let("long long", "nx", Cast("long long", Axis("bdim", "x"))),
+            Let(
+                "long long",
+                "i",
+                Bin(
+                    "+",
+                    Bin("*", Cast("long long", Axis("bid", "y")), Var("nx")),
+                    Cast("long long", Axis("tid", "x")),
+                ),
+            ),
+            Let("long long", "row", Bin("*", Var("o"), Var("reduce_len"))),
+            Shared("float", "smem", REDUCE_SCRATCH),
+            Let("float", "acc", Num("0.f")),
+            If(
+                Bin("<", Var("i"), Var("inner")),
+                (
+                    For(
+                        "r",
+                        Cast("long long", Axis("tid", "y")),
+                        Var("reduce_len"),
+                        Axis("bdim", "y"),
+                        (Assign(Var("acc"), Bin("+", Var("acc"), load)),),
+                        type_name="long long",
+                    ),
+                ),
+            ),
+            Assign(Var("acc"), Call("block_reduce_sum_y", (Var("acc"), Var("smem")))),
+            If(
+                Bin("==", Axis("tid", "y"), Num("0")),
+                (
+                    If(
+                        Bin("<", Var("i"), Var("inner")),
+                        (
+                            Store(
+                                "out",
+                                Bin("+", Bin("*", Var("o"), Var("inner")), Var("i")),
+                                Var("acc"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
 def reduce_max_last() -> Kernel:
     """沿最后一维求最大值。"""
     return _reduce_last("reduce_max_last", "block_reduce_max", init="-3.4e38f", combine="max")

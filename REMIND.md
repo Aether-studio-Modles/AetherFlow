@@ -2166,3 +2166,66 @@ monkeypatch `torch.cuda._device_count_amdsmi` 后 count 变 1，但
 `RuntimeError: No HIP GPUs are available`；加 `HSA_OVERRIDE_GFX_VERSION=11.0.0`
 同样无效。AF 的 HIP 后端（直接用 `libamdhip64`）不受影响。因此本机只能做
 AF 自身的 A/B，torch 对照必须在 A800 / V100 真机上跑。
+
+## mul→reduce_sum 融合（2026-12-05，第一批：融合与物化消除）
+
+**范围**：CUDA + HIP 双后端，只做训练 / 前向图里的 `reduce_sum(x * y, axis)`，
+推理服务由另一个项目负责，不在本轮。
+
+**形态**：执行计划层把相邻的 `[mul]` + `[reduce_sum]` 合成一组
+（`device_plan.py::_merge_mul_reduce`），`_prepare_plan` 里由
+`_planned_mul_reduce` 定型：选与输出同形的一侧线性读，另一侧（广播视图）
+用 `(o/y_odiv)*y_so + r*y_sr + i*y_si` 表达。允许的广播位置只有三种：
+
+- 归约轴上为 1（`(B,H,T,1,hd) × (B,H,T,W,hd)`，`y_sr=0`）；
+- inner 段整体为 1（`y_si=0`）或与输出完全相同（`y_si=1`）；
+- outer 段**末尾**连续若干维为 1；1 出现在 outer 中间则不复用 `y_odiv`
+  整除回退，直接拒绝（否则展平下标 × 固定 stride 不再对齐）。
+
+不做通用多维 stride 解码：内核里逐维拆下标会把省下的带宽又还回去。
+
+**四条归约路径与 `_op_reduce_sum` 完全对齐**，各自有一个融合内核
+（`lower/kernels/reduce.py`，CUDA `codegen.py` 出源码，HIP 复用）：
+
+| 条件 | 内核 | 启动 |
+|---|---|---|
+| 末维 cols>32 | `mul_reduce_sum_last` | `(rows,)` |
+| 末维 cols<=32 | `mul_reduce_sum_rows` | `(⌈rows/ny⌉,)`，block `(nx,ny)` |
+| 非末维且 `_use_tiled_reduce` | `mul_reduce_sum_axis_tiled` | `(outer, ⌈inner/tx⌉)` |
+| 其余非末维 | `mul_reduce_sum_axis` | `(⌈total/bs⌉,)` |
+
+运行期只核对 dtype==f32、形状严格相等、两侧 `c_contiguous`；任一不符返回
+`None`，回落逐节点执行（`invoke_group` 的 `[mul, reduce_sum]` 分支随后交给
+父类）。`f16` 不融合——逐位对拍容差口径没定，先不进这条路径。
+
+**命中统计**（HelixLM CE 图，vocab 8192 / embed 192 / layers 4 / batch 8 /
+seq 64 / d_state 8 / n_scales 2 / window 8 / n_heads 4）：
+前向 `mul+red=12`、反向 `82`，**94/94 全部可融合**。主要来源是 SSM 的
+`reduce_sum(cv * hs, axis=3)`、窗口注意力的 `y_local`，以及反向里成对出现的
+`d(·)*其他操作数`。
+
+**A/B（本机 ROCm / gfx1102，device_state，每轮 3×40 步取最小，交替 4 轮）**：
+
+| 轮次 | 关闭融合 | 开启融合 |
+|---|---|---|
+| 1 | 28.5 ms | 27.7 ms |
+| 2 | 29.2 ms | 28.1 ms |
+| 3 | 30.3 ms | 29.1 ms |
+| 4 | 28.7 ms | 28.5 ms |
+
+最小步耗时 28.5 → 27.7 ms（**-2.8%**，约 0.8 ms/步）。量级符合带宽估算：
+大档每层 `hs`/乘积各 3.1 MB，前向省一次整块写 + 读，4 层约 25 MB，反向更多
+但被 GEMM / Adam 掩盖。本机波动大（单轮可达 ±15%），只能看最小值；
+torch 对照仍需 A800 / V100。
+
+**数值**：融合与不融合在 f32 上**逐位一致**（乘法与 `block_reduce_sum` 的加法
+次序完全相同），`test_hip_backend.py::TestHipMulReduceFusion` 用
+`assert_array_equal` 断言，并覆盖 7 种可融合形态、keepdims、f16 不融合、
+outer 中间广播拒绝、`mul` 输出被两个 reduce 消费时不合并且逐位对比参考后端。
+
+**回归**：本机 HIP 全量 `3261 passed / 471 skipped / 495 subtests`，0 失败。
+
+**临时脚本**：`Nucleus/_tmp_helix_bench.py`（A/B + `--count` 命中统计），按规则已删除；
+重建要点见上文「临时脚本」一段，入口改为自建 CE 图（`keepdims=False`，Trainer 只收
+标量损失），A/B 用 `--fused on|off` 各起一个进程（同一进程内第二次 capture 会撞
+「arena 容量没覆盖捕获轮」，与本次改动无关）。

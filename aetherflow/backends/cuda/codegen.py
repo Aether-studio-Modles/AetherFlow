@@ -72,6 +72,10 @@ from ...lower.kernels import (
     reduce_mean_last,
     reduce_sum_last,
     reduce_sum_rows,
+    mul_reduce_sum_last,
+    mul_reduce_sum_rows,
+    mul_reduce_sum_axis,
+    mul_reduce_sum_axis_tiled,
     reduce_axis,
     reduce_axis_tiled,
     rmsnorm_last,
@@ -2244,6 +2248,31 @@ def reduce_axis_source(kind: str, pred: str | None = None) -> Kernel:
 def reduce_axis_tiled_source(kind: str, pred: str | None = None) -> Kernel:
     """非末维归约的两维铺法：x 沿 inner、y 切 reduce 轴（5.174）。"""
     return reduce_axis_tiled(kind, pred)
+
+
+def mul_reduce_sum_last_source() -> Kernel:
+    """``reduce_sum(x * y, -1)`` 的 L2 描述：乘法内联进归约循环。
+
+    与 ``reduce_sum_last_source`` 逐句相同，只把加数换成两个输入之积；计划层
+    在 ``mul`` 的输出只被这一个 ``reduce_sum`` 消费时启用（见
+    ``device_plan._planned_mul_reduce``），省掉中间张量的整块写回与读入。
+    """
+    return mul_reduce_sum_last()
+
+
+def mul_reduce_sum_rows_source() -> Kernel:
+    """窄末维版本的 ``reduce_sum(x * y, -1)``（一个 block 打包多行）。"""
+    return mul_reduce_sum_rows()
+
+
+def mul_reduce_sum_axis_source() -> Kernel:
+    """非末维版本的 ``reduce_sum(x * y, axis)``：一个线程一个输出元素。"""
+    return mul_reduce_sum_axis()
+
+
+def mul_reduce_sum_axis_tiled_source() -> Kernel:
+    """非末维版本的 ``reduce_sum(x * y, axis)``（两维铺法）。"""
+    return mul_reduce_sum_axis_tiled()
 
 
 def softmax_axis_source() -> Kernel:

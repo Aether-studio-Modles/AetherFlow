@@ -14,6 +14,7 @@ from ..lower.plan import (
     cdiv,
     conv_winograd_supported,
     plan_elementwise,
+    plan_reduce_tiled,
 )
 import numpy as np
 from .device_shared import (
@@ -41,6 +42,67 @@ class _ChainView:
 
     def __init__(self, nodes) -> None:
         self.nodes = nodes
+
+
+def _prod(dims) -> int:
+    n = 1
+    for dim in dims:
+        n *= int(dim)
+    return n
+
+
+def _mul_reduce_triplet(shape, y_shape, axis):
+    """``mul`` 的广播侧能否写成 ``(o/y_odiv)*y_so + r*y_sr + i*y_si``。
+
+    ``mul`` 的输出按 ``(outer, reduce, inner)`` 三段看。与输出同形的一侧可以
+    直接按线性下标读，另一侧（广播出来的视图）必须能用上面的三段线性式
+    表达，否则不融合。允许的广播位置：
+
+    - 归约轴上为 1（``(B,H,T,1,hd)`` 乘 ``(B,H,T,W,hd)``）；
+    - inner 段整体为 1；
+    - outer 段的**末尾**连续若干维为 1（``(B,T,1,N)`` 乘 ``(B,T,D,N)``）。
+
+    最后一条靠 ``y_odiv`` 把 outer 的展平下标除回外层：1 只允许出现在后缀，
+    是因为中间出现 1 会让"展平下标 × 固定 stride"不再对齐。
+
+    返回 ``(y_odiv, y_so, y_sr, y_si)``；不可表达时返回 ``None``。
+    """
+    rank = len(shape)
+    if len(y_shape) != rank:
+        return None
+    for dim, y_dim in zip(shape, y_shape):
+        if y_dim != dim and y_dim != 1:
+            return None
+    outer = shape[:axis]
+    inner = shape[axis + 1 :]
+    y_outer = y_shape[:axis]
+    y_inner = y_shape[axis + 1 :]
+    if all(dim == 1 for dim in y_inner):
+        y_si = 0
+    elif tuple(y_inner) == tuple(inner):
+        y_si = 1
+    else:
+        return None
+    y_reduce = int(y_shape[axis])
+    if y_reduce == 1:
+        y_sr = 0
+    elif y_reduce == shape[axis]:
+        y_sr = _prod(y_inner)
+    else:
+        return None
+    keep = len(y_outer)
+    while keep > 0 and int(y_outer[keep - 1]) == 1:
+        keep -= 1
+    if tuple(int(dim) for dim in y_outer[:keep]) != tuple(outer[:keep]):
+        return None
+    if keep > 0:
+        y_odiv = _prod(outer[keep:])
+        # 广播侧的 outer 段元素 stride 只由它自己的 reduce / inner 段决定。
+        y_so = y_reduce * _prod(y_inner)
+    else:
+        y_odiv = _prod(outer) if outer else 1
+        y_so = 0
+    return int(y_odiv), int(y_so), int(y_sr), int(y_si)
 
 
 def _is_gemm_matrix(vtype) -> bool:
@@ -177,6 +239,15 @@ class _PlanMixin:
                         # pad + 同形 add：一个内核直接写 ``y + pad(x)``，不再
                         # 为零填充物化中间块（见 ``_planned_pad_add``）。
                         group.fused = self._planned_pad_add(group)
+                    elif (
+                        group.nodes[0].op.name == "mul"
+                        and group.nodes[1].op.name == "reduce_sum"
+                    ):
+                        # mul + reduce_sum：乘法内联进归约内核，省掉中间乘积
+                        # 的整块写回与读入（见 ``_planned_mul_reduce``）。
+                        group.fused = self._planned_mul_reduce(group)
+                        if group.fused is None:
+                            group.chain = self._planned_chain(group)
                     else:
                         group.chain = self._planned_chain(group)
 
@@ -585,7 +656,8 @@ class _PlanMixin:
         """相邻的同形逐元素算子交给一个内核（计划见 ``_group_elementwise``）。"""
         groups = self._merge_conv_epilogue(graph, _group_elementwise(graph))
         groups = self._merge_transpose_matmul(graph, groups)
-        return self._merge_pad_add(graph, groups)
+        groups = self._merge_pad_add(graph, groups)
+        return self._merge_mul_reduce(graph, groups)
 
     def _merge_pad_add(self, graph, groups):
         """把 ``pad`` 与紧随其后的同形 ``add`` 合成一组。
@@ -733,6 +805,168 @@ class _PlanMixin:
                 for node, node_args in zip(chain_nodes, args[2:])
             ]
             return chain_call(chain_nodes, adjusted)
+
+        return call
+
+    def _merge_mul_reduce(self, graph, groups):
+        """把 ``mul`` 与紧随其后的 ``reduce_sum`` 合成一组。
+
+        ``mul`` 的输出只为这个归约服务时，先物化整块乘积再读回来归约，等于
+        把同一个张量搬运两遍。合并后归约内核在循环里直接读两路输入相乘
+        （见 ``mul_reduce_sum_*``），中间张量不再落全局内存。``reduce_sum``
+        的 VJP、注意力分数的 softmax 前一步、SSM 的 ``mul(cv) + reduce_sum``
+        都是这一形态。
+
+        静态前提与 ``_merge_pad_add`` 一致：``mul`` 的输出只被这个归约使用、
+        不是图输出、且两者都静态。能否真正融合由 ``_planned_mul_reduce`` 定型，
+        失败只退回逐节点执行。
+        """
+        users: Dict[int, List[Node]] = {}
+        for node in graph.nodes:
+            for value in node.inputs:
+                users.setdefault(value.id, []).append(node)
+        out_ids = {value.id for value in graph.outputs}
+        merged: List[tuple] = []
+        i = 0
+        while i < len(groups):
+            group = groups[i]
+            if i + 1 < len(groups) and len(group) == 1 and group[0].op.name == "mul":
+                mul = group[0]
+                nxt = groups[i + 1]
+                if (
+                    len(nxt) == 1
+                    and nxt[0].op.name == "reduce_sum"
+                    and mul.output.id not in out_ids
+                    and users.get(mul.output.id) == [nxt[0]]
+                    and mul.output.type.is_static
+                    and nxt[0].output.type.is_static
+                ):
+                    merged.append(group + nxt)
+                    i += 2
+                    continue
+            merged.append(group)
+            i += 1
+        return merged
+
+    def _planned_mul_reduce(self, group):
+        """``mul`` + ``reduce_sum`` 合成一次内核：``reduce_sum(x * y, axis)``。
+
+        计划期把归约轴归一成单轴、选好归约路径（窄末维 / 末维 / 两维铺法 /
+        一维铺法）与广播侧的地址映射；运行期只核对数组的形状、dtype 与连续
+        性。任一不符返回 ``None``，调用方回落逐节点执行，静态期的乐观假设
+        不会算错。
+
+        目前只融合 f32：这是训练图的主体精度，f16 的逐位对拍还要另外确立
+        容差口径，先不放进这条路径（不命中的图仍是原来的两段执行）。
+        """
+        nodes = group.nodes
+        mul, red = nodes[0], nodes[1]
+        out_type = mul.output.type
+        red_type = red.output.type
+        if not out_type.is_static or not red_type.is_static:
+            return None
+        if out_type.dtype is not DType.F32 or len(mul.inputs) != 2:
+            return None
+        shape = tuple(int(dim) for dim in out_type.shape)
+        rank = len(shape)
+        if rank == 0 or any(dim <= 0 for dim in shape):
+            return None
+        axis = red.attrs.get("axis", -1)
+        axes = tuple(axis) if isinstance(axis, (list, tuple)) else (axis,)
+        if len(axes) != 1:
+            return None
+        axis = int(axes[0]) % rank
+        sides = []
+        for value in mul.inputs:
+            t = value.type
+            if not t.is_static or t.dtype is not DType.F32:
+                return None
+            sides.append(tuple(int(dim) for dim in t.shape))
+        if sides[0] == shape:
+            base_idx = 0
+        elif sides[1] == shape:
+            base_idx = 1
+        else:
+            return None
+        y_idx = 1 - base_idx
+        trip = _mul_reduce_triplet(shape, sides[y_idx], axis)
+        if trip is None:
+            return None
+        y_odiv, y_so, y_sr, y_si = trip
+        keepdims = bool(red.attrs.get("keepdims", False))
+        target = shape[:axis] + ((1,) if keepdims else ()) + shape[axis + 1 :]
+        outer = _prod(shape[:axis])
+        reduce_len = shape[axis]
+        inner = _prod(shape[axis + 1 :])
+        cp_dtype = self.cp.float32
+        render_dtype = np.dtype(cp_dtype)
+        spatial = axis != rank - 1
+        if not spatial:
+            rows, cols = outer, reduce_len
+            if rows <= 0 or cols <= 0:
+                return None
+            out_size = rows
+            if cols <= 32:
+                nx = self._reduce_block("reduce_sum", cols)
+                ny = max(1, min(256 // max(nx, 1), 32))
+                kernel_name = "mul_reduce_sum_rows"
+                grid = ((rows + ny - 1) // ny,)
+                block = (nx, ny)
+            else:
+                kernel_name = "mul_reduce_sum_last"
+                grid = (rows,)
+                block = (self._reduce_block("reduce_sum", cols),)
+            launch = (np.int64(rows), np.int64(cols))
+        else:
+            total = outer * inner
+            if total <= 0:
+                return None
+            out_size = total
+            if self._use_tiled_reduce(inner, total):
+                tx, ty = plan_reduce_tiled(inner, reduce_len)
+                kernel_name = "mul_reduce_sum_axis_tiled"
+                grid = (outer, cdiv(inner, tx))
+                block = (tx, ty)
+                launch = (np.int64(reduce_len), np.int64(inner))
+            else:
+                kernel_name = "mul_reduce_sum_axis"
+                block_size = self._reduce_block("reduce_sum", total)
+                grid = (cdiv(total, block_size),)
+                block = (block_size,)
+                launch = (np.int64(total), np.int64(reduce_len), np.int64(inner))
+
+        extra = (np.int64(y_odiv), np.int64(y_so), np.int64(y_sr))
+        if spatial:
+            extra += (np.int64(y_si),)
+        holder: List[Any] = [None]
+
+        def call(args):
+            mul_args = args[0]
+            if len(mul_args) < 2:
+                return None
+            x = mul_args[base_idx]
+            y = mul_args[y_idx]
+            if x is None or y is None:
+                return None
+            if x.dtype != cp_dtype or y.dtype != cp_dtype:
+                return None
+            if tuple(x.shape) != shape or tuple(y.shape) != sides[y_idx]:
+                return None
+            if not x.flags.c_contiguous or not y.flags.c_contiguous:
+                return None
+            kernel = holder[0]
+            if kernel is None:
+                kernel = holder[0] = self._kernel(
+                    (kernel_name, "f32"),
+                    lambda: self.codegen.render(
+                        getattr(self.codegen, f"{kernel_name}_source")(),
+                        render_dtype,
+                    ),
+                    kernel_name,
+                )
+            out = self.cp.empty(out_size, dtype=cp_dtype)
+            kernel(grid, block, (x, y, out, *launch, *extra))
+            return out.reshape(target)
 
         return call
 
@@ -947,6 +1181,19 @@ class _PlanMixin:
         否则仍是原来的逐节点 ``invoke``。
         """
         if len(group) > 1:
+            if (
+                len(group) == 2
+                and group[0].op.name == "mul"
+                and group[1].op.name == "reduce_sum"
+            ):
+                # mul + reduce_sum：计划期把乘法内联进归约内核。融合不成立
+                # （形状 / 广播 / dtype 不符）时逐节点执行仍是正确回退。
+                fused = plan.fused if plan is not None else None
+                if fused is not None:
+                    out = fused(args)
+                    if out is not None:
+                        return out
+                return super().invoke_group(group, args, attrs, plan=plan)
             if group[0].op.name in ("conv2d", "transpose", "pad"):
                 # conv 后融合、转置矩阵乘与 pad+add 都不是逐元素链，不能交给
                 # ``_try_chain``。``fused`` 为 ``None``（计划期判定不成立）或
