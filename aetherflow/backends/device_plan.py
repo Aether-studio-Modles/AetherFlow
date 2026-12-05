@@ -34,6 +34,15 @@ from .device_shared import (
 _FUSED_GEMM_MAX_BATCH = 16
 
 
+class _ChainView:
+    """``_planned_chain`` 的最小输入：它只读 ``group.nodes``。"""
+
+    __slots__ = ("nodes",)
+
+    def __init__(self, nodes) -> None:
+        self.nodes = nodes
+
+
 def _is_gemm_matrix(vtype) -> bool:
     """可作为转置 GEMM 操作数的静态矩阵类型。
 
@@ -164,6 +173,10 @@ class _PlanMixin:
                         group.fused = self._planned_conv_epilogue(group)
                     elif group.nodes[0].op.name == "transpose":
                         group.fused = self._planned_transpose_matmul(group)
+                    elif group.nodes[0].op.name == "pad":
+                        # pad + 同形 add：一个内核直接写 ``y + pad(x)``，不再
+                        # 为零填充物化中间块（见 ``_planned_pad_add``）。
+                        group.fused = self._planned_pad_add(group)
                     else:
                         group.chain = self._planned_chain(group)
 
@@ -571,7 +584,157 @@ class _PlanMixin:
     def group_nodes(self, graph):
         """相邻的同形逐元素算子交给一个内核（计划见 ``_group_elementwise``）。"""
         groups = self._merge_conv_epilogue(graph, _group_elementwise(graph))
-        return self._merge_transpose_matmul(graph, groups)
+        groups = self._merge_transpose_matmul(graph, groups)
+        return self._merge_pad_add(graph, groups)
+
+    def _merge_pad_add(self, graph, groups):
+        """把 ``pad`` 与紧随其后的同形 ``add`` 合成一组。
+
+        ``pad`` 的零填充单独执行是"清零 + 分段拷贝"两次 launch，紧接着的
+        ``add`` 又只为把补出来的零加回去。合并后由一个内核直接写
+        ``y + pad(x)``（见 ``pad_add``），反向图里 ``_band`` 的切片 VJP
+        全部命中这一形态。
+
+        静态前提与 ``_merge_conv_epilogue`` 一致：pad 的输出只被这个 add
+        使用、且不是图输出；链上每个节点仍是可融合的逐元素算子。真正能否
+        融合由 ``_planned_pad_add`` 定型，失败只退回逐节点执行。
+        """
+        users: Dict[int, List[Node]] = {}
+        for node in graph.nodes:
+            for value in node.inputs:
+                users.setdefault(value.id, []).append(node)
+        out_ids = {value.id for value in graph.outputs}
+        merged: List[tuple] = []
+        i = 0
+        while i < len(groups):
+            group = groups[i]
+            if i + 1 < len(groups) and len(group) == 1 and group[0].op.name == "pad":
+                pad = group[0]
+                nxt = groups[i + 1]
+                if (
+                    nxt
+                    and nxt[0].op.name == "add"
+                    and pad.output.id not in out_ids
+                    and users.get(pad.output.id) == [nxt[0]]
+                    and all(_chainable(node) for node in nxt)
+                    and pad.output.type.is_static
+                    and nxt[0].output.type.is_static
+                    and nxt[0].output.type.shape == pad.output.type.shape
+                ):
+                    merged.append(group + nxt)
+                    i += 2
+                    continue
+            merged.append(group)
+            i += 1
+        return merged
+
+    def _planned_pad_add(self, group):
+        """``pad`` + 同形 ``add``（及其后的逐元素链）合成一次内核。
+
+        运行期只核对数组的形状、dtype 与连续性；任一不符返回 ``None``，
+        调用方回落逐节点执行，因此静态期的乐观假设不会算错。
+        """
+        nodes = group.nodes
+        pad = nodes[0]
+        add = nodes[1]
+        out_type = pad.output.type
+        if not out_type.is_static or out_type.dtype not in (DType.F32, DType.F16):
+            return None
+        out_shape = tuple(int(v) for v in out_type.shape)
+        if not out_shape:
+            return None
+        x_type = pad.inputs[0].type
+        if not x_type.is_static:
+            return None
+        x_shape = tuple(int(v) for v in x_type.shape)
+        dim = pad.attrs.get("dim")
+        before = pad.attrs.get("before", 0)
+        after = pad.attrs.get("after", 0)
+        if not isinstance(dim, (int,)) or not isinstance(before, int) or not isinstance(after, int):
+            return None
+        if before < 0 or after < 0:
+            return None
+        dim %= len(out_shape)
+        if (
+            x_shape
+            != out_shape[:dim] + (out_shape[dim] - before - after,) + out_shape[dim + 1 :]
+        ):
+            return None
+        length = int(x_shape[dim])
+        total = 1
+        for d in out_shape:
+            total *= d
+        if length <= 0 or total <= 0:
+            return None
+        inner = int(np.prod(out_shape[dim + 1 :])) if dim + 1 < len(out_shape) else 1
+        # add 的另一侧必须与 pad 输出同形：这正是 ``_band`` 反向的形状。
+        others = [i for i, value in enumerate(add.inputs) if value.id != pad.output.id]
+        if len(others) != 1:
+            return None
+        other = add.inputs[others[0]]
+        if not other.type.is_static or tuple(int(v) for v in other.type.shape) != out_shape:
+            return None
+        ir_dtype = out_type.dtype
+        cp_dtype = self.cp.float32 if ir_dtype is DType.F32 else self.cp.float16
+        kind = "f32" if ir_dtype is DType.F32 else "f16"
+        render_dtype = np.dtype(cp_dtype)
+        block, grid = self._grid("concat", total)
+        # add 之后的逐元素链原样复用 ``_planned_chain``：把 add 的输出槽
+        # 换成这里的 ``base`` 即可，链本身不需要知道前面多了一段 pad。
+        chain_nodes = tuple(nodes[2:])
+        chain_call = None
+        if chain_nodes:
+            chain_call = self._planned_chain(_ChainView(chain_nodes))
+            if chain_call is None:
+                return None
+        add_out_id = add.output.id
+        holder: List[Any] = [None]
+
+        def call(args):
+            x = args[0][0] if args[0] else None
+            y = args[1][others[0]] if len(args[1]) > others[0] else None
+            if x is None or y is None:
+                return None
+            if x.dtype != cp_dtype or y.dtype != cp_dtype:
+                return None
+            if tuple(x.shape) != x_shape or tuple(y.shape) != out_shape:
+                return None
+            if not x.flags.c_contiguous or not y.flags.c_contiguous:
+                return None
+            kernel = holder[0]
+            if kernel is None:
+                kernel = holder[0] = self._kernel(
+                    ("pad_add", kind),
+                    lambda: self.codegen.render(
+                        self.codegen.pad_add_source(), render_dtype
+                    ),
+                    "pad_add",
+                )
+            base = self.cp.empty(out_shape, dtype=cp_dtype)
+            kernel(
+                (grid,),
+                (block,),
+                (
+                    x,
+                    y,
+                    base,
+                    np.int64(length),
+                    np.int64(inner),
+                    np.int64(out_shape[dim]),
+                    np.int64(before),
+                    np.int64(total),
+                ),
+            )
+            if chain_call is None:
+                return base
+            adjusted = [
+                tuple(base if value.id == add_out_id else arr
+                      for value, arr in zip(node.inputs, node_args))
+                for node, node_args in zip(chain_nodes, args[2:])
+            ]
+            return chain_call(chain_nodes, adjusted)
+
+        return call
 
     def _merge_transpose_matmul(self, graph, groups):
         """把相邻、单消费者、只交换最后两维的转置折进 GEMM 的转置位。
@@ -784,8 +947,8 @@ class _PlanMixin:
         否则仍是原来的逐节点 ``invoke``。
         """
         if len(group) > 1:
-            if group[0].op.name in ("conv2d", "transpose"):
-                # conv 后融合与转置矩阵乘都不是逐元素链，不能交给
+            if group[0].op.name in ("conv2d", "transpose", "pad"):
+                # conv 后融合、转置矩阵乘与 pad+add 都不是逐元素链，不能交给
                 # ``_try_chain``。``fused`` 为 ``None``（计划期判定不成立）或
                 # 运行期前提不满足时，逐节点执行仍是正确的回退路径。
                 fused = plan.fused if plan is not None else None

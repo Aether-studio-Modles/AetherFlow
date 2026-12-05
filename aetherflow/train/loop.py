@@ -27,6 +27,7 @@ from ..ir.graph import Graph
 from ..ir.serialize import dumps as _serialize_dumps
 from ..ir.shape_contract import symbolic_inputs
 from ..passes.autocast import Autocast
+from ..passes.registry import backward_pipeline
 from ..runtime.bf16 import pack_bf16, unpack_bf16
 from ..runtime.executor import _HostCopy
 from ._arrays import array_module
@@ -554,8 +555,12 @@ class Trainer:
         if segments is None:
             # 只有 chosen 参与反向：其余输出在构图期就被剪掉，而不是喂零种子。
             # 零种子在导数链上碰上 0/x 这类项仍会算出 NaN，把对的梯度污染掉。
-            self._bwd: Optional[Graph] = backward(
-                graph, wrt=self._params, active=[chosen]
+            # 反向图再跑一遍 ``backward_pipeline``：逐算子求导会重复吐出形状
+            # 相同的子表达式（同一个归约/广播乘在多个 VJP 里各写一份），
+            # 设备态每步都要为它们各付一次下发。管线只做形状噪声消除、常量
+            # 折叠、交换律 CSE 与 DCE，不改变任何算子的语义（见 passes/__init__）。
+            self._bwd: Optional[Graph] = backward_pipeline().run(
+                backward(graph, wrt=self._params, active=[chosen])
             )
             self._plan: Optional[CheckpointPlan] = None
         else:

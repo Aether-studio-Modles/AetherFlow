@@ -59,7 +59,7 @@ from .norm import (
     _channel_slice as _channel_slice,
     _outer_scan as _outer_scan,
 )
-from .misc import concat_copy, dropout_mask, _SPLITMIX64 as _SPLITMIX64
+from .misc import concat_copy, dropout_mask, pad_add, _SPLITMIX64 as _SPLITMIX64
 from .sparse import (
     spike_offsets,
     spike_csr_serial,
@@ -226,6 +226,7 @@ __all__ = [
     "batch_norm",
     "batch_norm_stats",
     "concat_copy",
+    "pad_add",
     "dropout_mask",
     "spike_offsets",
     "spike_csr",

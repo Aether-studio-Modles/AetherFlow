@@ -10,6 +10,7 @@ from ..kernel import (
     Index,
     Kernel,
     Let,
+    Load,
     Num,
     Paren,
     Scalar,
@@ -67,6 +68,68 @@ def concat_copy() -> Kernel:
                 Let("long long", "s", Bin("%", Var("t"), Var("len"))),
                 Let("long long", "o", Bin("/", Var("t"), Var("len"))),
                 Store("out", dst, Index("x", Var("idx")), raw=True),
+            )
+        ),
+    )
+
+
+def pad_add() -> Kernel:
+    """补零与紧随其后的同形加法合成一个内核：``out = y + pad(x)``。
+
+    ``pad`` 原本是"清零 + 分段拷贝"两次 launch（见 ``DeviceBackend._op_pad``），
+    它的消费者若是同形 ``add``，还要再付一次"把补出来的零加上去"的 launch。
+    这里按 ``(outer, axis, inner)`` 摊平输出：落在 ``[before, before+len)``
+    的格子读 ``x``，其余以 0 参与加法，一次写完。
+
+    读走 ``Load`` / 写走 ``Store``，因此 f16 的舍入行为与先 pad 再 add 的
+    两段路径逐位相同（加法本身在 float 里做）。
+    """
+    # ((o * len) + (s - before)) * inner + j
+    dst = Bin(
+        "+",
+        Bin(
+            "*",
+            Paren(
+                Bin(
+                    "+",
+                    Bin("*", Var("o"), Var("len")),
+                    Bin("-", Var("s"), Var("before")),
+                )
+            ),
+            Var("inner"),
+        ),
+        Var("j"),
+    )
+    in_range = Bin(
+        "&&",
+        Bin(">=", Var("s"), Var("before")),
+        Bin("<", Var("s"), Bin("+", Var("before"), Var("len"))),
+    )
+    value = Bin(
+        "+",
+        Load("y", Var("idx")),
+        # 三元运算符的优先级低于 ``+``，作为加数必须加括号。
+        Paren(Cond(in_range, Load("x", dst), Num("0.f"))),
+    )
+    return Kernel(
+        name="pad_add",
+        params=(
+            Tensor("x"),
+            Tensor("y"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "len"),
+            Scalar("long long", "inner"),
+            Scalar("long long", "out_axis"),
+            Scalar("long long", "before"),
+            Scalar("long long", "total"),
+        ),
+        body=_flat_loop(
+            (
+                Let("long long", "j", Bin("%", Var("idx"), Var("inner"))),
+                Let("long long", "t", Bin("/", Var("idx"), Var("inner"))),
+                Let("long long", "s", Bin("%", Var("t"), Var("out_axis"))),
+                Let("long long", "o", Bin("/", Var("t"), Var("out_axis"))),
+                Store("out", Var("idx"), value),
             )
         ),
     )

@@ -65,6 +65,7 @@ from ...lower.kernels import (
     maxpool2d,
     maxpool2d_backward,
     maxpool2d_indices,
+    pad_add,
     reduce_all_last,
     reduce_any_last,
     reduce_max_last,
@@ -2514,6 +2515,15 @@ def batch_norm_template() -> str:
 def concat_copy_source() -> Kernel:
     """拼接 / 补零的分段拷贝的 L2 描述（生产路径）。"""
     return concat_copy()
+
+
+def pad_add_source() -> Kernel:
+    """补零后同形相加的单内核 L2 描述（生产路径）。
+
+    与 ``concat_copy`` 的区别只有一处：输出格子先读同形的 ``y``，补零区以外
+    再叠加 ``x``。它替掉的是"清零 + 分段拷贝 + add"三次 launch。
+    """
+    return pad_add()
 
 
 def concat_copy_template() -> str:

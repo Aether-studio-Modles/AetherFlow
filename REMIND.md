@@ -1999,3 +1999,99 @@ wsl -e sh -c "export HSA_ENABLE_DXG_DETECTION=1; \
 |---|---|---|
 | v0.2.0 | 2026-11-29 | **首个公开版本**：已发布到 PyPI（`aetherflow-ai`）并打 tag；LLM 训练主线（Llama / Qwen2、从零预训练、全参 SFT、LoRA）；跨卡一致性表 |
 | v0.1.0 | 2026-11-20 | 内部里程碑（未打 tag、未发布）：IR / 参考执行器 / 自动微分 / 训练与推理闭环 / CUDA 与 HIP 后端 / 一致性套件 |
+
+---
+
+## HelixLM 训练性能优化（2026-12-04，进行中）
+
+**目标**：极致优化 `Nucleus/nucleus/text/helix_af.py` 构图 + aetherflow 设备态训练的每步耗时。
+本机只有 WSL ROCm（RX 7650 GRE / gfx1100，RDNA3），绝对 ms 不能与 A800/V100 直接比，
+只能做本机 A/B。
+
+**已落地改动（6 个文件，全部未提交）**：
+
+1. `aetherflow/train/loop.py`：反向图接 `backward_pipeline()`（形状噪声消除 / 常量折叠 /
+   交换律 CSE / DCE）。反向 1798 → **1517** 节点（-15.6%），梯度输出名完整保留。
+   segments（CheckpointPlan）分支尚未接 pass。
+2. `aetherflow/passes/simplify.py`：`SimplifyShapeOps` 新增「对长度为 1 的轴归约是恒等」
+   规则（keepdims=True 且轴长 1 → 直接 remap）。
+3. `aetherflow/lower/kernels/misc.py` + `lower/kernels/__init__.py`：新增 `pad_add()`
+   L2 内核描述，一个线程摊平输出，`out = y + (在 pad 区间内 ? x : 0)`；三元必须
+   `Paren` 包裹。新增 `Load` 导入。
+4. `aetherflow/backends/cuda/codegen.py`：新增 `pad_add_source()`（HIP 经
+   `hip/codegen.py` 的 `__getattr__` 自动复用）。
+5. `aetherflow/backends/device_plan.py`：新增 `_ChainView`（给 `_planned_chain` 的最小
+   视图）、`_merge_pad_add`（`group_nodes` 链尾调用，pad 单节点组 + 紧随其后、
+   首节点为 add 的单消费者组，形状一致、pad 输出不是图输出）、`_planned_pad_add`
+   （绑定 `group.fused`：一次 pad_add 内核 + 可选复用 `_planned_chain` 跑后面的链）；
+   `_prepare_plan` 增加 `pad` 分支，`invoke_group` 特例判断扩为
+   `("conv2d", "transpose", "pad")`。
+
+**已验证数据（本机 HIP，图捕获 `graph_mode="auto"`，3 轮取最小）**：
+
+| 档位 | 节点 | 参数 | 基线 | 优化后 | 降幅 |
+|---|---|---|---|---|---|
+| vocab 4096 / embed 32 / layers 2 | 254 | 0.280M | 9.877 ms | **8.845 ms** | -10.4% |
+| vocab 8192 / embed 192 / layers 4 | 502 | 4.341M | 33.6 ms | **27.945 ms** | -16.8% |
+
+大档分段（replay）：fwd 5.96 / loss_d2h 0.21 / bwd 20.47 / update 2.09 ms。
+结构归因：反向 1291 个真实 kernel、~18.6us/kernel，瓶颈是 kernel 数（launch）。
+融合候选：pad→add 112、mul→reduce_sum 86、add→add 68（未相邻）、
+reduce_sum→reduce_sum 36（第二个是长度 1 轴的 no-op）。
+
+**pad_add 融合验证（2026-12-05）**：
+
+- 微图（2x3x4 pad dim=1 before=2 after=1 + add）：`groups=1 pad_led=1 lens=[2]`，
+  与 `np.pad` 对拍 `max|diff| = 0`，融合内核数值正确。
+- 小图（反向 785 节点）：pad 组 60（len=2 的 40、len=1 的 20），fused = 40。
+- 大图（反向 1305 组）：`pad_led=121`，实际命中 **80** 组；关闭融合时
+  `total=1385`。命中数少于估计的 112，是因为前两步合并改变了分组。
+- 同会话交替 A/B（20 步 × 3 轮取最小）：ON 29.755 / OFF 30.272 / ON 29.616 ms；
+  三步 loss 依次 0.076526 / 0.076527 / 0.076529（梯度一致）。
+  **收益仅 -1.5% ~ -2%**，即 80 个 kernel 只省约 0.5 ms。
+- 结论：`graph_mode="auto"` 下 fwd/bwd 各一次 hipGraph replay 已生效，
+  单 kernel launch 的 CPU 侧成本已被吃掉；剩余约 29 ms 主要是 GPU 侧小 kernel
+  的固定开销与访存带宽，**"减少 kernel 数"这条路的边际收益很低**。
+  下一步要提收益，得减少**物化张量**和**关键路径上的串行段**，而不是继续做逐元素
+  链融合。
+
+**回归**：`pytest tests --ignore=tests/test_frontend.py -q` → 3261 passed /
+466 skipped / 495 subtests passed（总计 3727，与基线同）；`test_passes` /
+`test_plan` / `test_train_loop` / `test_loop_ir` / `test_conformance` /
+`test_lower_kernel` 单独跑 379 passed。
+
+**后续候选（按预期收益排序，均未实施）**：
+
+1. `slice(pad(x))` / `pad` 与视图算子的代数抵消：窗口注意力每条通路一次
+   `pad` + W 次 `slice`，前向 2 组、反向更多；若能在 IR 层直接改写成
+   "越界读返回 0"的带上界判断的视图，可同时省掉物化与 kernel。
+2. `mul → reduce_sum` epilogue 融合（86 处）：省的是中间张量 `[B,H,T,W,hd]`
+   的写入/回读，属于带宽优化而非 launch 优化，值得做。
+3. SSM `hs` 物化：`[B,T,D,N]` 的扫描输出整块写回再被 `mul(cv)` + `reduce_sum`
+   读走。若把 `reduce_sum(cv * hs)` 折进 scan_linear 的 epilogue，可省一次
+   整块写 + 读（大档 D=192, T=64, B=8, N=8 → 每层 3.1 MB × 2 次访存）。
+4. `_band` 的 W 次 slice + concat 若改成一次 strided copy，可合并 W 个 kernel；
+   但需要后端支持带 padding 的 strided gather。
+
+**临时脚本（已按规则删除，重建要点）**：
+
+- `Nucleus/_tmp_helix_bench.py`：`importlib.util.spec_from_file_location` 按文件加载
+  `helix_af.py`；`build(vocab, embed, layers, batch, seq, d_state, n_scales, window,
+  n_heads)` 构图 CE loss；`init_params`（`_b`→0、`ln_w`/`ln_f_w`→1、`a_log`→log(1..n)、
+  `d_w`→1、其余 N(0,0.02)）；`Trainer(g, store, Adam(...), backend=HipBackend(
+  graph_mode="auto"), output="loss", device_state=True)`；warmup 3 + 3 轮 × steps 取最小；
+  分段计时 `_fwd_plan.run_device` / `_host_async` / `_bwd_plan.run_device` / `_update`。
+  另有 `--static`（op 计数、单消费者 op 对）与 `--diag`（transpose 可折性、形状样例）。
+  两档参数：小档 `--vocab 4096 --embed 32 --layers 2`，大档
+  `--vocab 8192 --embed 192 --layers 4`，其余 `--batch 8 --seq 64 --d-state 8
+  --n-scales 2 --window 8 --n-heads 4`。
+- 真机命令：
+  `wsl -e sh -c "export HSA_ENABLE_DXG_DETECTION=1; export HSA_OVERRIDE_GFX_VERSION=11.0.0;
+  export PYTHONPATH=/mnt/g/Cloumi/aetherflow:/mnt/g/Cloumi/Nucleus;
+  cd /mnt/g/Cloumi/Nucleus && python3 _tmp_helix_bench.py --vocab 8192 --embed 192
+  --layers 4 --batch 8 --seq 64 --steps 20"`。
+- `Nucleus/_tmp_pad_diag.py`：仅做融合命中诊断（构建反向图 → 分组 → 统计）。
+- 注意：`TelemetryRecorder` 的逐节点 GPU ms 在 WSL 上严重失真，只能看 op 计数与形状；
+  大档单次 20 步波动可达 ±15%，必须 3 轮取最小值。
+
+**注意**：`g:\Cloumi\Nucleus` 里有用户自己未提交的改动，不要提交、不要 reset，只放临时脚本。
