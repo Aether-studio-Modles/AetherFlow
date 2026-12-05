@@ -1837,6 +1837,12 @@ def _interp_reference(x, size=None, mode="bilinear", align_corners=False,
         return out
 
     def axis(in_dim, out_dim, s):
+        # PyTorch 的 4D nearest / bilinear 在给了 scale_factor、但
+        # floor(in*s) == in 时走原样拷贝（实测与 1/scale 的坐标不同）。
+        if s is not None and out_dim == in_dim:
+            idx = np.arange(out_dim, dtype=np.int64)
+            lam = None if mode == "nearest" else np.zeros(out_dim, dtype=np.float64)
+            return idx, idx, lam
         if mode == "nearest":
             if s is not None:
                 idx = np.floor(
@@ -1880,6 +1886,79 @@ def _interp_reference(x, size=None, mode="bilinear", align_corners=False,
         + lhm * (1.0 - lwm) * xf[:, :, rows1, cols]
         + lhm * lwm * xf[:, :, rows1, cols1]
     )
+
+
+def _interp_reference_5d(x, size=None, mode="trilinear", align_corners=False,
+                        scale_factor=None):
+    """独立写的 5D 插值（逐轴浮点坐标 + 8 角展开），不调用参考后端。
+
+    与 4D 版是两条算法路径：这里三轴各自算一维坐标，再把线性核写成
+    8 个角的权重外积。实测 PyTorch 的 5D 口径有两处需要照抄：
+    ``trilinear`` 在 ``scale_factor`` 上采样且 ``floor(in*s) == in`` 时
+    原样拷贝；``nearest`` **没有**这条早退，仍按 ``floor(dst/scale)`` 取源。
+    """
+    if scale_factor is None:
+        od, oh, ow = size
+        sd = sh = sw = None
+    else:
+        od = int(np.floor(x.shape[2] * scale_factor[0]))
+        oh = int(np.floor(x.shape[3] * scale_factor[1]))
+        ow = int(np.floor(x.shape[4] * scale_factor[2]))
+        if align_corners:
+            sd = sh = sw = None
+        else:
+            sd, sh, sw = (np.float32(1.0 / s) for s in scale_factor)
+
+    def axis(in_dim, out_dim, s):
+        if mode == "nearest":
+            if s is not None:
+                idx = np.floor(
+                    s * np.arange(out_dim, dtype=np.float32)
+                ).astype(np.int64)
+                idx = np.clip(idx, 0, in_dim - 1)
+            else:
+                idx = (np.arange(out_dim) * (in_dim / out_dim)).astype(np.int64)
+            return idx, idx, None
+        if s is not None and out_dim == in_dim:
+            idx = np.arange(out_dim, dtype=np.int64)
+            return idx, idx, np.zeros(out_dim, dtype=np.float64)
+        if s is not None:
+            dst = np.arange(out_dim, dtype=np.float32)
+            src = np.maximum(
+                s * (dst + np.float32(0.5)) - np.float32(0.5), np.float32(0.0)
+            ).astype(np.float64)
+        else:
+            dst = np.arange(out_dim, dtype=np.float64)
+            if align_corners:
+                if out_dim > 1:
+                    src = dst * (in_dim - 1) / (out_dim - 1)
+                else:
+                    src = np.zeros_like(dst)
+            else:
+                src = np.clip(
+                    (dst + 0.5) * in_dim / out_dim - 0.5, 0.0, float(in_dim - 1)
+                )
+        i0 = np.floor(src).astype(np.int64)
+        return i0, np.minimum(i0 + 1, in_dim - 1), src - i0
+
+    d0, d1, ld = axis(x.shape[2], od, sd)
+    h0, h1, lh = axis(x.shape[3], oh, sh)
+    w0, w1, lw = axis(x.shape[4], ow, sw)
+    if mode == "nearest":
+        return x[:, :, d0[:, None, None], h0[None, :, None], w0[None, None, :]]
+    xf = x.astype(np.float64)
+    out = np.zeros((x.shape[0], x.shape[1], od, oh, ow), dtype=np.float64)
+    for i in (0, 1):
+        wd = (ld if i else 1.0 - ld)[:, None, None]
+        di = (d1 if i else d0)[:, None, None]
+        for j in (0, 1):
+            wh = (lh if j else 1.0 - lh)[None, :, None]
+            hi = (h1 if j else h0)[None, :, None]
+            for k in (0, 1):
+                ww = (lw if k else 1.0 - lw)[None, None, :]
+                wi = (w1 if k else w0)[None, None, :]
+                out += wd * wh * ww * xf[:, :, di, hi, wi]
+    return out
 
 
 def _aa_keys(d, a=-0.5):
@@ -2001,6 +2080,24 @@ class TestInterpolate(unittest.TestCase):
                 self.assertEqual(got.shape, (2, 3, 6, 6))
                 expect = _interp_reference(xs, mode=mode, scale_factor=sf)
                 np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-6)
+
+    def test_scale_axis_identity_when_output_equals_input(self):
+        # 实测 PyTorch：4D nearest / bilinear 在 floor(in*s)==in 的轴上原样
+        # 拷贝（不是 1/scale 的坐标）；bicubic 没有这条早退，首格会插到 0 左边。
+        xs = np.arange(4, dtype=np.float64).reshape(1, 1, 4, 1)
+        outs = {}
+        for mode in ("nearest", "bilinear", "bicubic"):
+            g = Graph(f"interp_scale_identity_{mode}")
+            x = g.input("x", f64[1, 1, 4, 1])
+            g.output(g.interpolate(x, scale_factor=(1.2, 1.0), mode=mode), "y")
+            outs[mode] = _run(g, {"x": xs})["y"].reshape(-1)
+        np.testing.assert_allclose(
+            outs["nearest"], np.arange(4.0), rtol=0.0, atol=0.0
+        )
+        np.testing.assert_allclose(
+            outs["bilinear"], np.arange(4.0), rtol=0.0, atol=1e-9
+        )
+        self.assertLess(float(outs["bicubic"][0]), 0.0)
 
     def test_scale_align_corners_ignores_scale(self):
         # align_corners=True 时 PyTorch 忽略 scale_factor：坐标用 (in-1)/(out-1)，
@@ -2383,8 +2480,8 @@ class TestInterpolate(unittest.TestCase):
         with self.assertRaises(ValueError):
             g.interpolate(x, size=(2, 2), mode="nearest", align_corners=True)
 
-    def test_rejects_non_4d_input(self):
-        for shape in ((4, 4), (2, 3, 4, 5, 6)):
+    def test_rejects_non_4d_or_5d_input(self):
+        for shape in ((4, 4), (2, 3, 4, 5, 6, 7)):
             g = Graph(f"interp_bad_rank_{len(shape)}")
             x = g.input("x", f64[shape])
             with self.assertRaises(ValueError):
@@ -2402,6 +2499,192 @@ class TestInterpolate(unittest.TestCase):
             x = g.input("x", f64[1, 1, 4, 4])
             with self.assertRaises((TypeError, ValueError)):
                 g.interpolate(x, size=bad, mode="bilinear")
+
+
+class TestInterpolate5D(unittest.TestCase):
+    """5D（NCDHW）插值：nearest / trilinear，前向、反向与拒绝边界。
+
+    PyTorch 的 5D 只支持这两种模式；bicubic 与 antialias 都要显式拒绝，
+    否则会把请求静默降成别的语义。
+    """
+
+    def test_forward_matches_independent_implementation(self):
+        rng = np.random.default_rng(71)
+        xs = rng.standard_normal((2, 2, 3, 4, 5))
+        for mode, align, size in (
+            ("nearest", False, (5, 7, 6)),
+            ("nearest", False, (2, 3, 2)),
+            ("trilinear", False, (5, 7, 6)),
+            ("trilinear", True, (5, 7, 6)),
+            ("trilinear", False, (2, 3, 2)),
+        ):
+            with self.subTest(mode=mode, align_corners=align, size=size):
+                g = Graph(f"interp5_fwd_{mode}_{align}_{size}")
+                x = g.input("x", f64[2, 2, 3, 4, 5])
+                g.output(
+                    g.interpolate(x, size=size, mode=mode, align_corners=align), "y"
+                )
+                got = _run(g, {"x": xs})["y"]
+                expect = _interp_reference_5d(xs, size=size, mode=mode,
+                                             align_corners=align)
+                self.assertEqual(got.shape, (2, 2) + size)
+                np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-9)
+
+    def test_scale_forward_matches_independent_implementation(self):
+        rng = np.random.default_rng(72)
+        xs = rng.standard_normal((2, 2, 3, 4, 5))
+        for mode, align, sf in (
+            ("trilinear", False, (1.5, 1.2, 1.4)),
+            ("trilinear", False, (0.6, 0.5, 0.8)),
+            ("nearest", False, (0.6, 0.5, 0.8)),
+            ("nearest", False, (1.2, 1.2, 1.2)),
+            ("trilinear", True, (1.5, 1.2, 1.4)),
+        ):
+            with self.subTest(mode=mode, align_corners=align, sf=sf):
+                g = Graph(f"interp5_scale_{mode}_{align}_{sf}")
+                x = g.input("x", f64[2, 2, 3, 4, 5])
+                g.output(
+                    g.interpolate(x, scale_factor=sf, mode=mode,
+                                  align_corners=align),
+                    "y",
+                )
+                got = _run(g, {"x": xs})["y"]
+                expect = _interp_reference_5d(xs, mode=mode, align_corners=align,
+                                             scale_factor=sf)
+                np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-6)
+
+    def test_scale_axis_identity_rules(self):
+        # PyTorch 实测口径：trilinear 在 floor(in*s)==in 的轴上原样拷贝；
+        # nearest 没有这条早退，按 floor(dst/scale) 取源。两条都要锁住。
+        xs = np.arange(4, dtype=np.float64).reshape(1, 1, 1, 4, 1)
+        outs = {}
+        for mode in ("nearest", "trilinear"):
+            g = Graph(f"interp5_identity_{mode}")
+            x = g.input("x", f64[1, 1, 1, 4, 1])
+            g.output(g.interpolate(x, scale_factor=(1.0, 1.2, 1.0), mode=mode), "y")
+            outs[mode] = _run(g, {"x": xs})["y"].reshape(-1)
+        np.testing.assert_allclose(
+            outs["trilinear"], np.array([0.0, 1.0, 2.0, 3.0]), rtol=0.0, atol=0.0
+        )
+        # 1/1.2 = 0.8333：floor([0, 1, 2, 3] * 0.8333) = [0, 0, 1, 2]
+        np.testing.assert_allclose(
+            outs["nearest"], np.array([0.0, 0.0, 1.0, 2.0]), rtol=0.0, atol=0.0
+        )
+
+    def test_recompute_scale_factor_equals_size(self):
+        rng = np.random.default_rng(73)
+        xs = rng.standard_normal((1, 2, 3, 4, 5))
+        for mode in ("nearest", "trilinear"):
+            with self.subTest(mode=mode):
+                outs = []
+                for recompute in (True, None):
+                    g = Graph(f"interp5_recompute_{mode}_{recompute}")
+                    x = g.input("x", f64[1, 2, 3, 4, 5])
+                    if recompute is None:
+                        y = g.interpolate(x, size=(4, 4, 6), mode=mode)
+                    else:
+                        y = g.interpolate(
+                            x, scale_factor=(1.4, 1.2, 1.3), mode=mode,
+                            recompute_scale_factor=recompute,
+                        )
+                    g.output(y, "y")
+                    outs.append(_run(g, {"x": xs})["y"])
+                np.testing.assert_allclose(outs[0], outs[1], rtol=0.0, atol=1e-12)
+
+    def test_constant_image_keeps_value(self):
+        xs = np.full((1, 2, 3, 4, 5), 0.75)
+        for mode in ("nearest", "trilinear"):
+            with self.subTest(mode=mode):
+                g = Graph(f"interp5_const_{mode}")
+                x = g.input("x", f64[1, 2, 3, 4, 5])
+                g.output(g.interpolate(x, size=(5, 7, 6), mode=mode), "y")
+                got = _run(g, {"x": xs})["y"]
+                np.testing.assert_allclose(
+                    got, np.full((1, 2, 5, 7, 6), 0.75), rtol=0.0, atol=1e-6
+                )
+
+    def test_trilinear_gradient_matches_numeric(self):
+        rng = np.random.default_rng(74)
+        xs = rng.standard_normal((1, 2, 3, 4, 5))
+        for size in ((2, 3, 2), (5, 7, 6)):
+            with self.subTest(size=size):
+                g = Graph(f"interp5_grad_trilinear_{size}")
+                x = g.input("x", f64[1, 2, 3, 4, 5])
+                g.output(g.interpolate(x, size=size, mode="trilinear"), "y")
+                feed = {"x": xs}
+                (dx,) = _analytic_grad(g, feed, ["x"])
+                np.testing.assert_allclose(
+                    dx, _numeric_grad(g, feed, "x"), rtol=0.0, atol=1e-6
+                )
+
+    def test_nearest_gradient_counts_repeats(self):
+        rng = np.random.default_rng(75)
+        xs = rng.standard_normal((1, 1, 2, 2, 2))
+        g = Graph("interp5_grad_nearest")
+        x = g.input("x", f64[1, 1, 2, 2, 2])
+        g.output(g.interpolate(x, size=(3, 3, 3), mode="nearest"), "y")
+        feed = {"x": xs}
+        (dx,) = _analytic_grad(g, feed, ["x"])
+        # 最近邻每个输出格恰好命中一个源点，梯度总和等于 dy 元素数。
+        self.assertAlmostEqual(float(dx.sum()), 27.0)
+        np.testing.assert_allclose(dx, _numeric_grad(g, feed, "x"), atol=1e-6)
+
+    def test_infer_shape_with_symbolic_batch(self):
+        g = Graph("interp5_symbolic")
+        x = g.input("x", f64["N", 2, 3, 4, 5])
+        y = g.interpolate(x, size=(5, 7, 6), mode="trilinear")
+        self.assertEqual(y.type.shape, ("N", 2, 5, 7, 6))
+        # 长度 1 的空间属性按三轴展开。
+        z = g.interpolate(x, size=(4,), mode="trilinear")
+        self.assertEqual(z.type.shape, ("N", 2, 4, 4, 4))
+
+    def test_single_voxel_broadcasts(self):
+        xs = np.array([[[[[2.5]]]]])
+        for mode in ("nearest", "trilinear"):
+            with self.subTest(mode=mode):
+                g = Graph(f"interp5_single_{mode}")
+                x = g.input("x", f64[1, 1, 1, 1, 1])
+                g.output(g.interpolate(x, size=(3, 4, 2), mode=mode), "y")
+                got = _run(g, {"x": xs})["y"]
+                np.testing.assert_allclose(got, np.full((1, 1, 3, 4, 2), 2.5),
+                                           rtol=0.0, atol=0.0)
+
+    def test_rejects_mode_and_antialias(self):
+        for mode, extra in (
+            ("bicubic", {}),
+            ("trilinear", {"antialias": True}),
+            ("nearest", {"antialias": True}),
+        ):
+            with self.subTest(mode=mode, extra=extra):
+                g = Graph(f"interp5_bad_{mode}_{len(extra)}")
+                x = g.input("x", f64[1, 1, 3, 4, 5])
+                with self.assertRaises(ValueError):
+                    g.interpolate(x, size=(2, 2, 2), mode=mode, **extra)
+
+    def test_4d_rejects_trilinear(self):
+        g = Graph("interp_trilinear_4d")
+        x = g.input("x", f64[1, 1, 4, 5])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, size=(2, 2), mode="trilinear")
+
+    def test_rejects_bad_spatial_lengths(self):
+        for attrs in (
+            {"size": (2, 2)},
+            {"size": (2, 2, 2, 2)},
+            {"scale_factor": (1.2, 1.2)},
+            {"scale_factor": (1.2, 1.2, 1.2, 1.2)},
+        ):
+            with self.subTest(attrs=attrs):
+                g = Graph(f"interp5_bad_len_{attrs}")
+                x = g.input("x", f64[1, 1, 3, 4, 5])
+                with self.assertRaises(ValueError):
+                    g.interpolate(x, mode="trilinear", **attrs)
+
+    def test_rejects_integer_input(self):
+        g = Graph("interp5_int_input")
+        x = g.input("x", i32[1, 1, 3, 4, 5])
+        with self.assertRaises(TypeError):
+            g.interpolate(x, size=(2, 2, 2), mode="trilinear")
 
 
 if __name__ == "__main__":

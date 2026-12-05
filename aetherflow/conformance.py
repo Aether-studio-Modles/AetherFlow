@@ -1539,12 +1539,15 @@ def _repeat_interleave(shape: tuple = (2, 3, 4), axis: int = 1, repeats: int = 3
 
 
 def _interp_out(shape: tuple, size, scale_factor) -> tuple:
-    """由 size 或 scale_factor 推出输出 (OH, OW)：与 ``ir/ops.py`` 同口径。"""
+    """由 size 或 scale_factor 推出输出空间维：与 ``ir/ops.py`` 同口径。
+
+    空间维个数由 ``shape[2:]`` 决定（4D 是 2 个、5D 是 3 个），不再写死
+    H/W 两维，否则 5D 用例的 dy 形状会少一维。
+    """
     if size is not None:
-        return int(size[0]), int(size[1])
-    return (
-        int(math.floor(shape[2] * scale_factor[0])),
-        int(math.floor(shape[3] * scale_factor[1])),
+        return tuple(int(v) for v in size)
+    return tuple(
+        int(math.floor(d * s)) for d, s in zip(shape[2:], scale_factor)
     )
 
 
@@ -1592,8 +1595,8 @@ def _interpolate_backward(
         g = Graph("interpolate_backward")
         n, c = input_shape[0], input_shape[1]
         use_size = None if scale_factor is not None else size
-        oh, ow = _interp_out((n, c) + tuple(input_shape[2:]), use_size, scale_factor)
-        dy_shape = (n, c, oh, ow)
+        out = _interp_out((n, c) + tuple(input_shape[2:]), use_size, scale_factor)
+        dy_shape = (n, c) + out
         dy = g.input("dy", f32[dy_shape])
         attrs = {
             "input_shape": list(input_shape),
@@ -2705,6 +2708,42 @@ def default_cases() -> List[Case]:
               _interpolate_backward(input_shape=(2, 3, 9, 7),
                                     scale_factor=(0.5, 0.6), antialias=True),
               note="抗锯齿 scale 缩小反向：s=1/scale，重复命中累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_5d_nearest_size",
+              _interpolate(shape=(2, 2, 3, 4, 5), size=(5, 7, 6), mode="nearest"),
+              note="5D 最近邻：三轴各自 floor(od*D/OD)，源下标按三轴独立取"),
+        _case("interpolate_5d_trilinear_up",
+              _interpolate(shape=(2, 2, 3, 4, 5), size=(5, 7, 6), mode="trilinear"),
+              note="5D 三线性放大：三轴线性权重之积展开成 8 个角"),
+        _case("interpolate_5d_trilinear_align",
+              _interpolate(shape=(2, 2, 3, 4, 5), size=(5, 7, 6), mode="trilinear",
+                           align_corners=True),
+              note="5D 三线性端点对齐：三轴都走 (in-1)/(out-1)，与半像素口径分岔"),
+        _case("interpolate_5d_trilinear_down",
+              _interpolate(shape=(2, 2, 5, 7, 6), size=(2, 3, 2), mode="trilinear"),
+              note="5D 三线性缩小：多个输出格命中同一输入格，8 角权重必须累加"),
+        _case("interpolate_5d_trilinear_scale",
+              _interpolate(shape=(2, 2, 3, 4, 5), scale_factor=(1.5, 1.2, 1.4),
+                           mode="trilinear"),
+              note="5D 三线性 + scale：H 轴 floor(4*1.2)==4 触发 PyTorch 的原样拷贝特例"),
+        _case("interpolate_5d_nearest_scale",
+              _interpolate(shape=(2, 2, 3, 4, 5), scale_factor=(0.6, 0.5, 0.8),
+                           mode="nearest"),
+              note="5D 最近邻 + scale：坐标 floor(dst/scale)；与三线性不同，"
+                   "out==in 时**不**走原样拷贝"),
+        _case("interpolate_5d_scale_recompute",
+              _interpolate(shape=(2, 2, 3, 4, 5), scale_factor=(0.6, 0.5, 0.8),
+                           recompute_scale_factor=True, mode="trilinear"),
+              note="5D recompute=True：三轴坐标换算成 in/out 口径，与 1/scale 分岔"),
+        _case("interpolate_5d_backward_trilinear",
+              _interpolate_backward(input_shape=(2, 2, 3, 4, 5), size=(2, 3, 4),
+                                    mode="trilinear"),
+              note="5D 三线性反向：8 角散射，多格命中同一输入格必须累加；"
+                   "顺序不固定", deterministic=False),
+        _case("interpolate_5d_backward_nearest",
+              _interpolate_backward(input_shape=(2, 2, 3, 4, 5), size=(5, 7, 6),
+                                    mode="nearest"),
+              note="5D 最近邻反向：三轴重复采样同一源点，必须累加；顺序不固定",
               deterministic=False),
         _case("topk_mask_last", _topk_mask(), rtol=0.0, atol=0.0,
               note="路由掩码：输出 0/1，必须精确相等；同值按下标小者优先（稳定排序）"),

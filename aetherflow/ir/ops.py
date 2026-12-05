@@ -4416,30 +4416,34 @@ register(
 # --------------------------------------------------------------------------
 
 
-def _interp_size(attrs: dict) -> Optional[Tuple[int, int]]:
-    """``size`` 属性：目标空间尺寸 ``(OH, OW)``；未给出时返回 None。"""
+def _interp_size(attrs: dict) -> Optional[Tuple[int, ...]]:
+    """``size`` 属性：目标空间尺寸；int 或长度 1 视为各维同值。
+
+    4D 输入给 2 个（或 1 个）值，5D 输入给 3 个（或 1 个）值；维数是否匹配
+    由 :func:`_interp_target` 按输入的秩校验。未给出时返回 None。
+    """
     if "size" not in attrs:
         return None
     raw = attrs["size"]
     if isinstance(raw, int) and not isinstance(raw, bool):
-        oh = ow = int(raw)
-    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
-        oh = int(raw[0])
-        ow = int(raw[-1])
+        vals = (int(raw),)
+    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2, 3):
+        vals = tuple(int(v) for v in raw)
     else:
         raise ValueError(
-            f"interpolate 的 size 必须是 int 或长度 1/2 的序列，得到 {raw!r}"
+            f"interpolate 的 size 必须是 int 或长度 1/2/3 的序列，得到 {raw!r}"
         )
-    if oh < 1 or ow < 1:
-        raise ValueError(f"interpolate 的 size 必须 >= 1，得到 {(oh, ow)}")
-    return oh, ow
+    if any(v < 1 for v in vals):
+        raise ValueError(f"interpolate 的 size 必须 >= 1，得到 {vals}")
+    return vals
 
 
-def _interp_scale(attrs: dict) -> Optional[Tuple[float, float]]:
-    """``scale_factor`` 属性：``(SH, SW)``；未给出时返回 None。
+def _interp_scale(attrs: dict) -> Optional[Tuple[float, ...]]:
+    """``scale_factor`` 属性：逐空间维缩放比；未给出时返回 None。
 
-    只接受正有限标量或长度 1/2 的序列。``size`` 与 ``scale_factor`` 同时给出
-    时由 :func:`_interp_target` 拒绝（PyTorch 同样只允许二选一）。
+    只接受正有限标量或长度 1/2/3 的序列（4D 用 2 个、5D 用 3 个，长度 1
+    表示各维同值）。``size`` 与 ``scale_factor`` 同时给出时由
+    :func:`_interp_target` 拒绝（PyTorch 同样只允许二选一）。
     """
     if "scale_factor" not in attrs:
         return None
@@ -4447,18 +4451,19 @@ def _interp_scale(attrs: dict) -> Optional[Tuple[float, float]]:
     if isinstance(raw, bool):
         raise ValueError(f"interpolate 的 scale_factor 必须是正数，得到 {raw!r}")
     if isinstance(raw, (int, float)):
-        sh = sw = float(raw)
-    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
-        sh = float(raw[0])
-        sw = float(raw[-1])
+        vals = (float(raw),)
+    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2, 3):
+        vals = tuple(float(v) for v in raw)
     else:
         raise ValueError(
-            f"interpolate 的 scale_factor 必须是数值或长度 1/2 的序列，得到 {raw!r}"
+            f"interpolate 的 scale_factor 必须是数值或长度 1/2/3 的序列，得到 {raw!r}"
         )
-    for s in (sh, sw):
+    for s in vals:
         if not math.isfinite(s) or s <= 0.0:
-            raise ValueError(f"interpolate 的 scale_factor 必须是正有限数，得到 {(sh, sw)}")
-    return sh, sw
+            raise ValueError(
+                f"interpolate 的 scale_factor 必须是正有限数，得到 {vals}"
+            )
+    return vals
 
 
 def _interp_recompute(attrs: dict) -> bool:
@@ -4478,17 +4483,24 @@ def _interp_recompute(attrs: dict) -> bool:
 
 
 def _interp_target(
-    attrs: dict, in_h: Optional[int], in_w: Optional[int]
-) -> Tuple[int, int, Optional[Tuple[float, float]]]:
-    """解析目标尺寸，返回 ``(OH, OW, scale 或 None)``。
+    attrs: dict,
+    in_h: Optional[int],
+    in_w: Optional[int],
+    in_d: Optional[int] = None,
+) -> Tuple[Optional[int], int, int, Optional[Tuple[float, ...]]]:
+    """解析目标尺寸，返回 ``(OD, OH, OW, scale 或 None)``；4D 时 OD 为 None。
 
     ``size`` 与 ``scale_factor`` 互斥（PyTorch 同样拒绝同时给出）。只有
     ``scale_factor`` 时输出按 ``floor(in * scale)`` 计算，坐标用 ``1 / scale``
     直接参与——这与 PyTorch 的默认口径（``recompute_scale_factor=None/False``）
     一致。若 ``recompute_scale_factor=True``，坐标改回 size 口径
     （``in/out``），此时返回值里的 scale 为 None，语义与显式 size 逐位相同。
-    因此 H/W 必须是静态整数：输出尺寸在构图期就要定下来。
+    因此空间维必须是静态整数：输出尺寸在构图期就要定下来。
+
+    ``in_d`` 为 None 表示 4D（NCHW，给 2 个空间值），否则是 5D（NCDHW，给 3 个）。
+    长度 1 的属性按空间维数展开（各维同值），长度不匹配显式报错。
     """
+    ndim = 2 if in_d is None else 3
     size = _interp_size(attrs)
     scale = _interp_scale(attrs)
     if size is not None and scale is not None:
@@ -4497,49 +4509,85 @@ def _interp_target(
             "（PyTorch 同样拒绝同时给出）"
         )
     if size is not None:
-        return size[0], size[1], None
+        if len(size) == 1:
+            size = size * ndim
+        elif len(size) != ndim:
+            raise ValueError(
+                f"interpolate 的 size 需要 {ndim} 个空间维"
+                f"（{'D,H,W' if ndim == 3 else 'H,W'}），得到 {size}"
+            )
+        if ndim == 2:
+            return None, size[0], size[1], None
+        return size[0], size[1], size[2], None
     if scale is None:
         raise ValueError("interpolate 需要 size 或 scale_factor，二者至少要给一个")
-    if in_h is None or in_w is None:
+    if len(scale) == 1:
+        scale = scale * ndim
+    elif len(scale) != ndim:
         raise ValueError(
-            "interpolate 的 scale_factor 需要静态 H/W：输出尺寸 floor(in * scale) "
-            "必须在构图期确定。当前 H/W 含符号维，请改用 size"
+            f"interpolate 的 scale_factor 需要 {ndim} 个空间维"
+            f"（{'D,H,W' if ndim == 3 else 'H,W'}），得到 {scale}"
         )
-    oh = int(math.floor(in_h * scale[0]))
-    ow = int(math.floor(in_w * scale[1]))
-    if oh < 1 or ow < 1:
+    ins: Tuple[Optional[int], ...] = (
+        (in_d, in_h, in_w) if ndim == 3 else (in_h, in_w)
+    )
+    if any(v is None for v in ins):
         raise ValueError(
-            f"interpolate 的 scale_factor 使输出尺寸为 {(oh, ow)}；"
-            f"输入 {(in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
+            "interpolate 的 scale_factor 需要静态空间维：输出尺寸 floor(in * scale) "
+            "必须在构图期确定。当前空间维含符号维，请改用 size"
+        )
+    outs = tuple(int(math.floor(v * s)) for v, s in zip(ins, scale))
+    if any(o < 1 for o in outs):
+        raise ValueError(
+            f"interpolate 的 scale_factor 使输出尺寸为 {outs}；"
+            f"输入 {ins} 与该 scale 会得到空输出，请改用 size"
         )
     if _interp_recompute(attrs):
-        return oh, ow, None
-    return oh, ow, scale
+        scale = None
+    if ndim == 2:
+        return None, outs[0], outs[1], scale
+    return outs[0], outs[1], outs[2], scale
 
 
-def _interp_mode(attrs: dict) -> str:
+def _interp_mode(attrs: dict, rank: int = 4) -> str:
+    """模式与秩的合法组合：4D 是 nearest / bilinear / bicubic，5D 是 nearest / trilinear。
+
+    PyTorch 的 5D ``bicubic``（三三次）没有实现（``NotImplementedError``），
+    4D 也没有 ``trilinear``；两边各自拒绝，避免把 5D 的请求静默降成别的模式。
+    """
     mode = attrs.get("mode", "nearest")
-    if mode not in ("nearest", "bilinear", "bicubic"):
+    allowed = (
+        ("nearest", "bilinear", "bicubic")
+        if rank == 4
+        else ("nearest", "trilinear")
+    )
+    if mode not in allowed:
         raise ValueError(
-            f"interpolate 只支持 mode='nearest' / 'bilinear' / 'bicubic'，"
-            f"得到 {mode!r}；三线性尚未实现"
+            f"interpolate 的 4D 输入只支持 mode='nearest' / 'bilinear' / 'bicubic'，"
+            f"5D 输入只支持 'nearest' / 'trilinear'（PyTorch 的 5D 不支持 bicubic），"
+            f"得到 {mode!r}"
         )
     return mode
 
 
-def _interp_antialias(attrs: dict, mode: str) -> bool:
+def _interp_antialias(attrs: dict, mode: str, rank: int = 4) -> bool:
     """``antialias`` 属性：缩小图像时按缩放比例扩大滤波核以抑制走样。
 
     PyTorch 只允许 ``bilinear`` / ``bicubic`` 与 ``antialias=True`` 组合，
     且官方文档只定义 ``align_corners=False`` 下的语义（角对齐分支是未文档化
     行为，实测也不符合下面的统一模型）。两种非法组合都在这里显式拒绝，而不是
-    算出一个"看起来能跑"的结果。
+    算出一个"看起来能跑"的结果。5D 输入（trilinear）没有抗锯齿语义，也拒绝。
     """
     raw = attrs.get("antialias", False)
     if not isinstance(raw, bool):
         raise ValueError(f"interpolate 的 antialias 必须是 bool，得到 {raw!r}")
     if not raw:
         return False
+    if rank != 4:
+        raise ValueError(
+            "interpolate 的 antialias=True 只支持 4D 输入："
+            "PyTorch 的 5D 三线性没有抗锯齿语义"
+        )
     if mode == "nearest":
         raise ValueError(
             "interpolate 的 nearest 模式不接受 antialias=True："
@@ -4572,6 +4620,7 @@ def _interp_axis(
     align_corners: bool,
     nearest: bool,
     scale: Optional[float] = None,
+    same_size_identity: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """单轴的源坐标与权重，``(i0, i1, lam)``（nearest 的 lam 为 None）。
 
@@ -4596,8 +4645,18 @@ def _interp_axis(
 
     ``i1`` 截断到 ``in-1``：当 ``src`` 落在最后一格时 ``lam`` 可能恰好为 1，
     与 ``i1 == i0`` 等价，不会读出界。
+
+    ``same_size_identity``：PyTorch 的 4D ``nearest`` / ``bilinear`` 与 5D
+    ``trilinear`` 在"给了 ``scale_factor`` 但 ``floor(in*scale) == in``"时
+    直接原样拷贝（实测输出与输入逐位相同，不是 ``1/scale`` 的坐标）；5D
+    ``nearest`` 没有这条早退分支（实测仍按 ``floor(dst/scale)`` 取源），
+    所以调用方为 5D nearest 传 ``False``。
     """
     if scale is not None and not align_corners:
+        if same_size_identity and int(out_size) == int(in_size):
+            idx = np.arange(int(out_size), dtype=np.int64)
+            lam = None if nearest else np.zeros(int(out_size), dtype=np.float64)
+            return idx, idx, lam
         dstf = np.arange(out_size, dtype=np.float32)
         # PyTorch 的 area_pixel_compute_scale 在给出 scale_factor 时返回
         # 1 / scale（double），再按计算精度落成 float。
@@ -4777,26 +4836,75 @@ def _aa_axis(
 
 def _infer_interpolate(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     x = inputs[0]
-    if x.rank != 4:
-        raise ValueError(f"interpolate 要求 NCHW 秩 4 输入，得到秩 {x.rank}")
+    if x.rank not in (4, 5):
+        raise ValueError(
+            f"interpolate 要求 NCHW 秩 4 或 NCDHW 秩 5 输入，得到秩 {x.rank}"
+        )
     if not x.dtype.is_float:
         raise TypeError(f"interpolate 需要浮点输入，得到 {x.dtype.value}")
-    mode = _interp_mode(attrs)
+    mode = _interp_mode(attrs, x.rank)
     _interp_align(attrs, mode)
-    _interp_antialias(attrs, mode)
-    oh, ow, _ = _interp_target(
-        attrs, dim_static(x.shape[2]), dim_static(x.shape[3])
+    _interp_antialias(attrs, mode, x.rank)
+    if x.rank == 4:
+        _, oh, ow, _ = _interp_target(
+            attrs, dim_static(x.shape[2]), dim_static(x.shape[3])
+        )
+        n, c, _, _ = x.shape
+        return TensorType(x.dtype, (n, c, oh, ow))
+    od, oh, ow, _ = _interp_target(
+        attrs,
+        dim_static(x.shape[3]),
+        dim_static(x.shape[4]),
+        dim_static(x.shape[2]),
     )
-    n, c, _, _ = x.shape
-    return TensorType(x.dtype, (n, c, oh, ow))
+    n, c, _, _, _ = x.shape
+    return TensorType(x.dtype, (n, c, od, oh, ow))
 
 
 def _ref_interpolate(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     x = args[0]
-    mode = _interp_mode(attrs)
+    rank = x.ndim
+    mode = _interp_mode(attrs, rank)
     align = _interp_align(attrs, mode)
-    antialias = _interp_antialias(attrs, mode)
-    oh, ow, scale = _interp_target(attrs, int(x.shape[2]), int(x.shape[3]))
+    antialias = _interp_antialias(attrs, mode, rank)
+    if rank == 5:
+        # 5D 只有 nearest / trilinear：三轴各自用一维的最近邻 / 线性坐标，
+        # 线性核按三轴权重之积展开成 8 个角（与 PyTorch 的 5D 口径逐位一致）。
+        od, oh, ow, scale = _interp_target(
+            attrs, int(x.shape[3]), int(x.shape[4]), int(x.shape[2])
+        )
+        sd = None if scale is None or align else scale[0]
+        sh = None if scale is None or align else scale[1]
+        sw = None if scale is None or align else scale[2]
+        axes = (
+            _interp_axis(
+                x.shape[2], od, align, mode == "nearest", sd, mode != "nearest"
+            ),
+            _interp_axis(
+                x.shape[3], oh, align, mode == "nearest", sh, mode != "nearest"
+            ),
+            _interp_axis(
+                x.shape[4], ow, align, mode == "nearest", sw, mode != "nearest"
+            ),
+        )
+        if mode == "nearest":
+            d0, h0, w0 = (ax[0] for ax in axes)
+            return x[:, :, d0[:, None, None], h0[None, :, None], w0[None, None, :]]
+        (d0, d1, ld), (h0, h1, lh), (w0, w1, lw) = axes
+        xf = x.astype(np.float64)
+        out = np.zeros((x.shape[0], x.shape[1], od, oh, ow), dtype=np.float64)
+        for a in (0, 1):
+            wd = (ld if a else 1.0 - ld)[:, None, None]
+            di = (d1 if a else d0)[:, None, None]
+            for b in (0, 1):
+                wh = (lh if b else 1.0 - lh)[None, :, None]
+                hi = (h1 if b else h0)[None, :, None]
+                for c in (0, 1):
+                    ww = (lw if c else 1.0 - lw)[None, None, :]
+                    wi = (w1 if c else w0)[None, None, :]
+                    out += wd * wh * ww * xf[:, :, di, hi, wi]
+        return out.astype(x.dtype)
+    _, oh, ow, scale = _interp_target(attrs, int(x.shape[2]), int(x.shape[3]))
     # align_corners=True 时 PyTorch 的 area_pixel_compute_scale 不看
     # scale_factor，直接返回 (in-1)/(out-1)——与 size 口径完全相同。
     sh = None if scale is None or align else scale[0]
@@ -4872,7 +4980,10 @@ register(
         "align_corners=True 时 PyTorch 忽略 scale、同样走 size 口径；"
         "antialias=True（仅 bilinear / bicubic，且 align_corners=False）把核按 "
         "k=max(1/scale, 1) 展宽、只取落在 [0,in) 的 tap 并除以权重和，"
-        "bicubic 的抗锯齿核用 Keys a=-0.5；三线性未实现",
+        "bicubic 的抗锯齿核用 Keys a=-0.5；5D（NCDHW）输入支持 "
+        "mode='nearest' / 'trilinear'，size / scale_factor 给 3 个空间值，"
+        "三线性是三轴线性核的 8 角展开；5D 不支持 bicubic 与 antialias"
+        "（PyTorch 同样拒绝这两条组合）",
     )
 )
 
@@ -4882,30 +4993,83 @@ def _infer_interpolate_backward(
 ) -> TensorType:
     dy = inputs[0]
     shape = _as_shape(attrs["input_shape"])
-    if len(shape) != 4:
-        raise ValueError(f"input_shape 必须是 NCHW 四元组，得到 {shape}")
-    if dy.rank != 4:
-        raise ValueError(f"interpolate_backward 要求 dy 是秩 4，得到秩 {dy.rank}")
-    mode = _interp_mode(attrs)
+    if len(shape) not in (4, 5):
+        raise ValueError(
+            f"input_shape 必须是 NCHW 四元组或 NCDHW 五元组，得到 {shape}"
+        )
+    if dy.rank != len(shape):
+        raise ValueError(
+            f"interpolate_backward 要求 dy 的秩与 input_shape 一致，"
+            f"得到 dy 秩 {dy.rank} / input_shape {shape}"
+        )
+    mode = _interp_mode(attrs, dy.rank)
     _interp_align(attrs, mode)
-    _interp_antialias(attrs, mode)
-    _interp_target(attrs, dim_static(shape[2]), dim_static(shape[3]))
+    _interp_antialias(attrs, mode, dy.rank)
+    if dy.rank == 4:
+        _interp_target(attrs, dim_static(shape[2]), dim_static(shape[3]))
+    else:
+        _interp_target(
+            attrs, dim_static(shape[3]), dim_static(shape[4]), dim_static(shape[2])
+        )
     return TensorType(dy.dtype, shape)
 
 
 def _ref_interpolate_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     """插值对输入的梯度：逐个输出格把 dy 散射回它的源位置。
 
-    nearest 一个源点、bilinear 四个角；多个输出格可能命中同一输入格
-    （最近邻的重复采样、bilinear 在 in/out 不成比例时的重叠），所以必须
-    ``+=`` / 设备侧 atomicAdd，不能覆盖。
+    nearest 一个源点、bilinear 四个角；5D 的 trilinear 是八个角。多个输出格
+    可能命中同一输入格（最近邻的重复采样、bilinear 在 in/out 不成比例时的
+    重叠），所以必须 ``+=`` / 设备侧 atomicAdd，不能覆盖。
     """
     dy = args[0]
-    n, c, h, w = (int(d) for d in attrs["input_shape"])
-    mode = _interp_mode(attrs)
+    shape = tuple(int(d) for d in attrs["input_shape"])
+    rank = len(shape)
+    mode = _interp_mode(attrs, rank)
     align = _interp_align(attrs, mode)
-    antialias = _interp_antialias(attrs, mode)
-    oh, ow, scale = _interp_target(attrs, h, w)
+    antialias = _interp_antialias(attrs, mode, rank)
+    if rank == 5:
+        n, c, d, h, w = shape
+        od, oh, ow, scale = _interp_target(attrs, h, w, d)
+        sd = None if scale is None or align else scale[0]
+        sh = None if scale is None or align else scale[1]
+        sw = None if scale is None or align else scale[2]
+        if dy.shape != (n, c, od, oh, ow):
+            raise ValueError(
+                f"interpolate_backward 的 dy 形状应为 {(n, c, od, oh, ow)}，"
+                f"得到 {dy.shape}"
+            )
+        dyf = dy.astype(np.float64)
+        axes = (
+            _interp_axis(d, od, align, mode == "nearest", sd, mode != "nearest"),
+            _interp_axis(h, oh, align, mode == "nearest", sh, mode != "nearest"),
+            _interp_axis(w, ow, align, mode == "nearest", sw, mode != "nearest"),
+        )
+        dx = np.zeros((n, c, d, h, w), dtype=np.float64)
+        if mode == "nearest":
+            dmap, hmap, wmap = (ax[0] for ax in axes)
+            for i in range(od):
+                for j in range(oh):
+                    for k in range(ow):
+                        dx[:, :, dmap[i], hmap[j], wmap[k]] += dyf[:, :, i, j, k]
+            return dx.astype(dy.dtype)
+        (d0, d1, ld), (h0, h1, lh), (w0, w1, lw) = axes
+        for i in range(od):
+            for j in range(oh):
+                for k in range(ow):
+                    part = dyf[:, :, i, j, k]
+                    for a in (0, 1):
+                        wd = ld[i] if a else 1.0 - ld[i]
+                        di = d1[i] if a else d0[i]
+                        for b in (0, 1):
+                            wh = lh[j] if b else 1.0 - lh[j]
+                            hi = h1[j] if b else h0[j]
+                            for e in (0, 1):
+                                ww = lw[k] if e else 1.0 - lw[k]
+                                wi = w1[k] if e else w0[k]
+                                dx[:, :, di, hi, wi] += part * (wd * wh * ww)
+        return dx.astype(dy.dtype)
+    n, c, h, w = shape
+    _, oh, ow, scale = _interp_target(attrs, h, w)
     sh = None if scale is None or align else scale[0]
     sw = None if scale is None or align else scale[1]
     if dy.shape != (n, c, oh, ow):
@@ -4977,7 +5141,8 @@ register(
             "align_corners",
             "antialias",
         ),
-        doc="插值对输入的梯度：dy(N,C,OH,OW) -> dx(N,C,H,W)，input_shape 为原输入形状；"
+        doc="插值对输入的梯度：dy(N,C,OH,OW) -> dx(N,C,H,W)，5D 为 "
+        "dy(N,C,OD,OH,OW) -> dx(N,C,D,H,W)；input_shape 为原输入形状；"
         "size / scale_factor / recompute_scale_factor 的解析与前向完全一致；"
         "重复命中的输入位置累加（nearest 的重复采样、bilinear 的四角、"
         "bicubic 的四乘四支撑、antialias 的展宽核），只定义一阶；"

@@ -3648,3 +3648,58 @@ torch 逐位一致，maxdiff ≤ 4.4e-16）**：
 
 **明确没做**：三线性（5D）；AA + `align_corners=True` 明确拒绝而不是近似；
 设备真机只做渲染与单测（本机无 GPU），依赖 conformance 在有卡机器上复跑。
+
+
+## 5.51 interpolate 的 5D（nearest / trilinear）
+
+**探针结论（torch 2.13.0+cpu 实测；独立 8 角 numpy 模型在 10 组 size / scale /
+align / recompute 前向与 2 组反向 scatter 上与 torch 逐位一致）**：
+- 5D（NCDHW）只支持 `nearest` / `trilinear`；`bicubic` 直接
+  `NotImplementedError`，`antialias` 没有 5D 语义。
+- `nearest`：三轴各自 `floor(o*in/out)`（size 口径）或 `floor(o/scale)`
+  （scale 口径），源下标独立组合；输出格重复命中同一源点时反向必须累加。
+- `trilinear`：三轴各自算一维 `(i0, i1, λ)`，输出是 8 个角
+  `λd^a·λh^b·λw^c` 的权重积；与三轴各自 4D `bilinear` 的复合逐位一致。
+
+**out==in 的 scale 特例（本轮实测，顺带修正 4D 的既有边界）**：
+- 给了 `scale_factor` 但 `floor(in*s) == in` 时，4D `nearest` / `bilinear`
+  与 5D `trilinear` 对该轴**原样拷贝**；4D `bicubic` 与 5D `nearest`
+  **没有**这条早退（仍按 `1/scale` 取坐标）。
+- 实测：4D in=3/4、sf=1.2（out==in）→ nearest / bilinear 输出
+  `[0,1,2(,3)]`；4D bicubic 首格 `-0.0525`；5D trilinear `[0,1,2]`；
+  5D nearest `[0,0,1]` / `[0,0,1,2]`（即 `floor(dst/1.2)`）。因此
+  `_interp_axis` 新增 `same_size_identity`，5D nearest 调用时传 `False`。
+- 4D 既有用例没覆盖 out==in，行为变化未破坏现有测试；新增 4D 对照单测锁住。
+
+**做法**：
+- `ir/ops.py`：`_interp_size` / `_interp_scale` 接受 int 或 1/2/3 元素序列；
+  `_interp_target` 增加 `in_d`，按 `ndim=2/3` 展开长度 1 的属性并校验长度；
+  `_interp_mode` / `_interp_antialias` 增加 `rank`（5D 只 nearest/trilinear，
+  拒绝 bicubic 与 antialias）；`_interp_axis` 增加 `same_size_identity`；
+  `_infer_interpolate` / `_ref_interpolate` / `_infer_interpolate_backward` /
+  `_ref_interpolate_backward` 增加 5D 分支（三轴索引 / 8 角散射），doc 同步。
+- conformance：`_interp_out` 按 `shape[2:]` 泛化（不再写死 H/W），反向 dy
+  形状随之派生；新增 10 条 5D 形态（nearest / trilinear 的 size、上采样、
+  下采样、align、scale、recompute，2 条反向 `deterministic=False`）。
+  interpolate 形态共 27 条。
+- tests：独立三轴 8 角参考实现（与 IR 的 8 角循环是不同写法对应不同路径），
+  覆盖 size / scale / align / recompute / 常量 / 单体素、反向有限差分与
+  最近邻重复计数、符号 batch、4D/5D 秩与属性长度拒绝、5D bicubic/antialias
+  拒绝；4D 侧补 out==in 的 nearest/bilinear/bicubic 口径对照。
+- README 算子行把"三线性（5D）构图期显式拒绝"改成已支持，并写明
+  5D bicubic / antialias 拒绝、设备端仍只承接 4D。
+
+**验证**（本机无 GPU，设备内核仍只承接 4D）：
+- `tests.test_ops_extra.TestInterpolate` 36 条 OK（新增 1 条 4D out==in）。
+- `tests.test_ops_extra.TestInterpolate5D` 13 条 OK。
+- `tests.test_conformance` 18 条 OK / skipped=4；参考后端 234 张图全 PASS
+  （5.50 基线 224 + 新增 10 条 5D）。
+- 全量回归 `4036 tests / OK / 499 skipped`（5.50 基线 4022 + 新增 14 条）；
+  ruff 0.17.6 通过。
+- 临时探针 / 对拍脚本（`_tmp_5d_probe.py`、`_tmp_5d_ref.py`、
+  `_tmp_5d_dbg.py`）用完即删，结论已并入本章。
+
+**明确没做**：5D `bicubic` 与 5D `antialias`（PyTorch 5D 同样没有，构图期
+显式拒绝）；设备端 5D 内核（`_op_interpolate` / `_op_interpolate_backward`
+的秩检查显式报 `BackendCapabilityError`，参考后端完整承接，conformance
+记为 refused 合规）。
