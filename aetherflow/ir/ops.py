@@ -4435,10 +4435,10 @@ def _interp_size(attrs: dict) -> Tuple[int, int]:
 
 def _interp_mode(attrs: dict) -> str:
     mode = attrs.get("mode", "nearest")
-    if mode not in ("nearest", "bilinear"):
+    if mode not in ("nearest", "bilinear", "bicubic"):
         raise ValueError(
-            f"interpolate 只支持 mode='nearest' / 'bilinear'，得到 {mode!r}；"
-            "bicubic、三线性与 antialias 尚未实现"
+            f"interpolate 只支持 mode='nearest' / 'bilinear' / 'bicubic'，"
+            f"得到 {mode!r}；三线性与 antialias 尚未实现"
         )
     return mode
 
@@ -4499,6 +4499,46 @@ def _interp_axis(
     return i0, i1, lam
 
 
+def _cubic_axis(
+    in_size: int, out_size: int, align_corners: bool
+) -> Tuple[Tuple[np.ndarray, ...], Tuple[np.ndarray, ...]]:
+    """单轴的四个采样下标与权重：``(taps, weights)``，双三次插值。
+
+    坐标口径与双线性相同（整数分子/分母，``align_corners`` 决定角对齐或
+    半像素对齐），但**不截断源坐标**：PyTorch 的 bicubic 允许边界格的
+    ``src`` 落在 ``[-0.5, 0)`` 或 ``(in-1, in-0.5]``，权重仍在原处按
+    Keys 核（``a=-0.75``，与 PyTorch / OpenCV 一致）计算，只把四个采样
+    下标夹到 ``[0, in-1]``。因此边界像素会被多个权重重复取用；Keys 核的
+    权重和恒为 1，常量图仍逐位保持不变。
+
+    ``i0`` 用 floor（``np.floor_divide``）：``src`` 为负时 C 的向零截断会
+    选错格子，实测与 PyTorch 相差一个像素。
+    """
+    dst = np.arange(out_size, dtype=np.int64)
+    if align_corners:
+        if out_size > 1:
+            num = dst * (int(in_size) - 1)
+            den = int(out_size) - 1
+        else:
+            num = np.zeros(1, dtype=np.int64)
+            den = 1
+    else:
+        num = (2 * dst + 1) * int(in_size) - int(out_size)
+        den = 2 * int(out_size)
+    i0 = np.floor_divide(num, den)
+    t = (num - i0 * den).astype(np.float64) / float(den)
+    u = 1.0 - t
+    a = -0.75
+    taps = tuple(np.clip(i0 + k, 0, int(in_size) - 1) for k in (-1, 0, 1, 2))
+    weights = (
+        a * t * u * u,
+        ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0,
+        ((a + 2.0) * u - (a + 3.0)) * u * u + 1.0,
+        a * t * t * u,
+    )
+    return taps, weights
+
+
 def _infer_interpolate(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     x = inputs[0]
     if x.rank != 4:
@@ -4517,6 +4557,20 @@ def _ref_interpolate(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     mode = _interp_mode(attrs)
     align = _interp_align(attrs, mode)
     oh, ow = _interp_size(attrs)
+    if mode == "bicubic":
+        htaps, hws = _cubic_axis(x.shape[2], oh, align)
+        wtaps, wws = _cubic_axis(x.shape[3], ow, align)
+        xf = x.astype(np.float64)
+        out = np.zeros((x.shape[0], x.shape[1], oh, ow), dtype=np.float64)
+        for k in range(4):
+            for l in range(4):
+                out += (
+                    hws[k][:, None]
+                    * wws[l][None, :]
+                    * xf[:, :, htaps[k][:, None], wtaps[l][None, :]]
+                )
+        return out.astype(x.dtype)
+
     ih = _interp_axis(x.shape[2], oh, align, mode == "nearest")
     iw = _interp_axis(x.shape[3], ow, align, mode == "nearest")
     if mode == "nearest":
@@ -4543,9 +4597,11 @@ register(
         reference=_ref_interpolate,
         attrs_schema=("size", "mode", "align_corners"),
         doc="NCHW 二维空间插值（只缩空间维，不改 N/C）：size=(OH,OW)，"
-        "mode 默认 nearest、也接受 bilinear；bilinear 的 align_corners=False "
-        "用半像素对齐（(dst+0.5)*in/out-0.5），True 用角对齐（dst*(in-1)/(out-1)）；"
-        "bicubic / 三线性 / antialias / scale_factor 未实现",
+        "mode 默认 nearest、也接受 bilinear / bicubic；bilinear 的 "
+        "align_corners=False 用半像素对齐（(dst+0.5)*in/out-0.5），True 用角对齐"
+        "（dst*(in-1)/(out-1)）；bicubic 用 Keys 核（a=-0.75）的 4x4 支撑，"
+        "源坐标不截断、四个采样下标夹到 [0, in-1]；三线性 / antialias / "
+        "scale_factor 未实现",
     )
 )
 
@@ -4581,10 +4637,25 @@ def _ref_interpolate_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray
         raise ValueError(
             f"interpolate_backward 的 dy 形状应为 {(n, c, oh, ow)}，得到 {dy.shape}"
         )
+    dyf = dy.astype(np.float64)
+    if mode == "bicubic":
+        htaps, hws = _cubic_axis(h, oh, align)
+        wtaps, wws = _cubic_axis(w, ow, align)
+        dx = np.zeros((n, c, h, w), dtype=np.float64)
+        for i in range(oh):
+            for j in range(ow):
+                part = dyf[:, :, i, j]
+                for k in range(4):
+                    for l in range(4):
+                        # 边界处四个 tap 会被夹到同一个输入格，必须累加。
+                        dx[:, :, htaps[k][i], wtaps[l][j]] += (
+                            part * hws[k][i] * wws[l][j]
+                        )
+        return dx.astype(dy.dtype)
+
     ih = _interp_axis(h, oh, align, mode == "nearest")
     iw = _interp_axis(w, ow, align, mode == "nearest")
     dx = np.zeros((n, c, h, w), dtype=np.float64)
-    dyf = dy.astype(np.float64)
     if mode == "nearest":
         hmap, wmap = ih[0], iw[0]
         for i in range(oh):
@@ -4611,7 +4682,8 @@ register(
         reference=_ref_interpolate_backward,
         attrs_schema=("input_shape", "size", "mode", "align_corners"),
         doc="插值对输入的梯度：dy(N,C,OH,OW) -> dx(N,C,H,W)，input_shape 为原输入形状；"
-        "重复命中的输入位置累加（nearest 的重复采样、bilinear 的四角），只定义一阶",
+        "重复命中的输入位置累加（nearest 的重复采样、bilinear 的四角、"
+        "bicubic 的四乘四支撑），只定义一阶",
     )
 )
 

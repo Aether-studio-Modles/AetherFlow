@@ -1548,11 +1548,11 @@ def _interpolate(
         g = Graph("interpolate")
         x = g.input("x", f32[shape])
         attrs = {"size": list(size), "mode": mode}
-        if mode == "bilinear":
+        if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate", [x], attrs), "y")
-        # 4x5 -> 7x6 是非整数倍放大：双线性的四个权重两两不同，
-        # 邻近拷贝或只取一角的实现在这里必然对不上。
+        # 4x5 -> 7x6 是非整数倍放大：双线性的四个权重两两不同、双三次的
+        # 4x4 支撑里有负权重，邻近拷贝或只取一角的实现在这里必然对不上。
         return g, {"x": _f32(rng, shape)}
 
     return build
@@ -1574,7 +1574,7 @@ def _interpolate_backward(
             "size": list(size),
             "mode": mode,
         }
-        if mode == "bilinear":
+        if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate_backward", [dy], attrs), "dx")
         # 缩小（7x6 -> 4x5）时多个输出格命中同一输入格：覆盖写会丢梯度，
@@ -2576,9 +2576,21 @@ def default_cases() -> List[Case]:
               note="align_corners=True：端点对齐，与 False 的口径必须分岔"),
         _case("interpolate_bilinear_down", _interpolate(size=(2, 3)),
               note="缩小：多个输出格落到同一对输入像素，权重仍需逐格正确"),
+        _case("interpolate_bicubic_up", _interpolate(size=(7, 6), mode="bicubic"),
+              note="双三次放大：4x4 支撑与负权重，边界 tap 夹取到 [0,in-1]"),
+        _case("interpolate_bicubic_align_corners",
+              _interpolate(size=(5, 9), mode="bicubic", align_corners=True),
+              note="双三次的端点对齐口径，源坐标公式与 False 分岔"),
+        _case("interpolate_bicubic_down", _interpolate(size=(2, 3), mode="bicubic"),
+              note="双三次缩小：同一输入格被多个 4x4 支撑覆盖，权重必须累加"),
         _case("interpolate_backward_bilinear",
               _interpolate_backward(input_shape=(2, 3, 7, 6), size=(4, 5)),
               note="缩小反向：多输出格命中同一输入格，必须累加而非覆盖；"
+                   "顺序不固定", deterministic=False),
+        _case("interpolate_backward_bicubic",
+              _interpolate_backward(input_shape=(2, 3, 7, 6), size=(4, 5),
+                                    mode="bicubic"),
+              note="双三次反向：4x4 支撑里含负权重，且边界 tap 会夹到同一格；"
                    "顺序不固定", deterministic=False),
         _case("interpolate_backward_nearest",
               _interpolate_backward(size=(8, 11), mode="nearest"),

@@ -1778,6 +1778,44 @@ def _interp_reference(x, size, mode="bilinear", align_corners=False):
     """
     oh, ow = size
 
+    if mode == "bicubic":
+        # 独立路径：浮点源坐标、不截断（边界 tap 夹取）、Keys 核 a=-0.75。
+        # 与 IR 的整数分子/分母 + floor 是两条算法路径。
+        def baxis(in_dim, out_dim):
+            dst = np.arange(out_dim, dtype=np.float64)
+            if align_corners:
+                if out_dim > 1:
+                    src = dst * (in_dim - 1) / (out_dim - 1)
+                else:
+                    src = np.zeros_like(dst)
+            else:
+                src = (dst + 0.5) * in_dim / out_dim - 0.5
+            i0 = np.floor(src).astype(np.int64)
+            t = src - i0
+            taps = [np.clip(i0 + k, 0, in_dim - 1) for k in (-1, 0, 1, 2)]
+            a = -0.75
+            u = 1.0 - t
+            weights = (
+                a * t * u * u,
+                ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0,
+                ((a + 2.0) * u - (a + 3.0)) * u * u + 1.0,
+                a * t * t * u,
+            )
+            return taps, weights
+
+        htaps, hw = baxis(x.shape[2], oh)
+        wtaps, ww = baxis(x.shape[3], ow)
+        xf = x.astype(np.float64)
+        out = np.zeros((x.shape[0], x.shape[1], oh, ow), dtype=np.float64)
+        for k in range(4):
+            for l in range(4):
+                out += (
+                    hw[k][:, None]
+                    * ww[l][None, :]
+                    * xf[:, :, htaps[k][:, None], wtaps[l][None, :]]
+                )
+        return out
+
     def axis(in_dim, out_dim):
         if mode == "nearest":
             idx = (np.arange(out_dim) * (in_dim / out_dim)).astype(np.int64)
@@ -1815,7 +1853,7 @@ def _interp_reference(x, size, mode="bilinear", align_corners=False):
 
 
 class TestInterpolate(unittest.TestCase):
-    """二维空间插值：最近邻 / 双线性，前向与反向。"""
+    """二维空间插值：最近邻 / 双线性 / 双三次，前向与反向。"""
 
     def test_nearest_forward_uses_floor_not_round(self):
         xs = np.arange(4, dtype=np.float64).reshape(1, 1, 2, 2)
@@ -1839,7 +1877,13 @@ class TestInterpolate(unittest.TestCase):
     def test_forward_matches_independent_implementation(self):
         rng = np.random.default_rng(31)
         xs = rng.standard_normal((2, 3, 4, 5))
-        for mode, align in (("nearest", False), ("bilinear", False), ("bilinear", True)):
+        for mode, align in (
+            ("nearest", False),
+            ("bilinear", False),
+            ("bilinear", True),
+            ("bicubic", False),
+            ("bicubic", True),
+        ):
             with self.subTest(mode=mode, align_corners=align):
                 g = Graph(f"interp_fwd_{mode}_{align}")
                 x = g.input("x", f64[2, 3, 4, 5])
@@ -1863,21 +1907,25 @@ class TestInterpolate(unittest.TestCase):
             outs.append(_run(g, {"x": xs})["y"])
         self.assertGreater(np.max(np.abs(outs[0] - outs[1])), 1e-3)
 
-    def test_bilinear_gradient_matches_numeric(self):
+    def test_bilinear_and_bicubic_gradient_matches_numeric(self):
         rng = np.random.default_rng(33)
         xs = rng.standard_normal((1, 2, 4, 5))
-        for align in (False, True):
-            with self.subTest(align_corners=align):
-                g = Graph(f"interp_grad_{align}")
-                x = g.input("x", f64[1, 2, 4, 5])
-                g.output(
-                    g.interpolate(x, size=(7, 6), mode="bilinear", align_corners=align),
-                    "y",
-                )
-                (dx,) = _analytic_grad(g, {"x": xs}, ["x"])
-                np.testing.assert_allclose(
-                    dx, _numeric_grad(g, {"x": xs}, "x"), atol=1e-6
-                )
+        for mode in ("bilinear", "bicubic"):
+            for align in (False, True):
+                for size in ((7, 6), (3, 2)):
+                    with self.subTest(mode=mode, align_corners=align, size=size):
+                        g = Graph(f"interp_grad_{mode}_{align}_{size[0]}")
+                        x = g.input("x", f64[1, 2, 4, 5])
+                        g.output(
+                            g.interpolate(
+                                x, size=size, mode=mode, align_corners=align
+                            ),
+                            "y",
+                        )
+                        (dx,) = _analytic_grad(g, {"x": xs}, ["x"])
+                        np.testing.assert_allclose(
+                            dx, _numeric_grad(g, {"x": xs}, "x"), atol=1e-6
+                        )
 
     def test_nearest_gradient_counts_repeats(self):
         rng = np.random.default_rng(34)
@@ -1893,7 +1941,7 @@ class TestInterpolate(unittest.TestCase):
 
     def test_single_pixel_input_broadcasts(self):
         xs = np.array([[[[2.5]]]])
-        for mode in ("nearest", "bilinear"):
+        for mode in ("nearest", "bilinear", "bicubic"):
             with self.subTest(mode=mode):
                 g = Graph(f"interp_single_{mode}")
                 x = g.input("x", f64[1, 1, 1, 1])
@@ -1904,8 +1952,41 @@ class TestInterpolate(unittest.TestCase):
                 got = _run(g, {"x": xs})["y"]
                 np.testing.assert_allclose(got, np.full((1, 1, 3, 4), 2.5), atol=0.0)
 
+    def test_bicubic_keeps_constant_image(self):
+        # 权重和恒为 1（含边界 tap 重复命中），常量图放大缩小都不变。
+        xs = np.full((1, 2, 4, 5), 0.75)
+        for align, size in ((False, (9, 8)), (True, (3, 2)), (False, (4, 5))):
+            with self.subTest(align_corners=align, size=size):
+                g = Graph(f"interp_bicubic_const_{align}_{size[0]}")
+                x = g.input("x", f64[1, 2, 4, 5])
+                g.output(
+                    g.interpolate(
+                        x, size=size, mode="bicubic", align_corners=align
+                    ),
+                    "y",
+                )
+                got = _run(g, {"x": xs})["y"]
+                np.testing.assert_allclose(
+                    got, np.full((1, 2) + size, 0.75), rtol=0.0, atol=1e-12
+                )
+
+    def test_bicubic_boundary_taps_repeat_edge_pixels(self):
+        # 2x2 -> 4x4、align_corners=False：首格 src=-0.25，i0=-1、t=0.75，
+        # 四个 tap 是 [0,0,0,1]（前三个都夹到边界 0）。权重
+        # (w0,w1,w2,w3)=(-0.03515625,0.26171875,0.87890625,-0.10546875)，
+        # 索引 0 累计 w0+w1+w2=1.10546875、索引 1 只有 w3；权重和仍为 1。
+        # 若错误地把源坐标截断到 0（t=0），首格会直接等于 x[0,0]=0。
+        xs = np.array([[[[0.0, 1.0], [2.0, 3.0]]]])
+        g = Graph("interp_bicubic_edge")
+        x = g.input("x", f64[1, 1, 2, 2])
+        g.output(g.interpolate(x, size=(4, 4), mode="bicubic"), "y")
+        got = _run(g, {"x": xs})["y"]
+        self.assertAlmostEqual(float(got[0, 0, 0, 0]), -0.31640625, places=9)
+        # 末格镜像：taps 是 [0,1,1,1]，索引 1 累计 w0+w1+w2。
+        self.assertAlmostEqual(float(got[0, 0, 3, 3]), 3.31640625, places=9)
+
     def test_rejects_unsupported_modes(self):
-        for bad in ("bicubic", "linear", "trilinear", "area"):
+        for bad in ("linear", "trilinear", "area"):
             g = Graph(f"interp_bad_mode_{bad}")
             x = g.input("x", f64[1, 1, 4, 4])
             with self.assertRaises(ValueError):

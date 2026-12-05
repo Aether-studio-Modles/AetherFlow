@@ -43,6 +43,8 @@ from ...lower.kernels import (
     ew_broadcast,
     ew_cast,
     ew_clamp,
+    interpolate_bicubic,
+    interpolate_bicubic_backward,
     interpolate_bilinear,
     interpolate_bilinear_backward,
     interpolate_nearest,
@@ -2908,6 +2910,11 @@ def interpolate_bilinear_source(align_corners: bool = False) -> Kernel:
     return interpolate_bilinear(align_corners=align_corners)
 
 
+def interpolate_bicubic_source(align_corners: bool = False) -> Kernel:
+    """双三次插值的 L2 描述（生产路径）；4x4 支撑、Keys 核 a=-0.75。"""
+    return interpolate_bicubic(align_corners=align_corners)
+
+
 def interpolate_nearest_backward_source() -> Kernel:
     """最近邻插值反向的 L2 描述（生产路径）。"""
     return interpolate_nearest_backward()
@@ -2916,6 +2923,11 @@ def interpolate_nearest_backward_source() -> Kernel:
 def interpolate_bilinear_backward_source(align_corners: bool = False) -> Kernel:
     """双线性插值反向的 L2 描述（生产路径）。"""
     return interpolate_bilinear_backward(align_corners=align_corners)
+
+
+def interpolate_bicubic_backward_source(align_corners: bool = False) -> Kernel:
+    """双三次插值反向的 L2 描述（生产路径）。"""
+    return interpolate_bicubic_backward(align_corners=align_corners)
 
 
 def im2col_source(layout: str = "nchw") -> Kernel:

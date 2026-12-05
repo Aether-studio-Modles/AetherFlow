@@ -3449,5 +3449,49 @@ Winograd；HIP 仍未开放 winograd 实现。
 `_prepare_plan` 的卷积融合，行为与 5.45 的 NHWC 四段版一致）。
 
 
+## 5.47 interpolate 双三次（bicubic）
+
+**问题**：5.351 只做 `nearest` / `bilinear`，`bicubic` 在构图期被拒。双三次
+是超分 / 上采样回路的常用口径，缺它只能提前在宿主用 numpy 做插值，整张图
+被钉死在静态形状。
+
+**口径（以 PyTorch `F.interpolate(mode="bicubic")` 为准，本机 torch 2.13
+逐位对拍确认）**：
+- 坐标公式与 bilinear 相同：`align_corners=False` 用
+  `src = ((2*dst+1)*in - out) / (2*out)`，`True` 用 `src = dst*(in-1)/(out-1)`；
+  区别是**源坐标不截断**，`i0 = floor(src)`，`t = src - i0`。
+- 四个 tap 为 `i0-1 .. i0+2`，**索引各自夹到 `[0, in-1]`**——边界格会重复
+  取边界像素，不是跳过。
+- 权重是 Keys 核 `a=-0.75` 的闭式：`w0 = a*t*u^2`、
+  `w1 = ((a+2)t-(a+3))t^2+1`、`w2 = ((a+2)u-(a+3))u^2+1`、`w3 = a*t^2*u`，
+  `u = 1-t`，权重和恒为 1（含负权重）。
+- 前向 4x4=16 项累加；反向把 `dy * wh * ww` 原子加到 16 个（可能重复的）
+  输入格，边界重复命中自然累加。
+
+**做法**：
+- 参考语义：`ir/ops.py` 加 `_cubic_axis`（float64 算 `t` / 权重、整数算 tap）
+  与 `_ref_interpolate` / `_ref_interpolate_backward` 的 bicubic 分支。
+- 设备内核：`lower/kernels/interpolate.py` 加 `_floor_div`（C 的 `/` 向零截断，
+  负数用 `(num-den+1)/den` 还原 floor）、`_clamp_index`、`_cubic_axis`（生成
+  `num / den / i0 / rem / t / u / t0..t3 / w0..w3` 的 Let 序列）与
+  `interpolate_bicubic` / `interpolate_bicubic_backward`；`codegen.py` 加两个
+  `*_source(align_corners)`；`device_pool.py` 的 `_interp_geometry` 与两个
+  `_op_*` 白名单放开 bicubic，内核缓存键沿用 `_ac` / `_half` 变体。
+- conformance：bicubic 与 bilinear 共用 `align_corners` 分支（判据从
+  `mode == "bilinear"` 改成 `mode != "nearest"`），新增放大 / align / 缩小 /
+  反向四条形态。
+
+**验证**：
+- `tests/test_ops_extra.py`：独立 numpy 版 bicubic 与 IR 参考实现按 1e-9 对拍；
+  梯度与中心差分（放大 / 缩小 × 两种 align）；常量图在 0.75 下 `atol=1e-12`
+  不变；边界格重复 tap 的显式用例断言 2x2→4x4 首格 `-0.31640625`、末格
+  `3.31640625`（与 PyTorch 逐位相同，索引 0 累计 `w0+w1+w2=1.10546875`）。
+- 全量回归 `4001 tests / OK / 499 skipped`；ruff 通过。
+
+**明确没做**：三线性（5D）、`antialias`（先模糊再采样）、`scale_factor`
+（输出尺寸依赖输入形状，需构图期现算）仍未做；双三次的 CUDA 真机内核只做
+渲染检查与本机单测，本机无 GPU，按既有口径跳过真机执行。
+
+
 
 

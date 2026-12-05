@@ -154,8 +154,10 @@ from .image import (
 from .interpolate import (
     interpolate_nearest,
     interpolate_bilinear,
+    interpolate_bicubic,
     interpolate_nearest_backward,
     interpolate_bilinear_backward,
+    interpolate_bicubic_backward,
 )
 
 # 兼容转口：这些名字在拆分前直接住在 ``kernels`` 模块里（自身定义或从邻近
@@ -269,8 +271,10 @@ __all__ = [
     "adaptive_avg_pool2d_backward",
     "interpolate_nearest",
     "interpolate_bilinear",
+    "interpolate_bicubic",
     "interpolate_nearest_backward",
     "interpolate_bilinear_backward",
+    "interpolate_bicubic_backward",
     "im2col",
     "conv2d_tiled",
     "conv2d_grouped",

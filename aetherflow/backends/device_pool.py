@@ -10,9 +10,9 @@ from .device_shared import _pair, _pool_flags, _pool_out_dim
 def _interp_geometry(attrs, where: str) -> tuple:
     """``(mode, align_corners, OH, OW)``；与 ``ir/ops.py`` 的解析逐字一致。"""
     mode = attrs.get("mode", "nearest")
-    if mode not in ("nearest", "bilinear"):
+    if mode not in ("nearest", "bilinear", "bicubic"):
         raise BackendCapabilityError(
-            f"{where} 只支持 mode='nearest' / 'bilinear'，收到 {mode!r}"
+            f"{where} 只支持 mode='nearest' / 'bilinear' / 'bicubic'，收到 {mode!r}"
         )
     align = attrs.get("align_corners", False)
     if not isinstance(align, bool):
@@ -437,8 +437,9 @@ class _PoolMixin:
         """二维空间插值：一个输出元素一个线程。
 
         坐标口径与 ``ir/ops.py`` 的参考实现完全相同（整数分子/分母），因此
-        ``nearest`` 只是一次取值，``bilinear`` 是四角加权；``align_corners``
-        是构图期属性，两套公式各编译一份，执行期不分支。
+        ``nearest`` 只是一次取值，``bilinear`` 是四角加权，``bicubic`` 是
+        4x4 支撑（边界 tap 夹取）；``align_corners`` 是构图期属性，两套公式
+        各编译一份，执行期不分支。
         """
         cp = self.cp
         x = self._contig(args[0])
@@ -458,6 +459,12 @@ class _PoolMixin:
             key = func = "interpolate_nearest"
             source = self.codegen.interpolate_nearest_source
             render = lambda: self.codegen.render(source(), x.dtype)  # noqa: E731
+        elif mode == "bicubic":
+            key = "interpolate_bicubic" + ("_ac" if align else "_half")
+            func = "interpolate_bicubic"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_bicubic_source(align), x.dtype
+            )
         else:
             # 两个 align_corners 口径各编译一份：缓存键带后缀，但源码里的
             # extern "C" 符号名是同一个（每个变体独立模块），取函数要用它。
@@ -489,8 +496,9 @@ class _PoolMixin:
     def _op_interpolate_backward(self, node, args, attrs):
         """插值反向：dy 按源位置散射回 dx。
 
-        最近邻一个源点、双线性四个角；多个输出格可能命中同一输入格，因此
-        dx 先清零、写回走 atomicAdd（空内核会留下未初始化结果，不能省）。
+        最近邻一个源点、双线性四个角、双三次四乘四支撑；多个输出格可能命中
+        同一输入格，因此 dx 先清零、写回走 atomicAdd（空内核会留下未初始化
+        结果，不能省）。
         """
         cp = self.cp
         dy = self._contig(args[0])
@@ -516,6 +524,12 @@ class _PoolMixin:
             key = func = "interpolate_nearest_backward"
             render = lambda: self.codegen.render(  # noqa: E731
                 self.codegen.interpolate_nearest_backward_source(), dy.dtype
+            )
+        elif mode == "bicubic":
+            key = "interpolate_bicubic_backward" + ("_ac" if align else "_half")
+            func = "interpolate_bicubic_backward"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_bicubic_backward_source(align), dy.dtype
             )
         else:
             key = "interpolate_bilinear_backward" + ("_ac" if align else "_half")
