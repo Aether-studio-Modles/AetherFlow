@@ -4083,3 +4083,40 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
   `test_logaddexp_handles_infinities`、`test_hypot_avoids_intermediate_overflow`、
   `test_nan_inf_predicates_match_torch`。
 - 全量回归 `4092 tests / OK / 499 skipped`，ruff 通过。
+
+## 5.62 前端降解：group_norm / nan_to_num / one_hot / index_select
+
+**背景**：5.61 的缺口探测列出四个"能纯前端降解"的 aten 目标，本批补齐。
+
+**实现**（`frontend/torch_export.py`）：
+- `aten.group_norm.default`：输入 reshape 成 `(N, G, (C/G)·spatial)`，
+  组内 two-pass：`mean` → `var = mean((x-mean)²)`（biased，correction=0，
+  与 torch 一致）→ `sqrt(var + eps)`；归一化后再 reshape 回原形状，
+  `weight` / `bias` reshape 成 `(1, C, 1, ...)` 后 `mul` / `add`。
+  要求 `C` 与 `num_groups` 静态且整除、空间维静态；`weight` / `bias`
+  缺省时不建常量。`num_groups` 用 `_aten_arg` 读，兼容 kwargs 形态。
+- `aten.nan_to_num.default`：先 `where(x > max_finite, pos, x)` 替换 +inf，
+  再 `where(x < -max_finite, neg, x)` 替换 -inf，最后
+  `where(x != x, nan, x)` 替换 NaN——NaN 不满足 gt/lt，必须放最后。
+  默认值是该 dtype 的最大有限值 / 0，`nan` / `posinf` / `neginf` 白名单
+  关键字可覆盖。
+- `aten.one_hot.default`：`num_classes` 必须是正静态整数（负数需要读数据
+  最大值，静态 IR 无法表达）；用 `constant` 建 `(num_classes,)` 的 i32
+  类别表，把输入 reshape 成 `shape + (1,)` 后 `eq` 再 `cast` 成 i32。
+- `aten.index_select.default`：只接受 1 维索引；把索引 reshape 成
+  `(1,...,k,...,1)` 再 `broadcast_to` 到目标形状，交给已有的
+  `gather(x, idx, dim)`（gather 要求除 dim 外每维与 x 相同）。
+  `dim` / `num_classes` 都从 `_aten_arg` 读，带 None 检查。
+
+**测试**（`tests/test_frontend.py`）：
+- `test_group_norm_matches_torch`：4 组（含 G=C、rank-3 输入、带/不带
+  weight+bias）。
+- `test_nan_to_num_matches_torch`：默认值与自定义 nan/posinf/neginf。
+- `test_one_hot_matches_torch`：静态 `num_classes`，并断言图里用 `eq`
+  而不是借用设备端内核。
+- `test_index_select_matches_torch`：dim=0 / dim=1。
+
+**验证**：定向 4 条通过；全量 `4096 tests / OK / 499 skipped`，ruff 通过。
+
+**仍不补**（形状依赖数据）：`masked_select`、`nonzero`、`argwhere`、`unique`。
+

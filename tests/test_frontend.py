@@ -1775,6 +1775,84 @@ class TestTorchExport(unittest.TestCase):
                 _, expected, got = self._import_and_run(M().eval(), (x,))
                 np.testing.assert_array_equal(got, expected)
 
+    def test_group_norm_matches_torch(self):
+        """多组 / 全分组、带与不带仿射参数，与 ``F.group_norm`` 对拍。"""
+
+        cases = (
+            # (形状, 分组数, 是否带仿射)
+            ((2, 6, 4, 5), 3, False),
+            ((2, 6, 4, 5), 3, True),
+            ((3, 4, 2, 2), 4, True),
+            ((2, 8, 6), 2, False),
+        )
+        for shape, groups, affine in cases:
+            with self.subTest(shape=shape, groups=groups, affine=affine):
+
+                class M(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        channels = shape[1]
+                        if affine:
+                            self.w = nn.Parameter(torch.randn(channels))
+                            self.b = nn.Parameter(torch.randn(channels))
+
+                    def forward(self, v):
+                        if affine:
+                            return F.group_norm(v, groups, self.w, self.b)
+                        return F.group_norm(v, groups)
+
+                _, expected, got = self._import_and_run(
+                    M().eval(), (torch.randn(*shape),)
+                )
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_nan_to_num_matches_torch(self):
+        x = torch.tensor(
+            [[1.0, float("nan")], [float("inf"), float("-inf")]], dtype=torch.float32
+        )
+
+        class Default(nn.Module):
+            def forward(self, v):
+                return torch.nan_to_num(v)
+
+        _, expected, got = self._import_and_run(Default().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        class Custom(nn.Module):
+            def forward(self, v):
+                return torch.nan_to_num(v, nan=0.5, posinf=1e4, neginf=-1e4)
+
+        _, expected, got = self._import_and_run(Custom().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+    def test_one_hot_matches_torch(self):
+        x = torch.tensor([0, 4, 1, 4], dtype=torch.int64)
+
+        class M(nn.Module):
+            def forward(self, v):
+                return F.one_hot(v, num_classes=5)
+
+        imported, expected, got = self._import_and_run(M().eval(), (x,))
+        np.testing.assert_array_equal(got, expected)
+        # 结果必须是显式的 0/1 常量比较，而不是借用设备端 one_hot 内核。
+        self.assertIn("eq", [n.op.name for n in imported.graph.nodes])
+
+    def test_index_select_matches_torch(self):
+        x = torch.randn(4, 6)
+        cases = (
+            (0, torch.tensor([3, 0], dtype=torch.int64)),
+            (1, torch.tensor([5, 1, 2], dtype=torch.int64)),
+        )
+        for dim, index in cases:
+            with self.subTest(dim=dim):
+
+                class M(nn.Module):
+                    def forward(self, v, idx):
+                        return torch.index_select(v, dim, idx)
+
+                _, expected, got = self._import_and_run(M().eval(), (x, index))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
 
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):

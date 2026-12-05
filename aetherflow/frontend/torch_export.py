@@ -1616,6 +1616,87 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             return inf
         return g.logical_not(g.logical_or(nan, inf))
 
+    if target == "aten.nan_to_num.default":
+        _reject_unknown_kwargs(node, kwargs, {"nan", "posinf", "neginf"})
+        x = a(0)
+        max_finite = _MAX_FINITE.get(x.type.dtype)
+        if max_finite is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 在 {x.type.dtype.value} 上没有有限最大值定义"
+            )
+        nan_val = float(_aten_arg(args, kwargs, 1, "nan", 0.0))
+        pos_arg = _aten_arg(args, kwargs, 2, "posinf", None)
+        neg_arg = _aten_arg(args, kwargs, 3, "neginf", None)
+        pos_val = max_finite if pos_arg is None else float(pos_arg)
+        neg_val = -max_finite if neg_arg is None else float(neg_arg)
+        dtype = x.type.dtype
+        # 先替换 ±inf，再替换 NaN：NaN 不满足 gt/lt，放在最后才不会被漏掉。
+        out = g.where(
+            g.gt(x, _scalar(g, max_finite, dtype)), _scalar(g, pos_val, dtype), x
+        )
+        out = g.where(
+            g.lt(x, _scalar(g, -max_finite, dtype)), _scalar(g, neg_val, dtype), out
+        )
+        return g.where(g.ne(x, x), _scalar(g, nan_val, dtype), out)
+
+    if target == "aten.one_hot.default":
+        _reject_unknown_kwargs(node, kwargs, {"num_classes"})
+        x = a(0)
+        raw_classes = _aten_arg(args, kwargs, 1, "num_classes", None)
+        if raw_classes is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 one_hot 缺少 num_classes"
+            )
+        num_classes = int(raw_classes)
+        if num_classes <= 0:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 one_hot num_classes={num_classes}；"
+                "负数需要读数据最大值，静态 IR 无法表达"
+            )
+        classes = g.add_node(
+            "constant",
+            [],
+            {
+                "dtype": DType.I32,
+                "shape": (num_classes,),
+                "data": list(range(num_classes)),
+            },
+        )
+        expanded = g.reshape(x, shape=tuple(x.type.shape) + (1,))
+        return g.cast(g.eq(expanded, classes), dtype=DType.I32)
+
+    if target == "aten.index_select.default":
+        _reject_unknown_kwargs(node, kwargs, {"dim"})
+        x = a(0)
+        raw_dim = _aten_arg(args, kwargs, 1, "dim", None)
+        if raw_dim is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 index_select 缺少 dim"
+            )
+        dim = _norm_dim(int(raw_dim), x.type.rank)
+        index = t(2, "index")
+        if index.type.rank != 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 index_select 要求 index 是 1 维，"
+                f"得到 {index.type.shape}"
+            )
+        picked = index.type.shape[0]
+        if not isinstance(picked, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 index_select 选中数必须静态，"
+                f"得到 {picked!r}"
+            )
+        # gather 要求除 dim 外每一维与 x 相同：先把 1 维 index 铺成
+        # (1,...,k,...,1) 再广播到目标形状。
+        target_shape = list(x.type.shape)
+        target_shape[dim] = picked
+        idx_shape = [1] * x.type.rank
+        idx_shape[dim] = picked
+        idx = g.broadcast_to(
+            g.reshape(index, shape=tuple(idx_shape)), shape=tuple(target_shape)
+        )
+        return g.gather(x, idx, dim=dim)
+
     if target == "aten.hardtanh.default":
         lo = n(1) if len(args) > 1 else -1.0
         hi = n(2) if len(args) > 2 else 1.0
@@ -2446,6 +2527,63 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             else float(eps_arg)
         )
         return g.rmsnorm(x, weight, axes=axes, eps=eps)
+
+    if target == "aten.group_norm.default":
+        _reject_unknown_kwargs(
+            node, kwargs, {"num_groups", "weight", "bias", "eps", "cudnn_enabled"}
+        )
+        x = a(0)
+        if x.type.rank < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 group_norm 输入至少要有 (N, C) 两维，"
+                f"得到 {x.type.shape}"
+            )
+        channels = x.type.shape[1]
+        num_groups = _aten_arg(args, kwargs, 1, "num_groups", None)
+        if num_groups is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 group_norm 缺少 num_groups"
+            )
+        num_groups = int(num_groups)
+        if not isinstance(channels, int) or not isinstance(num_groups, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 group_norm 通道维与分组数必须是静态整数，"
+                f"得到 C={channels!r} groups={num_groups!r}"
+            )
+        if num_groups <= 0 or channels % num_groups:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 group_norm 要求 C={channels} 能被 "
+                f"num_groups={num_groups} 整除"
+            )
+        spatial = 1
+        for dim_size in x.type.shape[2:]:
+            if not isinstance(dim_size, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 group_norm 空间维必须静态，"
+                    f"得到 {x.type.shape}"
+                )
+            spatial *= dim_size
+        inner = (channels // num_groups) * spatial
+        grouped = g.reshape(
+            x, shape=(x.type.shape[0], num_groups, inner)
+        )
+        # 组内 biased 方差（correction=0），与 torch 的 group_norm 一致。
+        mean = g.reduce_mean(grouped, axis=2, keepdims=True)
+        diff = g.sub(grouped, mean)
+        var = g.reduce_mean(g.mul(diff, diff), axis=2, keepdims=True)
+        eps = float(_aten_arg(args, kwargs, 4, "eps", 1e-5))
+        denom = g.sqrt(g.add(var, _scalar(g, eps, x.type.dtype)))
+        out = g.reshape(g.div(diff, denom), shape=tuple(x.type.shape))
+        # 仿射参数是 (C,)：先 reshape 成 (1, C, 1, ...) 再与 NCHW 广播。
+        for index, key in ((2, "weight"), (3, "bias")):
+            param = t(index, key)
+            if param is None:
+                continue
+            param_shape = [1] * x.type.rank
+            param_shape[1] = channels
+            shaped = g.reshape(param, shape=tuple(param_shape))
+            out = g.mul(out, shaped) if key == "weight" else g.add(out, shaped)
+        return out
 
     if target in ("aten.softmax.int", "aten._softmax.default"):
         dim = int(n(1))
