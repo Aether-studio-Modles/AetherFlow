@@ -1974,6 +1974,97 @@ class TestTorchExport(unittest.TestCase):
                 _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
                 np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
 
+    def test_erfc_and_roll_match_torch(self):
+        """erfc 降解成 1 - erf；roll 用 slice + concat 拼，含 dims=None 的展平。"""
+        x = torch.randn(3, 5)
+        cases = (
+            ("erfc", lambda v: torch.special.erfc(v), x),
+            ("roll_pair", lambda v: torch.roll(v, (1, 2), (0, 1)), x),
+            ("roll_neg_dim", lambda v: torch.roll(v, 1, -1), x),
+            ("roll_long_shift", lambda v: torch.roll(v, 7, 0), x),
+            ("roll_negative", lambda v: torch.roll(v, -1, 0), x),
+            ("roll_flatten", lambda v: torch.roll(v, 3), x),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+    def test_outer_and_addmv_match_torch(self):
+        """outer 用 reshape + mul 拼；addmv 复用 mv 的 (M,1) 补维技巧。"""
+        mat = torch.randn(3, 4)
+        vec = torch.randn(4)
+        bias = torch.randn(3)
+        nan_bias = torch.full((3,), float("nan"))
+        cases = (
+            ("outer", lambda p, q: torch.outer(p, q), torch.randn(3), torch.randn(4)),
+            ("addmv_default", lambda b, m, w: torch.addmv(b, m, w), bias, mat, vec),
+            (
+                "addmv_scaled",
+                lambda b, m, w: torch.addmv(b, m, w, beta=0.5, alpha=2.0),
+                bias,
+                mat,
+                vec,
+            ),
+            # beta=0 时 torch 不读 bias：bias 是 NaN 也要得到有限结果。
+            ("addmv_beta0", lambda b, m, w: torch.addmv(b, m, w, beta=0.0), nan_bias, mat, vec),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_addbmm_baddbmm_match_torch(self):
+        """baddbmm 直接 matmul；addbmm 再沿 batch 求和。"""
+        badd_bias = torch.randn(2, 3, 4)
+        mm_bias = torch.randn(3, 4)
+        m1 = torch.randn(2, 3, 5)
+        m2 = torch.randn(2, 5, 4)
+        cases = (
+            ("baddbmm", lambda b, x, y: torch.baddbmm(b, x, y), badd_bias, m1, m2),
+            (
+                "baddbmm_scaled",
+                lambda b, x, y: torch.baddbmm(b, x, y, beta=0.5, alpha=2.0),
+                badd_bias,
+                m1,
+                m2,
+            ),
+            ("addbmm", lambda b, x, y: torch.addbmm(b, x, y), mm_bias, m1, m2),
+            (
+                "addbmm_scaled",
+                lambda b, x, y: torch.addbmm(b, x, y, beta=0.5, alpha=3.0),
+                mm_bias,
+                m1,
+                m2,
+            ),
+            (
+                "addbmm_beta0",
+                lambda b, x, y: torch.addbmm(b, x, y, beta=0.0),
+                torch.full((3, 4), float("nan")),
+                m1,
+                m2,
+            ),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
 
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):

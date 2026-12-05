@@ -1069,6 +1069,29 @@ def _atleast(g: Graph, x: Value, needed: int) -> Value:
     return x
 
 
+def _roll_along(g: Graph, x: Value, shift: int, dim: int) -> Value:
+    """沿单个静态维滚动：把尾部 ``shift`` 个元素接到前面。
+
+    ``shift`` 先按维长取模（torch 允许任意整数、负数为反向滚动），
+    为 0 时直接返回原张量，避免产生恒等的 concat 节点。
+    """
+    size = x.type.shape[dim]
+    if not isinstance(size, int):
+        raise UnsupportedOperatorError(
+            f"roll 落在符号维 {x.type.shape[dim]!r} 上，需要静态长度"
+        )
+    if size == 0:
+        return x
+    shift %= size
+    if shift == 0:
+        return x
+    return g.concat(
+        g.slice(x, dim=dim, start=size - shift, stop=size),
+        g.slice(x, dim=dim, start=0, stop=size - shift),
+        axis=dim,
+    )
+
+
 def _static_broadcast_shape(shapes, node_name: str) -> tuple:
     """把多个静态形状按 numpy 规则合并成一个广播形状。
 
@@ -1653,6 +1676,12 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         ln2 = _scalar(g, math.log(2.0), x.type.dtype)
         return g.exp(g.mul(x, ln2))
 
+    if target in ("aten.erfc.default", "aten.special_erfc.default"):
+        x = a(0)
+        # 互补误差函数直接用已有的 erf：1 - erf(x)（两者都在 [0,2] 量级，
+        # 不会出现大数相消）。
+        return g.sub(_scalar(g, 1.0, x.type.dtype), g.erf(x))
+
     if target == "aten.floor_divide.default":
         x, y = a(0), a(1)
         return g.floor(g.div(x, y))
@@ -2088,6 +2117,34 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             x = g.cast(x, dtype=_to_dtype(dtype_arg))
         return g.cumsum(x, axis=dim)
 
+    if target == "aten.roll.default":
+        _reject_unknown_kwargs(node, kwargs, {"shifts", "dims"})
+        x = a(0)
+        shifts = _aten_arg(args, kwargs, 1, "shifts", None)
+        dims = _aten_arg(args, kwargs, 2, "dims", None)
+        if shifts is None:
+            raise UnsupportedOperatorError(f"节点 {node.name} 的 roll 缺少 shifts")
+        shifts = shifts if isinstance(shifts, (list, tuple)) else (shifts,)
+        if dims is None:
+            # dims=None：先展平成一维滚动，再恢复原形状。两条路径都要求静态形状。
+            shape = tuple(x.type.shape)
+            if any(not isinstance(d, int) for d in shape):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 roll(dims=None) 含符号维，需要静态形状"
+                )
+            flat = g.reshape(x, shape=(int(np.prod(shape, dtype=np.int64)),))
+            rolled = _roll_along(g, flat, int(shifts[0]), 0)
+            return g.reshape(rolled, shape=shape)
+        dims = dims if isinstance(dims, (list, tuple)) else (dims,)
+        if len(dims) != len(shifts):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 roll 中 shifts 与 dims 长度不一致："
+                f"{shifts} 与 {dims}"
+            )
+        for shift, dim in zip(shifts, dims):
+            x = _roll_along(g, x, int(shift), _norm_dim(int(dim), x.type.rank))
+        return x
+
     if target == "aten.pad.default":
         x = a(0)
         _reject_unknown_kwargs(node, kwargs, {"pad", "mode", "value"})
@@ -2461,6 +2518,62 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         if beta != 1.0:
             scaled_bias = g.mul(bias, _const_like(g, bias, beta, node, "beta"))
         return g.add(scaled_bias, product)
+
+    if target in ("aten.addmv.default", "aten.addbmm.default", "aten.baddbmm.default"):
+        bias = a(0)
+        # 三者的 beta / alpha 位置一致（索引 3、4），差别只在乘积的形状：
+        # - addmv:   (N,M) @ (M,)  → (N,)
+        # - baddbmm: (B,N,M) @ (B,M,P) 批量 → (B,N,P)
+        # - addbmm:  同 baddbmm 但沿 batch 求和 → (N,P)
+        if target == "aten.addmv.default":
+            mat, vec = a(1), a(2)
+            if mat.type.rank != 2 or vec.type.rank != 1:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 addmv 要求 (N,M) 与 (M,)，"
+                    f"得到秩 {mat.type.rank} 与 {vec.type.rank}"
+                )
+            m, n = mat.type.shape[1], mat.type.shape[0]
+            if not isinstance(m, int) or not isinstance(n, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 addmv 含符号维，reshape 需要静态长度"
+                )
+            # IR 的 matmul 只接受秩 >= 2：把向量补成 (M,1)，乘完再去掉尾维。
+            product = g.reshape(
+                g.matmul(mat, g.reshape(vec, shape=(m, 1))), shape=(n,)
+            )
+        else:
+            product = g.matmul(a(1), a(2))
+            if target == "aten.addbmm.default":
+                product = g.reduce_sum(product, axis=(0,), keepdims=False)
+        beta = float(_aten_arg(args, kwargs, 3, "beta", 1.0))
+        alpha = float(_aten_arg(args, kwargs, 4, "alpha", 1.0))
+        if alpha != 1.0:
+            product = g.mul(product, _const_like(g, product, alpha, node, "alpha"))
+        if beta == 0.0:
+            # beta=0 时 torch 不读 bias（即使其中是 NaN），乘法做不到这一点。
+            return product
+        if beta != 1.0:
+            bias = g.mul(bias, _const_like(g, bias, beta, node, "beta"))
+        return g.add(bias, product)
+
+    if target == "aten.outer.default":
+        x, y = a(0), a(1)
+        if x.type.rank != 1 or y.type.rank != 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 outer 需要两个一维输入，"
+                f"得到 {x.type.shape} 与 {y.type.shape}"
+            )
+        if not isinstance(x.type.shape[0], int) or not isinstance(
+            y.type.shape[0], int
+        ):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 outer 含符号维，reshape 需要静态长度"
+            )
+        # 外积就是 (n,1) 与 (1,m) 的广播乘法，不依赖任何新内核。
+        return g.mul(
+            g.reshape(x, shape=(x.type.shape[0], 1)),
+            g.reshape(y, shape=(1, y.type.shape[0])),
+        )
 
     # ------------------------------------------------------------------
     # 常量构造：尺寸与取值都是静态的，落成 ``constant`` 节点（有元素上限）

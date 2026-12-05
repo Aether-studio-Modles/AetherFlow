@@ -4172,3 +4172,43 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 **验证**：定向 4 条通过；ruff 通过；全量 `4100 tests / OK / 499 skipped`。
 
 
+## 5.64 前端降解：erfc / roll / outer / addmv / addbmm / baddbmm
+
+**背景**：继续用临时脚本实测导出目标。`torch.allclose` / `torch.equal` 在
+`torch.export` 阶段就抛 `DataDependentOutputException`（输出依赖数据，属于
+导出层不可表达），因此**不给它们写降解分支**，避免留下永远走不到的死代码。
+其余 6 个目标都只用已有 IR 原语表达，不新增设备内核。
+
+**新增分支**（`frontend/torch_export.py`）：
+- `aten.erfc.default` / `aten.special_erfc.default`：`1 - erf(x)`
+  （`F.erfc` 不存在，torch 从 `torch.special.erfc` 导出）。
+- `aten.roll.default`：新增模块级 `_roll_along`，`shift %= size` 后
+  `concat(slice(size-shift, size), slice(0, size-shift), axis=dim)`。
+  `dims=None` 时先展平成 `(numel,)` 滚动再 reshape 回去。
+- `aten.outer.default`：两个一维静态输入，`(n,1)` × `(1,m)` 逐元素乘。
+- `aten.addmv.default`：IR `matmul` 只接受秩 ≥ 2，沿用 `mv` 的补维技巧——
+  向量 reshape 成 `(M,1)` 乘完再 reshape 回 `(N,)`。
+- `aten.baddbmm.default`：直接 `matmul`（批量维原生支持）。
+- `aten.addbmm.default`：`matmul` 后沿 batch 维 `reduce_sum`。
+- 三者共用同一套 `beta` / `alpha` 处理：从位置参数 3、4 读；`alpha != 1`
+  缩放乘积；`beta == 0` 直接返回乘积（torch 在 `beta=0` 时不读 bias，
+  即使 bias 是 NaN 结果也有限，先乘 0 做不到这一点）。
+
+**过程记录**：
+- `allclose` / `equal` 的导出失败信息：
+  `torch._subclasses.fake_tensor.DataDependentOutputException: aten.allclose.default`
+  / `aten.equal.default`。这是 torch.export 的限制，换后端也无解。
+- 首版把 addmv 和批量 bmm 混在一个分支里，直接 `matmul(矩阵, 向量)` 触发
+  `matmul 需要秩 >= 2，得到 2 与 1`；已按三种形状拆开。
+
+**测试**（`tests/test_frontend.py`，3 条）：
+- `test_erfc_and_roll_match_torch`：erfc；roll 的元组 shifts、负 dim、
+  超长 shift、负 shift、`dims=None` 展平。
+- `test_outer_and_addmv_match_torch`：outer；addmv 默认 / 自定义 beta+alpha /
+  `beta=0`（bias 全 NaN）。
+- `test_addbmm_baddbmm_match_torch`：baddbmm 与 addbmm 的默认 / 缩放 /
+  `beta=0`（bias 全 NaN）。
+
+**验证**：定向 3 条通过；全量 `4103 tests / OK / 499 skipped`；ruff 通过。
+
+
