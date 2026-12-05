@@ -4438,8 +4438,8 @@ def _interp_size(attrs: dict) -> Optional[Tuple[int, int]]:
 def _interp_scale(attrs: dict) -> Optional[Tuple[float, float]]:
     """``scale_factor`` 属性：``(SH, SW)``；未给出时返回 None。
 
-    只接受正有限标量或长度 1/2 的序列。与 PyTorch 一样，``size`` 与
-    ``scale_factor`` 同时给出时以前者为准（这里仍会校验 scale 的合法性）。
+    只接受正有限标量或长度 1/2 的序列。``size`` 与 ``scale_factor`` 同时给出
+    时由 :func:`_interp_target` 拒绝（PyTorch 同样只允许二选一）。
     """
     if "scale_factor" not in attrs:
         return None
@@ -4461,19 +4461,41 @@ def _interp_scale(attrs: dict) -> Optional[Tuple[float, float]]:
     return sh, sw
 
 
+def _interp_recompute(attrs: dict) -> bool:
+    """``recompute_scale_factor``：None/False 走默认 scale 口径，True 换算成 size。
+
+    PyTorch 的语义：True 时把 ``scale_factor`` 丢掉、改由
+    ``floor(in * scale)`` 得到的输出尺寸重新计算坐标（等价于显式 size）。
+    """
+    raw = attrs.get("recompute_scale_factor")
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise ValueError(
+            f"interpolate 的 recompute_scale_factor 必须是 bool 或 None，得到 {raw!r}"
+        )
+    return raw
+
+
 def _interp_target(
     attrs: dict, in_h: Optional[int], in_w: Optional[int]
 ) -> Tuple[int, int, Optional[Tuple[float, float]]]:
     """解析目标尺寸，返回 ``(OH, OW, scale 或 None)``。
 
-    ``size`` 优先（PyTorch 同时收到两者时也用它）；只有 ``scale_factor`` 时
-    输出按 ``floor(in * scale)`` 计算，坐标用 ``1 / scale`` 直接参与——这与
-    PyTorch 的默认口径（``recompute_scale_factor=None/False``）一致，而不是
-    先换算成 size 再用 in/out 坐标（那等价于 ``recompute_scale_factor=True``）。
+    ``size`` 与 ``scale_factor`` 互斥（PyTorch 同样拒绝同时给出）。只有
+    ``scale_factor`` 时输出按 ``floor(in * scale)`` 计算，坐标用 ``1 / scale``
+    直接参与——这与 PyTorch 的默认口径（``recompute_scale_factor=None/False``）
+    一致。若 ``recompute_scale_factor=True``，坐标改回 size 口径
+    （``in/out``），此时返回值里的 scale 为 None，语义与显式 size 逐位相同。
     因此 H/W 必须是静态整数：输出尺寸在构图期就要定下来。
     """
     size = _interp_size(attrs)
     scale = _interp_scale(attrs)
+    if size is not None and scale is not None:
+        raise ValueError(
+            "interpolate 的 size 与 scale_factor 只能给一个"
+            "（PyTorch 同样拒绝同时给出）"
+        )
     if size is not None:
         return size[0], size[1], None
     if scale is None:
@@ -4490,6 +4512,8 @@ def _interp_target(
             f"interpolate 的 scale_factor 使输出尺寸为 {(oh, ow)}；"
             f"输入 {(in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
         )
+    if _interp_recompute(attrs):
+        return oh, ow, None
     return oh, ow, scale
 
 
@@ -4707,15 +4731,23 @@ register(
         name="interpolate",
         infer=_infer_interpolate,
         reference=_ref_interpolate,
-        attrs_schema=("size", "scale_factor", "mode", "align_corners"),
+        attrs_schema=(
+            "size",
+            "scale_factor",
+            "recompute_scale_factor",
+            "mode",
+            "align_corners",
+        ),
         doc="NCHW 二维空间插值（只缩空间维，不改 N/C）：size=(OH,OW) 或 "
-        "scale_factor=(SH,SW) 二选一（size 优先），"
+        "scale_factor=(SH,SW) 二选一（同时给出会报错），"
         "mode 默认 nearest、也接受 bilinear / bicubic；bilinear 的 "
         "align_corners=False 用半像素对齐（(dst+0.5)*in/out-0.5），True 用角对齐"
         "（dst*(in-1)/(out-1)）；bicubic 用 Keys 核（a=-0.75）的 4x4 支撑，"
         "源坐标不截断、四个采样下标夹到 [0, in-1]；只给 scale_factor 时输出为 "
         "floor(in*scale)、坐标直接用 1/scale（与 PyTorch 默认 "
         "recompute_scale_factor=None 同口径，需要静态 H/W）；"
+        "recompute_scale_factor=True 则换算成 size 口径（与显式 size 逐位相同），"
+        "align_corners=True 时 PyTorch 忽略 scale、同样走 size 口径；"
         "三线性 / antialias 未实现",
     )
 )
@@ -4801,11 +4833,12 @@ register(
             "input_shape",
             "size",
             "scale_factor",
+            "recompute_scale_factor",
             "mode",
             "align_corners",
         ),
         doc="插值对输入的梯度：dy(N,C,OH,OW) -> dx(N,C,H,W)，input_shape 为原输入形状；"
-        "size / scale_factor 的解析与前向完全一致（size 优先）；"
+        "size / scale_factor / recompute_scale_factor 的解析与前向完全一致；"
         "重复命中的输入位置累加（nearest 的重复采样、bilinear 的四角、"
         "bicubic 的四乘四支撑），只定义一阶",
     )

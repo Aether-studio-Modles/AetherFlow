@@ -1098,7 +1098,13 @@ def _interpolate(ctx):
     x = ctx.input(0)
     attrs = {
         k: ctx.attrs[k]
-        for k in ("size", "scale_factor", "mode", "align_corners")
+        for k in (
+            "size",
+            "scale_factor",
+            "recompute_scale_factor",
+            "mode",
+            "align_corners",
+        )
         if k in ctx.attrs
     }
     return (

@@ -1554,6 +1554,7 @@ def _interpolate(
     mode: str = "bilinear",
     align_corners: bool = False,
     scale_factor=None,
+    recompute_scale_factor=None,
 ):
     def build(rng):
         g = Graph("interpolate")
@@ -1563,6 +1564,8 @@ def _interpolate(
             attrs["size"] = list(size)
         else:
             attrs["scale_factor"] = list(scale_factor)
+        if recompute_scale_factor is not None:
+            attrs["recompute_scale_factor"] = recompute_scale_factor
         if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate", [x], attrs), "y")
@@ -1579,6 +1582,7 @@ def _interpolate_backward(
     mode: str = "bilinear",
     align_corners: bool = False,
     scale_factor=None,
+    recompute_scale_factor=None,
 ):
     def build(rng):
         g = Graph("interpolate_backward")
@@ -1595,6 +1599,8 @@ def _interpolate_backward(
             attrs["size"] = list(size)
         else:
             attrs["scale_factor"] = list(scale_factor)
+        if recompute_scale_factor is not None:
+            attrs["recompute_scale_factor"] = recompute_scale_factor
         if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate_backward", [dy], attrs), "dx")
@@ -2629,6 +2635,19 @@ def default_cases() -> List[Case]:
         _case("interpolate_scale_align_corners",
               _interpolate(scale_factor=(1.7, 1.3), align_corners=True),
               note="align_corners=True 时 PyTorch 忽略 scale，坐标回到 (in-1)/(out-1)"),
+        _case("interpolate_scale_recompute",
+              _interpolate(scale_factor=(1.7, 1.3),
+                           recompute_scale_factor=True),
+              note="recompute=True：scale 换算成 size，坐标回到 in/out，与显式 size 逐位相同"),
+        _case("interpolate_scale_recompute_false",
+              _interpolate(scale_factor=(1.7, 1.3),
+                           recompute_scale_factor=False),
+              note="recompute=False 与默认口径一致：坐标仍直接用 1/scale"),
+        _case("interpolate_backward_scale_recompute",
+              _interpolate_backward(input_shape=(2, 3, 4, 5),
+                                    scale_factor=(1.7, 1.3),
+                                    recompute_scale_factor=True),
+              note="反向也按 recompute=True 的 size 口径散射；重复命中累加"),
         _case("interpolate_backward_scale_bilinear",
               _interpolate_backward(input_shape=(2, 3, 4, 5),
                                     scale_factor=(0.6, 0.7)),

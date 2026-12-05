@@ -1992,6 +1992,101 @@ class TestInterpolate(unittest.TestCase):
                     got, np.full((1, 2, 6, 6), 0.75), rtol=0.0, atol=1e-6
                 )
 
+    def test_recompute_scale_factor_equals_size(self):
+        # PyTorch 的 recompute_scale_factor=True 等价于显式 size：
+        # 坐标从 1/scale 改回 in/out，两条路径应逐位相同。
+        rng = np.random.default_rng(39)
+        xs = rng.standard_normal((1, 2, 4, 5))
+        for mode in ("nearest", "bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                outs = []
+                for recompute in (True, None):
+                    g = Graph(f"interp_recompute_{mode}_{recompute}")
+                    x = g.input("x", f64[1, 2, 4, 5])
+                    if recompute is None:
+                        y = g.interpolate(x, size=(6, 6), mode=mode)
+                    else:
+                        y = g.interpolate(
+                            x, scale_factor=(1.7, 1.3), mode=mode,
+                            recompute_scale_factor=recompute,
+                        )
+                    g.output(y, "y")
+                    outs.append(_run(g, {"x": xs})["y"])
+                np.testing.assert_allclose(outs[0], outs[1], rtol=0.0, atol=1e-12)
+
+    def test_recompute_false_matches_default(self):
+        rng = np.random.default_rng(40)
+        xs = rng.standard_normal((1, 1, 4, 5))
+        outs = []
+        for extra in ({}, {"recompute_scale_factor": False}):
+            g = Graph(f"interp_recompute_false_{len(extra)}")
+            x = g.input("x", f64[1, 1, 4, 5])
+            g.output(g.interpolate(x, scale_factor=(1.7, 1.3), **extra), "y")
+            outs.append(_run(g, {"x": xs})["y"])
+        np.testing.assert_allclose(outs[0], outs[1], rtol=0.0, atol=0.0)
+
+    def test_recompute_gradient_matches_size(self):
+        rng = np.random.default_rng(41)
+        xs = rng.standard_normal((1, 1, 4, 5))
+        grads = []
+        for recompute in (True, None):
+            g = Graph(f"interp_recompute_grad_{recompute}")
+            x = g.input("x", f64[1, 1, 4, 5])
+            if recompute is None:
+                y = g.interpolate(x, size=(6, 6), mode="bilinear")
+            else:
+                y = g.interpolate(
+                    x, scale_factor=(1.7, 1.3), mode="bilinear",
+                    recompute_scale_factor=recompute,
+                )
+            g.output(y, "y")
+            grads.append(_analytic_grad(g, {"x": xs}, ["x"])[0])
+        np.testing.assert_allclose(grads[0], grads[1], rtol=0.0, atol=1e-12)
+
+    def test_size_and_scale_factor_are_mutually_exclusive(self):
+        g = Graph("interp_size_and_scale")
+        x = g.input("x", f64[1, 1, 4, 5])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, size=(6, 6), scale_factor=(1.7, 1.3),
+                          mode="bilinear")
+
+    def test_device_geometry_parse_matches_reference(self):
+        # 设备调度层的解析是纯 Python，无 GPU 也能验证：互斥、recompute 与
+        # align 回退到 size 口径都要与参考层一致。
+        from aetherflow.backends.base import BackendCapabilityError
+        from aetherflow.backends.device_pool import _interp_geometry
+
+        self.assertEqual(
+            _interp_geometry({"size": (6, 6)}, "t", 4, 5),
+            ("nearest", False, 6, 6, None, None),
+        )
+        got = _interp_geometry({"scale_factor": (1.7, 1.3)}, "t", 4, 5)
+        self.assertEqual(got[:4], ("nearest", False, 6, 6))
+        self.assertAlmostEqual(got[4], 1.0 / 1.7, places=7)
+        self.assertAlmostEqual(got[5], 1.0 / 1.3, places=7)
+        fallback = (
+            {"scale_factor": (1.7, 1.3), "recompute_scale_factor": True},
+            {"scale_factor": (1.7, 1.3), "mode": "bilinear", "align_corners": True},
+        )
+        for attrs in fallback:
+            with self.subTest(attrs=attrs):
+                oh, ow, rh, rw = _interp_geometry(attrs, "t", 4, 5)[2:]
+                self.assertEqual((oh, ow), (6, 6))
+                self.assertIsNone(rh)
+                self.assertIsNone(rw)
+        with self.assertRaises(BackendCapabilityError):
+            _interp_geometry(
+                {"size": (6, 6), "scale_factor": (1.7, 1.3)}, "t", 4, 5
+            )
+
+    def test_rejects_bad_recompute_flag(self):
+        for bad in (1, 0, "yes", 1.0):
+            g = Graph(f"interp_bad_recompute_{bad!r}")
+            x = g.input("x", f64[1, 1, 4, 5])
+            with self.assertRaises((TypeError, ValueError)):
+                g.interpolate(x, scale_factor=(1.7, 1.3),
+                              recompute_scale_factor=bad, mode="bilinear")
+
     def test_rejects_bad_scale_factor(self):
         for bad in (0, -1.5, float("inf"), float("nan"), True,
                     (0.0, 1.0), (1.0, 2.0, 3.0), "big"):

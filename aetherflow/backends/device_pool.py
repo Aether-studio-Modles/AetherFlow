@@ -38,13 +38,26 @@ def _interp_scale(attrs, where: str):
     return sh, sw
 
 
+def _interp_recompute(attrs, where: str) -> bool:
+    """``recompute_scale_factor``：None/False 默认口径，True 换算成 size 口径。"""
+    raw = attrs.get("recompute_scale_factor")
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise BackendCapabilityError(
+            f"{where} 的 recompute_scale_factor 必须是 bool 或 None，收到 {raw!r}"
+        )
+    return raw
+
+
 def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
     """``(mode, align_corners, OH, OW, RH, RW)``；与 ``ir/ops.py`` 解析一致。
 
-    ``size`` 优先。只有 ``scale_factor`` 时按 ``floor(in * scale)`` 定输出尺寸，
-    ``RH/RW = 1/scale`` 供设备内核直接算坐标（PyTorch 默认口径，不是先换算
-    成 size 再用 in/out）。``align_corners=True`` 时 PyTorch 忽略 scale，
-    此时 ``RH/RW`` 返回 None，内核走 size 的整数坐标路径。
+    ``size`` 与 ``scale_factor`` 互斥（PyTorch 同样拒绝同时给出）。只有
+    ``scale_factor`` 时按 ``floor(in * scale)`` 定输出尺寸，``RH/RW = 1/scale``
+    供设备内核直接算坐标（PyTorch 默认口径，不是先换算成 size 再用 in/out）。
+    ``recompute_scale_factor=True`` 或 ``align_corners=True`` 时 PyTorch 改回
+    size 口径，此时 ``RH/RW`` 返回 None，内核走 size 的整数坐标路径。
     """
     mode = attrs.get("mode", "nearest")
     if mode not in ("nearest", "bilinear", "bicubic"):
@@ -63,6 +76,11 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
     scale = _interp_scale(attrs, where)
     raw = attrs.get("size")
     if raw is not None:
+        if scale is not None:
+            raise BackendCapabilityError(
+                f"{where} 的 size 与 scale_factor 只能给一个"
+                f"（PyTorch 同样拒绝同时给出）"
+            )
         if isinstance(raw, int) and not isinstance(raw, bool):
             oh = ow = int(raw)
         elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
@@ -86,7 +104,7 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
             f"{where} 的 scale_factor 使输出尺寸为 {(oh, ow)}；"
             f"输入 {(in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
         )
-    if align:
+    if align or _interp_recompute(attrs, where):
         return mode, align, oh, ow, None, None
     return mode, align, oh, ow, 1.0 / scale[0], 1.0 / scale[1]
 

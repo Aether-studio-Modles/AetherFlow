@@ -3555,3 +3555,42 @@ Winograd；HIP 仍未开放 winograd 实现。
 
 **明确没做**：三线性（5D）、`antialias`；scale 仍要求静态 H/W（输出尺寸必须
 构图期确定）；CUDA 真机只做渲染与单测，本机无 GPU，按既有口径跳过。
+
+
+## 5.49 interpolate 的 recompute_scale_factor 与 size/scale 互斥
+
+**探针结论（torch 2.13.0+cpu 实测）**：
+- `size` 与 `scale_factor` 同时给出 -> `ValueError: only one of size or
+  scale_factor should be defined`，三种 mode 一致；5.48 的"size 优先"与此不符，
+  本版改为互斥报错。
+- `recompute_scale_factor=True` 与显式 `size=floor(in*s)` **逐位相同**
+  （nearest / bilinear / bicubic、align_corners 两种，max|diff| = 0.0）；
+  `None` / `False` 互相相同、且与 size 口径有可见差异
+  （nearest 6.0、bilinear 2.05、bicubic 2.33）。
+- `align_corners=True` 时三种 recompute 取值结果一致（PyTorch 忽略 scale）。
+
+**做法**：
+- `ir/ops.py`：新增 `_interp_recompute`（bool / None，其余类型报错）；
+  `_interp_target` 在 size 与 scale 同时非 None 时报错，`recompute=True` 时
+  计算 `floor(in*scale)` 后把 scale 置 None（走 size 的 in/out 坐标）；
+  前向 / 反向 `attrs_schema` 与 doc 同步。
+- `ir/grad_rules.py`：反向透传 `recompute_scale_factor`，避免前向按 size 口径、
+  反向却按 1/scale 口径错位。
+- `device_pool.py`：`_interp_recompute` + `_interp_geometry` 同步互斥与回退；
+  recompute=True 时 RH/RW 为 None，自动复用 size 内核，缓存键不带 `_scale`。
+- conformance：`_interpolate` / `_interpolate_backward` 支持
+  `recompute_scale_factor`，新增 True / False / 反向 True 三条形态（共 19 条
+  interpolate 形态）。
+- tests：recompute=True 与显式 size 前向逐位相同、梯度逐位相同；False 与缺省
+  完全相同；size+scale 互斥报错；非 bool recompute 报错；设备 `_interp_geometry`
+  的互斥 / recompute / align 回退纯逻辑单测。
+- README 算子行补 5.49 说明。
+
+**验证**（本机无 GPU，设备内核仍按既有口径只做渲染与单测）：
+- `tests.test_ops_extra.TestInterpolate` 28 条 OK。
+- `RunConformance` 的 19 条 interpolate 形态全部 executed、failed 为空。
+- 全量回归 `4015 tests / OK / 499 skipped`（5.48 基线 4009 + 新增 6 条）；ruff
+  0.17.6 通过。
+
+**明确没做**：`antialias`、三线性（5D）。`recompute_scale_factor` 是 PyTorch
+的 deprecated 参数，这里只做语义对齐，不向用户推荐。
