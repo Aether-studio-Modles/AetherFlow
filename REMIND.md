@@ -4120,3 +4120,55 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 
 **仍不补**（形状依赖数据）：`masked_select`、`nonzero`、`argwhere`、`unique`。
 
+## 5.63 前端降解：激活 / 相似度 / 索引 / 重排一批
+
+**背景**：用临时脚本实测 torch 2.13 的导出目标，按"能否只用已有 IR 原语精确表达"
+筛选出下列 15 个目标，全部在导出层展开，不新增设备内核。
+
+**新增分支**（`frontend/torch_export.py`）：
+- `aten.mish.default`：`x * tanh(softplus(x))`，softplus 复用既有阈值展开。
+- `aten.selu.default`：`alpha=1.6732632423543772`、`scale=1.0507009873554805`，
+  负半轴用 `exp(x)-1`，`where(x > 0, scale·x, scale·alpha·(exp(x)-1))`。
+- `aten.log_sigmoid.default`：`-softplus(-x)`，大负数由 threshold 分支直接返回 x。
+- `aten.logit.default`：`log(x) - log1p(-x)`（`x` 接近 1 时保持精度）；
+  `eps` 非空时先把 `x` 夹到 `[eps, 1-eps]`。
+- `aten.glu.default`：沿 `dim` 切成前后两半，`left * sigmoid(right)`；
+  要求该维为偶数静态长度。
+- `aten.cosine_similarity.default`：`dot / (max(‖a‖,eps) · max(‖b‖,eps))`，
+  三个归约都用 `keepdims=False`，结果直接是去掉 `dim` 的形状。
+- `aten.isclose.default`：`|a-b| <= atol + rtol·|b|`；`equal_nan=True` 时
+  再 `logical_or` 上"两侧都是 NaN"。
+- `aten.tile.default` / `aten.repeat.default`：每维拆成 `(1, size)` → 广播成
+  `(repeat, size)` → 合并回 `repeat*size`；短的重复序列左侧补 1，要求静态形状
+  且重复次数为正（0 会得到空张量，`broadcast_to` 表达不了，直接拒绝）。
+- `aten.atleast_1d/2d/3d.default`：按 torch 规则补维（3d 对一维输入是
+  `(1, n, 1)`）；支持张量列表形式返回多输出。
+- `aten.hstack.default`：1 维拼 dim 0，其余拼 dim 1；0 维输入先当长度 1。
+- `aten.pixel_shuffle.default` / `aten.pixel_unshuffle.default`：
+  reshape → `transpose` → reshape。shuffle 是 `(..., C·r², H, W)` →
+  `(..., C, r, r, H, W)` 后按 `(C, H, r1, W, r2)` 排；unshuffle 反过来按
+  `(C, r1, r2, h, w)` 展开回通道。
+- `aten.channel_shuffle.default`：`(N, g, C/g, ...)` 后交换 1、2 维再拼回。
+- `aten.movedim.int` / `aten.movedim.intlist`：多维 `source`/`destination`
+  按目标位置升序插入，落成一次 `transpose`。
+
+**过程中修的 bug**：
+- `pixel_unshuffle` 误用了 shuffle 的"通道能被 r² 整除"检查，实际它要求空间维
+  能被 r 整除；已拆分两个分支。
+- `channel_shuffle` 的 `perm` 用了 `range(3, len(shape))`（少一维），应为
+  `range(3, len(base))`。
+- `movedim` 的多维形式导出目标是 `aten.movedim.intlist`，不是 `aten.movedim.int`。
+
+**测试**（`tests/test_frontend.py`，4 条）：
+- `test_more_activation_decompositions_match_torch`：mish/selu/log_sigmoid/
+  logit(+eps)、glu（dim=-1 与 dim=1）。
+- `test_cosine_similarity_and_isclose_match_torch`：cosine、isclose 的
+  rtol/atol、`equal_nan`。
+- `test_tile_repeat_and_atleast_match_torch`：tile（含短序列）/repeat/
+  atleast 1d/2d/3d 各秩。
+- `test_hstack_pixel_unshuffle_and_movedim_match_torch`：hstack 1d/2d、
+  pixel_shuffle/unshuffle、channel_shuffle、movedim 多维与单维。
+
+**验证**：定向 4 条通过；ruff 通过；全量 `4100 tests / OK / 499 skipped`。
+
+

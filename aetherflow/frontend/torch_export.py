@@ -1045,6 +1045,30 @@ def _hypot(g: Graph, a0: Value, a1: Value) -> Value:
     return g.mul(m, g.sqrt(g.add(one, g.mul(ratio, ratio))))
 
 
+def _atleast(g: Graph, x: Value, needed: int) -> Value:
+    """``atleast_{1,2,3}d`` 的单张量实现：只在不够秩的方向补 1。
+
+    补维规则与 torch 一致：2d 在左侧补、3d 对一维输入在右侧再补一维。
+    """
+    rank = x.type.rank
+    shape = tuple(x.type.shape)
+    if needed == 1:
+        return x if rank >= 1 else g.reshape(x, shape=(1,))
+    if needed == 2:
+        if rank == 0:
+            return g.reshape(x, shape=(1, 1))
+        if rank == 1:
+            return g.reshape(x, shape=(1,) + shape)
+        return x
+    if rank == 0:
+        return g.reshape(x, shape=(1, 1, 1))
+    if rank == 1:
+        return g.reshape(x, shape=(1,) + shape + (1,))
+    if rank == 2:
+        return g.reshape(x, shape=shape + (1,))
+    return x
+
+
 def _static_broadcast_shape(shapes, node_name: str) -> tuple:
     """把多个静态形状按 numpy 规则合并成一个广播形状。
 
@@ -1476,6 +1500,57 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         threshold = float(_aten_arg(args, kwargs, 2, "threshold", 20.0))
         return _softplus(g, a(0), beta, threshold, node)
 
+    if target == "aten.mish.default":
+        x = a(0)
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 mish 需要浮点 dtype，得到 {x.type.dtype.value}"
+            )
+        # mish(x) = x * tanh(softplus(x))，softplus 复用已有的稳定展开。
+        return g.mul(x, g.tanh(_softplus(g, x, 1.0, 20.0, node)))
+
+    if target == "aten.selu.default":
+        x = a(0)
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 selu 需要浮点 dtype，得到 {x.type.dtype.value}"
+            )
+        # torch 的两个常数按定义值写死：alpha=1.6732632423543772、
+        # scale=1.0507009873554805。负半轴用 exp(x)-1（与 aten 的 expm1 同源）。
+        alpha = 1.6732632423543772848170429916717
+        scale = 1.0507009873554804934193349852946
+        dtype = x.type.dtype
+        negative = g.mul(
+            g.sub(g.exp(x), _scalar(g, 1.0, dtype)), _scalar(g, alpha * scale, dtype)
+        )
+        positive = g.mul(x, _scalar(g, scale, dtype))
+        return g.where(g.gt(x, _scalar(g, 0.0, dtype)), positive, negative)
+
+    if target == "aten.log_sigmoid.default":
+        x = a(0)
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 log_sigmoid 需要浮点 dtype，"
+                f"得到 {x.type.dtype.value}"
+            )
+        # log(sigmoid(x)) = -softplus(-x)：softplus 的 threshold 分支让大负数
+        # 直接返回 x，正是 torch 的稳定写法。
+        return g.neg(_softplus(g, g.neg(x), 1.0, 20.0, node))
+
+    if target == "aten.logit.default":
+        _reject_unknown_kwargs(node, kwargs, {"eps"})
+        x = a(0)
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 logit 需要浮点 dtype，得到 {x.type.dtype.value}"
+            )
+        eps = _aten_arg(args, kwargs, 1, "eps", None)
+        if eps is not None:
+            eps = float(eps)
+            x = _clamp(g, x, eps, 1.0 - eps)
+        # log(x/(1-x)) = log(x) - log1p(-x)；log1p 在 x 接近 1 时保持精度。
+        return g.sub(g.log(x), g.log1p(g.neg(x)))
+
     if target == "aten.log_softmax.int":
         dim = int(_aten_arg(args, kwargs, 1, "dim", -1))
         return g.log(g.softmax(a(0), axis=dim))
@@ -1600,6 +1675,65 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             _scalar(g, 1.0, x.type.dtype),
             g.div(g.sin(z), z),
         )
+
+    if target == "aten.glu.default":
+        _reject_unknown_kwargs(node, kwargs, {"dim"})
+        x = a(0)
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 1, "dim", -1)), x.type.rank)
+        size = x.type.shape[dim]
+        if not isinstance(size, int) or size % 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 glu 需要第 {dim} 维为偶数静态长度，得到 {size!r}"
+            )
+        half = size // 2
+        left = g.slice(x, dim=dim, start=0, stop=half)
+        right = g.slice(x, dim=dim, start=half, stop=size)
+        # glu 就是前半段乘以后半段的 sigmoid，不需要独立内核。
+        return g.mul(left, g.sigmoid(right))
+
+    if target == "aten.cosine_similarity.default":
+        _reject_unknown_kwargs(node, kwargs, {"dim", "eps"})
+        x1, x2 = a(0), a(1)
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 2, "dim", 1)), x1.type.rank)
+        eps = float(_aten_arg(args, kwargs, 3, "eps", 1e-8))
+        if not x1.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cosine_similarity 需要浮点 dtype，"
+                f"得到 {x1.type.dtype.value}"
+            )
+        dot = g.reduce_sum(g.mul(x1, x2), axis=dim, keepdims=False)
+        norm1 = _clamp(
+            g,
+            g.sqrt(g.reduce_sum(g.mul(x1, x1), axis=dim, keepdims=False)),
+            eps,
+            None,
+        )
+        norm2 = _clamp(
+            g,
+            g.sqrt(g.reduce_sum(g.mul(x2, x2), axis=dim, keepdims=False)),
+            eps,
+            None,
+        )
+        return g.div(dot, g.mul(norm1, norm2))
+
+    if target == "aten.isclose.default":
+        _reject_unknown_kwargs(node, kwargs, {"rtol", "atol", "equal_nan"})
+        x, other = a(0), a(1)
+        rtol = float(_aten_arg(args, kwargs, 2, "rtol", 1e-5))
+        atol = float(_aten_arg(args, kwargs, 3, "atol", 1e-8))
+        equal_nan = bool(_aten_arg(args, kwargs, 4, "equal_nan", False))
+        dtype = x.type.dtype
+        diff = g.abs(g.sub(x, other))
+        tol = g.add(
+            _scalar(g, atol, dtype),
+            g.mul(_scalar(g, rtol, dtype), g.abs(other)),
+        )
+        close = g.le(diff, tol)
+        if equal_nan:
+            # NaN 不满足 le，需要单独按"两侧都是 NaN"认作接近。
+            both_nan = g.logical_and(g.ne(x, x), g.ne(other, other))
+            close = g.logical_or(close, both_nan)
+        return close
 
     if target in ("aten.isnan.default", "aten.isinf.default", "aten.isfinite.default"):
         x = a(0)
@@ -2035,6 +2169,180 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             shape.insert(dim, 1)
             lifted.append(g.reshape(value, shape=tuple(shape)))
         return g.concat(*lifted, axis=dim)
+
+    if target in ("aten.tile.default", "aten.repeat.default"):
+        x = a(0)
+        reps = _aten_arg(args, kwargs, 1, "dims", None)
+        if reps is None:
+            reps = _aten_arg(args, kwargs, 1, "repeats", None)
+        if not isinstance(reps, (list, tuple)) or not reps:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 需要非空的重复次数序列，得到 {reps!r}"
+            )
+        reps = tuple(int(r) for r in reps)
+        shape = list(x.type.shape)
+        if any(not isinstance(d, int) for d in shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的输入含符号维 {x.type.shape}，"
+                "tile / repeat 需要静态形状"
+            )
+        if any(r <= 0 for r in reps):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的重复次数必须为正，得到 {reps}"
+            )
+        # 对齐到相同秩：短的重复序列左侧补 1，短的形状左侧补 1。
+        if len(reps) < len(shape):
+            reps = (1,) * (len(shape) - len(reps)) + reps
+        else:
+            shape = [1] * (len(reps) - len(shape)) + shape
+        # 先把每维拆成 (1, size)，广播成 (repeat, size)，再合并回去：
+        # 广播只在新增的 repeat 轴上复制，展平后正是 tile 的重复语义。
+        base = g.reshape(x, shape=tuple(v for s in shape for v in (1, s)))
+        expanded = g.broadcast_to(
+            base, shape=tuple(v for r, s in zip(reps, shape) for v in (r, s))
+        )
+        return g.reshape(
+            expanded, shape=tuple(r * s for r, s in zip(reps, shape))
+        )
+
+    if target in (
+        "aten.atleast_1d.default",
+        "aten.atleast_2d.default",
+        "aten.atleast_3d.default",
+    ):
+        needed = {
+            "aten.atleast_1d.default": 1,
+            "aten.atleast_2d.default": 2,
+            "aten.atleast_3d.default": 3,
+        }[target]
+        raw = args[0] if args else kwargs.get("tensors")
+        if isinstance(raw, (list, tuple)):
+            out = []
+            for item in raw:
+                value = env.get(getattr(item, "name", None))
+                if not isinstance(value, Value):
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 含非张量输入 {item!r}"
+                    )
+                out.append(_atleast(g, value, needed))
+            return tuple(out)
+        return _atleast(g, a(0), needed)
+
+    if target == "aten.hstack.default":
+        items = args[0] if args else kwargs.get("tensors")
+        if not isinstance(items, (list, tuple)) or not items:
+            raise UnsupportedOperatorError(f"节点 {node.name} 的 hstack 输入不是非空序列")
+        values: List[Value] = []
+        for item in items:
+            value = env.get(getattr(item, "name", None))
+            if not isinstance(value, Value):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 hstack 含非张量输入 {item!r}"
+                )
+            values.append(value)
+        rank = values[0].type.rank
+        if any(v.type.rank != rank for v in values):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 hstack 输入秩不一致："
+                f"{[v.type.rank for v in values]}"
+            )
+        if rank == 0:
+            # torch 把 0 维输入当作长度 1 的一维张量。
+            values = [g.reshape(v, shape=(1,)) for v in values]
+            rank = 1
+        return g.concat(*values, axis=0 if rank == 1 else 1)
+
+    if target in ("aten.pixel_shuffle.default", "aten.pixel_unshuffle.default"):
+        x = a(0)
+        factor = _aten_arg(args, kwargs, 1, "upscale_factor", None)
+        if factor is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 缺少 upscale_factor"
+            )
+        factor = int(factor)
+        shape = list(x.type.shape)
+        if factor <= 0 or any(not isinstance(d, int) for d in shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 需要正的 upscale_factor 与静态形状，"
+                f"得到 factor={factor}、shape={x.type.shape}"
+            )
+        rank = len(shape)
+        if rank < 3:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 需要至少 (C, H, W) 三维输入，"
+                f"得到 {x.type.shape}"
+            )
+        lead = rank - 3
+        spatial = shape[-2:]
+        if target == "aten.pixel_shuffle.default":
+            if shape[-3] % (factor * factor):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的通道维 {shape[-3]} 不能被 "
+                    f"{factor}² 整除（输入形状 {x.type.shape}）"
+                )
+            channels = shape[-3] // (factor * factor)
+            # (..., C·r², H, W) -> (..., C, r, r, H, W)
+            base = shape[:-3] + [channels, factor, factor] + spatial
+            perm = (
+                tuple(range(lead))
+                + (lead, lead + 3, lead + 1, lead + 4, lead + 2)
+            )
+            out_shape = shape[:-3] + [channels, spatial[0] * factor, spatial[1] * factor]
+        else:
+            if shape[-2] % factor or shape[-1] % factor:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的空间维 {spatial} 不能被 {factor} 整除"
+                )
+            channels = shape[-3]
+            # (..., C, H, W) -> (..., C, H/r, r, W/r, r)
+            base = shape[:-3] + [
+                channels,
+                spatial[0] // factor,
+                factor,
+                spatial[1] // factor,
+                factor,
+            ]
+            # 基张量维度：..., C, h, r1, w, r2；展开回通道须按 (C, r1, r2) 顺序。
+            perm = tuple(range(lead)) + (
+                lead,
+                lead + 2,
+                lead + 4,
+                lead + 1,
+                lead + 3,
+            )
+            out_shape = shape[:-3] + [
+                channels * factor * factor,
+                spatial[0] // factor,
+                spatial[1] // factor,
+            ]
+        return g.reshape(
+            g.transpose(g.reshape(x, shape=tuple(base)), perm=perm),
+            shape=tuple(out_shape),
+        )
+
+    if target == "aten.channel_shuffle.default":
+        x = a(0)
+        groups = _aten_arg(args, kwargs, 1, "groups", None)
+        if groups is None:
+            raise UnsupportedOperatorError(f"节点 {node.name} 缺少 groups")
+        groups = int(groups)
+        shape = list(x.type.shape)
+        if groups <= 0 or len(shape) < 2 or any(not isinstance(d, int) for d in shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 需要正的 groups 与静态形状，"
+                f"得到 groups={groups}、shape={x.type.shape}"
+            )
+        channels = shape[1]
+        if channels % groups:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的通道维 {channels} 不能被 groups={groups} 整除"
+            )
+        base = [shape[0], groups, channels // groups] + shape[2:]
+        perm = (0, 2, 1) + tuple(range(3, len(base)))
+        return g.reshape(
+            g.transpose(g.reshape(x, shape=tuple(base)), perm=perm),
+            shape=tuple(shape),
+        )
 
     if target == "aten.split_with_sizes.default":
         x = a(0)
@@ -2755,6 +3063,36 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         perm = list(range(rank))
         perm[d0], perm[d1] = perm[d1], perm[d0]
         return g.transpose(x, perm=tuple(perm))
+
+    if target in ("aten.movedim.int", "aten.movedim.intlist", "aten.moveaxis.int"):
+        x = a(0)
+        source = _aten_arg(args, kwargs, 1, "source", None)
+        destination = _aten_arg(args, kwargs, 2, "destination", None)
+        if source is None or destination is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 movedim 缺少 source / destination"
+            )
+        source = source if isinstance(source, (list, tuple)) else (source,)
+        destination = (
+            destination if isinstance(destination, (list, tuple)) else (destination,)
+        )
+        if len(source) != len(destination):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 movedim 两侧维数不一致："
+                f"{source} 与 {destination}"
+            )
+        rank = x.type.rank
+        source = tuple(_norm_dim(int(d), rank) for d in source)
+        destination = tuple(_norm_dim(int(d), rank) for d in destination)
+        if len(set(source)) != len(source) or len(set(destination)) != len(destination):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 movedim 有重复维：{source} -> {destination}"
+            )
+        order = [d for d in range(rank) if d not in source]
+        # 目标位置按升序插入：前面的移动不会改变后面目标位置的语义。
+        for src, dst in sorted(zip(source, destination), key=lambda pair: pair[1]):
+            order.insert(dst, src)
+        return g.transpose(x, perm=tuple(order))
 
     raise UnsupportedOperatorError(
         f"未支持的 aten 算子: {target}（节点 {node.name}）。"

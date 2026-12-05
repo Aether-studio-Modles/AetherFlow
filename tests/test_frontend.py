@@ -1853,6 +1853,127 @@ class TestTorchExport(unittest.TestCase):
                 _, expected, got = self._import_and_run(M().eval(), (x, index))
                 np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
 
+    def test_more_activation_decompositions_match_torch(self):
+        x = torch.randn(3, 5)
+        cases = (
+            ("mish", lambda v: F.mish(v)),
+            ("selu", lambda v: F.selu(v)),
+            ("log_sigmoid", lambda v: F.logsigmoid(v)),
+            ("logit", lambda v: torch.logit(v)),
+            ("logit_eps", lambda v: torch.logit(v, eps=0.05)),
+        )
+        positive = torch.rand(3, 5) * 0.8 + 0.1
+        for name, fn in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, v):
+                        return fn(v)
+
+                arg = positive if name.startswith("logit") else x
+                _, expected, got = self._import_and_run(M().eval(), (arg,))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+        for dim, shape in ((-1, (2, 6)), (1, (2, 6, 3))):
+            with self.subTest(op="glu", dim=dim):
+
+                class Glu(nn.Module):
+                    def forward(self, v):
+                        return F.glu(v, dim=dim)
+
+                _, expected, got = self._import_and_run(
+                    Glu().eval(), (torch.randn(*shape),)
+                )
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_cosine_similarity_and_isclose_match_torch(self):
+        class Cos(nn.Module):
+            def forward(self, u, v):
+                return F.cosine_similarity(u, v, dim=1)
+
+        a, b = torch.randn(2, 5), torch.randn(2, 5)
+        _, expected, got = self._import_and_run(Cos().eval(), (a, b))
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+        class Close(nn.Module):
+            def forward(self, u, v):
+                return torch.isclose(u, v, rtol=1e-3, atol=1e-4)
+
+        u = torch.tensor([1.0, 2.0, 3.0, float("nan")])
+        v = torch.tensor([1.0001, 2.1, 3.0, float("nan")])
+        _, expected, got = self._import_and_run(Close().eval(), (u, v))
+        np.testing.assert_array_equal(got, expected)
+
+        class CloseNan(nn.Module):
+            def forward(self, p, q):
+                return torch.isclose(p, q, equal_nan=True)
+
+        _, expected, got = self._import_and_run(CloseNan().eval(), (u, v))
+        np.testing.assert_array_equal(got, expected)
+
+    def test_tile_repeat_and_atleast_match_torch(self):
+        x = torch.randn(2, 4)
+        cases = (
+            ("tile", lambda v: v.tile(2, 3), x),
+            ("tile_short", lambda v: v.tile(3), x),
+            ("repeat", lambda v: v.repeat(3, 2), x),
+            ("atleast_1d", lambda v: torch.atleast_1d(v), torch.randn(())),
+            ("atleast_2d_1d", lambda v: torch.atleast_2d(v), torch.randn(4)),
+            ("atleast_2d_0d", lambda v: torch.atleast_2d(v), torch.randn(())),
+            ("atleast_3d_1d", lambda v: torch.atleast_3d(v), torch.randn(4)),
+            ("atleast_3d_2d", lambda v: torch.atleast_3d(v), torch.randn(2, 4)),
+        )
+        for name, fn, arg in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, v):
+                        return fn(v)
+
+                _, expected, got = self._import_and_run(M().eval(), (arg,))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+    def test_hstack_pixel_unshuffle_and_movedim_match_torch(self):
+        cases = (
+            ("hstack_1d", lambda p, q: torch.hstack((p, q)), torch.randn(4), torch.randn(4)),
+            (
+                "hstack_2d",
+                lambda p, q: torch.hstack((p, q)),
+                torch.randn(2, 4),
+                torch.randn(2, 4),
+            ),
+            (
+                "pixel_shuffle",
+                lambda v: F.pixel_shuffle(v, 2),
+                torch.randn(2, 8, 3, 5),
+            ),
+            (
+                "pixel_unshuffle",
+                lambda v: F.pixel_unshuffle(v, 2),
+                torch.randn(2, 2, 6, 10),
+            ),
+            (
+                "channel_shuffle",
+                lambda v: torch.channel_shuffle(v, 2),
+                torch.randn(2, 6, 3, 4),
+            ),
+            (
+                "movedim_intlist",
+                lambda v: torch.movedim(v, (0, 2), (2, 0)),
+                torch.randn(2, 3, 4),
+            ),
+            ("movedim_int", lambda v: torch.movedim(v, -1, 0), torch.randn(2, 3, 4)),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
 
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):
