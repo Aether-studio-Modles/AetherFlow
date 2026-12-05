@@ -230,6 +230,8 @@ class Graph:
         # 切片把它们原样切掉。在构图期直接抵消，设备端就不必先把张量扩大
         # 写一遍再读回来。只认"完全覆盖原区域"这一种最保守的情形。
         cancelled = self._cancel_slice_of_pad(op_name, args, attrs, out_type)
+        if cancelled is None:
+            cancelled = self._cancel_identity(op_name, args, attrs, out_type)
         if cancelled is not None:
             if name is not None:
                 if name in self._by_name:
@@ -300,6 +302,71 @@ class Graph:
         if out_type != base.type:
             return None
         return base
+
+    @staticmethod
+    def _cancel_identity(
+        op_name: str,
+        args: Sequence[Value],
+        attrs: dict,
+        out_type: TensorType,
+    ) -> Optional[Value]:
+        """形状 / 类型上的恒等变换直接返回输入，不新建节点。
+
+        覆盖三种"结果类型与输入完全相同"的写法：
+
+        - ``cast(x, 同 dtype)``；
+        - ``transpose(x, 恒等置换)``，以及 ``transpose(transpose(x, p1), p2)``
+          复合后恰好是恒等置换；
+        - ``slice(x, 整条轴)``（``start=0`` 且 ``stop`` 取到该维长度）。
+
+        都要求 ``out_type`` 与返回的 ``Value`` 类型**完全相等**：任何一维对不上
+        （符号表达式未归一、dtype 变化）就放过原图，交给后端照常执行。
+
+        这些节点原本是零成本的"标签"——``cast`` 在 numpy 上是视图，恒等
+        ``transpose`` 也是——但在图里它们仍然占一次派发，且会让前序节点被判为
+        "有消费者"而无法被执行计划剪掉。构图期消掉它们之后，真正省下的是那条
+        已经没人读的生产链。
+
+        ``reshape`` 不在其中：即使目标形状与源相同，它也是布局传播认定的
+        区域边界（见 ``passes/layout.py``）；保留它才能让两侧的卷积各自翻成
+        NHWC，而不是被一个"看不见的"视图节点连成一整段。
+        """
+        if len(args) != 1:
+            return None
+        src = args[0]
+
+        if op_name == "cast":
+            return src if out_type == src.type else None
+
+        if op_name == "slice":
+            # 判"整条轴"要拿到该维的字面长度，符号维不在此处理。
+            if not src.type.is_static:
+                return None
+            dim = int(attrs["dim"]) % src.type.rank
+            start = int(attrs.get("start", 0))
+            stop = attrs.get("stop")
+            stop = src.type.shape[dim] if stop is None else int(stop)
+            if start == 0 and stop == src.type.shape[dim] and out_type == src.type:
+                return src
+            return None
+
+        if op_name == "transpose":
+            perm = tuple(int(p) for p in attrs["perm"])
+            if perm == tuple(range(len(perm))):
+                return src
+            producer = src.producer
+            if producer is None or producer.op.name != "transpose" or len(producer.inputs) != 1:
+                return None
+            # ``transpose(p1)`` 之后再做 ``transpose(p2)``：新第 i 维取自
+            # 中间结果的 ``p2[i]`` 维，也就是原张量的 ``p1[p2[i]]`` 维。
+            inner = tuple(int(p) for p in producer.attrs["perm"])
+            composed = tuple(inner[p] for p in perm)
+            if composed != tuple(range(len(composed))):
+                return None
+            base = producer.inputs[0]
+            return base if out_type == base.type else None
+
+        return None
 
     def output(self, value: Value, name: Optional[str] = None) -> None:
         """声明图输出。name 只是对外暴露的别名，不改变 SSA 名。

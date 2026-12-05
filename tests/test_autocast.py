@@ -426,8 +426,8 @@ class TestAutocastOnCuda(unittest.TestCase):
 class TestCastGradient(unittest.TestCase):
     """``cast`` 的 VJP：已是输入类型时不建恒等节点，跨宽度时仍要转回去。
 
-    反向图里会把路径上的前向 ``cast`` 一并复制进来，所以"新增了几个"要看
-    有没有第二个节点，而不是数总数。
+    同 dtype 的 ``cast`` 现在在正向构图期就被消掉了（``Graph.add_node`` 的
+    恒等抵消），所以反向图里一个都看不到——这比"反向不再加一个"更彻底。
     """
 
     @staticmethod
@@ -439,9 +439,7 @@ class TestCastGradient(unittest.TestCase):
         return [n for n in bwd.nodes if n.op.name == "cast"]
 
     def test_same_dtype_adds_nothing(self):
-        casts = self._backward("f32")
-        self.assertEqual(len(casts), 1)
-        self.assertEqual(casts[0].inputs[0].type.dtype, f32)
+        self.assertEqual(self._backward("f32"), [])
 
     def test_cross_dtype_adds_one_conversion(self):
         casts = self._backward("f16")

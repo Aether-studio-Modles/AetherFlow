@@ -225,7 +225,9 @@ class TestLayoutPropagation(unittest.TestCase):
         x = g.input("x", f32[2, 3, 8, 8])
         w = g.input("w", f32[4, 3, 3, 3])
         h = g.conv2d(x, w, padding=1)
-        r = g.reshape(h, shape=(2, 4, 8, 8))
+        # 形状真的变了（(2,4,8,8) -> (2,4,4,16)）：同形状 reshape 会在构图期
+        # 被消掉，只有改变元素排布的 reshape 才能验证"切断区域"。
+        r = g.reshape(h, shape=(2, 4, 4, 16))
         w2 = g.input("w2", f32[6, 4, 3, 3])
         y = g.conv2d(r, w2, padding=1)
         g.output(g.relu(y), "y")

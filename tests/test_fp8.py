@@ -230,9 +230,10 @@ class TestFp8DevicePlan(unittest.TestCase):
         self.assertIsNone(stub._planned_kernel(self._add_node(f8e5m2)))
 
     def test_plain_cast_is_still_prebound(self):
-        # f32 的 cast 仍然走预绑定快路径。
+        # 普通 dtype 之间的 cast（这里 f32 -> i32）仍然走预绑定快路径。
+        # 同 dtype 的 cast 在构图期就被消掉了，构不出节点来。
         stub = _PlanStub()
-        self.assertIsNotNone(stub._planned_kernel(self._cast_node("f32")))
+        self.assertIsNotNone(stub._planned_kernel(self._cast_node("i32")))
 
 
 class TestFp8Conformance(unittest.TestCase):

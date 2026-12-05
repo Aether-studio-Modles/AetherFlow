@@ -225,12 +225,12 @@ class TestSlicePadCancellation(unittest.TestCase):
         g = Graph()
         x = g.input("x", f32[3, 4])
         padded = g.pad(x, dim=0, before=1, after=1)
-        # 切 dim=1 的整条轴：pad 留在 dim=0，输出形状与 x 不同，不能抵消
-        y = g.slice(padded, dim=1, start=0, stop=4)
+        # 切 dim=1 的一部分：与 pad 的轴无关，且不是整条轴，不能抵消
+        y = g.slice(padded, dim=1, start=0, stop=2)
         g.output(y, "y")
 
         self.assertEqual([n.op.name for n in g.nodes], ["pad", "slice"])
-        self.assertEqual(y.type.shape, (5, 4))
+        self.assertEqual(y.type.shape, (5, 2))
 
     def test_symbolic_dim_is_kept(self):
         g = Graph()
@@ -254,6 +254,121 @@ class TestSlicePadCancellation(unittest.TestCase):
         res = ReferenceBackend().execute(g, {"x": xv})
         np.testing.assert_array_equal(res["y"], xv)
         np.testing.assert_array_equal(res["p"], np.pad(xv, ((1, 1), (0, 0))))
+
+
+class TestShapeAlgebraCancellation(unittest.TestCase):
+    """形状 / 类型上的恒等变换在构图期直接返回输入。"""
+
+    def test_same_dtype_cast_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.cast(x, dtype="f32")
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        np.testing.assert_array_equal(ReferenceBackend().execute(g, {"x": xv})["y"], xv)
+
+    def test_different_dtype_cast_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[4])
+        y = g.cast(x, dtype="i32")
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["cast"])
+        out = ReferenceBackend().execute(g, {"x": np.array([1.9, -2.0, 3.2, 0.0], np.float32)})["y"]
+        np.testing.assert_array_equal(out, np.array([1, -2, 3, 0], np.int32))
+
+    def test_identity_transpose_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3, 4])
+        y = g.transpose(x, perm=(0, 1, 2))
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_identity_transpose_on_symbolic_shape_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32["B", 3, 4])
+        y = g.transpose(x, perm=(0, 1, 2))
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_transpose_pair_composes_to_identity(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3, 4])
+        inner = g.transpose(x, perm=(2, 0, 1))
+        y = g.transpose(inner, perm=(1, 2, 0))  # 内层的逆置换
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        # 内层那次转置不是恒等，仍然建了出来；外层被抵消。
+        self.assertEqual([n.op.name for n in g.nodes], ["transpose"])
+
+    def test_non_identity_composition_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3, 4])
+        # (1,2,0) 的平方是 (2,0,1)，不是恒等置换
+        y = g.transpose(g.transpose(x, perm=(1, 2, 0)), perm=(1, 2, 0))
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["transpose", "transpose"])
+        xv = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, np.transpose(xv, (2, 0, 1)))
+
+    def test_full_axis_slice_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.slice(x, dim=1, start=0, stop=4)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_partial_slice_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.slice(x, dim=1, start=1, stop=3)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["slice"])
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, xv[:, 1:3])
+
+    def test_full_axis_slice_on_symbolic_shape_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, "W"])
+        y = g.slice(x, dim=1, start=0, stop=4)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["slice"])
+
+    def test_same_shape_reshape_is_kept(self):
+        """reshape 即使同形状也保留：它是布局传播的区域边界。"""
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.reshape(x, shape=(3, 4))
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["reshape"])
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        np.testing.assert_array_equal(ReferenceBackend().execute(g, {"x": xv})["y"], xv)
+
+    def test_cancelled_node_name_resolves_to_input(self):
+        """抵消掉的节点没有 SSA 名，但显式名要能解析回它的输入（序列化依赖）。"""
+        g = Graph()
+        x = g.input("x", f32[4])
+        y = g.add_node("cast", [x], {"dtype": "f32"}, name="kept")
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertIs(g.find("kept"), x)
 
 
 class TestExecutorPlanCache(unittest.TestCase):
