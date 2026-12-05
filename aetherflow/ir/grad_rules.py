@@ -981,32 +981,25 @@ def _fake_quantize_fp8_lsq(ctx):
 
 
 def _conv_attrs(attrs: dict) -> dict:
-    return {k: attrs[k] for k in ("stride", "padding", "dilation", "groups") if k in attrs}
+    """把前向的几何参数透传给反向算子。
 
-
-def _require_nchw_backward(op: str, attrs: dict) -> None:
-    """卷积的 NHWC 前向没有反向规则，这里显式拒绝而不是静默按 NCHW 算。
-
-    反向算子（``conv2d_input_grad`` 等）的语义与内核都是 NCHW 的；若把 NHWC
-    的形状原样喂进去，梯度会按错误的轴归约，结果看着有值但全错。因此宁可
-    在这里失败：布局传播是**推理期**优化（DESIGN 5.246），训练图保持 NCHW。
-    池化已支持 NHWC 反向（REMIND 5.29），不再走这个检查。
+    ``layout`` 只在非默认（``nhwc``）时透传，NCHW 的图因此保持与旧版逐字
+    相同的属性集合。反向算子自己按布局解释输入形状（REMIND 5.30）。
     """
+    out = {k: attrs[k] for k in ("stride", "padding", "dilation", "groups") if k in attrs}
     layout = attrs.get("layout", "nchw")
     if layout != "nchw":
-        raise NoGradientError(
-            f"{op} 的 layout={layout!r} 没有反向规则：布局传播只覆盖前向"
-            "（DESIGN 5.246），梯度定义在 NCHW 上；训练图请保持 NCHW"
-        )
+        out["layout"] = layout
+    return out
 
 
 @vjp("conv2d")
 def _conv2d(ctx):
-    _require_nchw_backward("conv2d", ctx.attrs)
     b, g = ctx.b, ctx.g
     x, w = ctx.input(0), ctx.input(1)
     geo = _conv_attrs(ctx.attrs)
-    # input_shape 允许带符号 batch：它是属性，执行时会随符号绑定一起解析。
+    # input_shape / weight_shape 允许带符号 batch：它们是属性，执行时会随符号
+    # 绑定一起解析。
     dx = b.add_node(
         "conv2d_input_grad", [g, w], {"input_shape": list(x.type.shape), **geo}
     )

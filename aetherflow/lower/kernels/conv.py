@@ -31,7 +31,7 @@ from ..kernel import (
     Var,
 )
 from .common import _flat_loop, grid_stride
-from .image import _split_output_index, _tap
+from .image import _split_output_index, _split_output_index_nhwc, _tap
 
 
 def _conv_tap(b: str, ch: str, ch_dim: str, y: str, y_dim: str, x: str, x_dim: str) -> Expr:
@@ -66,15 +66,60 @@ def _conv_tap(b: str, ch: str, ch_dim: str, y: str, y_dim: str, x: str, x_dim: s
     )
 
 
-def conv2d_input_grad() -> Kernel:
+def _conv_tap_nhwc(
+    b: str, ch: str, ch_dim: str, y: str, y_dim: str, x: str, x_dim: str
+) -> Expr:
+    """``((b * y_dim + y) * x_dim + x) * ch_dim + ch``（通道在末维）。
+
+    与 :func:`_conv_tap` 的区别只在通道偏移的位置：NCHW 的通道是第二大维，
+    NHWC 的通道是最后一个、与像素偏移可交换。行/列步长也要跟着换成
+    ``x_dim * ch_dim`` / ``ch_dim``，所以这里不能复用同一个表达式。
+    """
+    return Bin(
+        "+",
+        Bin(
+            "*",
+            Paren(
+                Bin(
+                    "+",
+                    Bin(
+                        "*",
+                        Paren(
+                            Bin(
+                                "+",
+                                Bin("*", Var(b), Var(y_dim)),
+                                Var(y),
+                            )
+                        ),
+                        Var(x_dim),
+                    ),
+                    Var(x),
+                )
+            ),
+            Var(ch_dim),
+        ),
+        Var(ch),
+    )
+
+
+def conv2d_input_grad(*, layout: str = "nchw") -> Kernel:
     """卷积对输入求梯度（gather 形式）：一个线程负责一个 ``dx`` 元素。
 
     固定输入格 ``(ih, iw)`` 后，贡献它的输出格满足
     ``ho*SH - PH + ki*DH == ih``，即 ``ho = (ih + PH - ki*DH)/SH`` 且必须整除。
     用 gather 而不是 scatter 就不需要原子加：每个 dx 元素只被一个线程写。
+
+    ``layout="nhwc"``（REMIND 5.30）只换两处下标：``dx`` 的展平下标按
+    ``(N, H, W, C)`` 拆分、``dy`` 的取样从 ``((n*O+oi)*HO+ho)*WO+wo`` 换成
+    ``((n*HO+ho)*WO+wo)*O+oi``；权重的 ``(O, C, KH, KW)`` 两种布局相同。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
+    split = _split_output_index_nhwc if nhwc else _split_output_index
+    tap = _conv_tap_nhwc if nhwc else _conv_tap
     return Kernel(
-        name="conv2d_input_grad",
+        name="conv2d_input_grad_nhwc" if nhwc else "conv2d_input_grad",
         params=(
             Tensor("dy"),
             Tensor("weight"),
@@ -96,7 +141,7 @@ def conv2d_input_grad() -> Kernel:
             Scalar("long long", "total"),
         ),
         body=_flat_loop(
-            _split_output_index("iw", "ih", "W", "H")
+            split("iw", "ih", "W", "H")
             + (
                 Let("float", "acc", Num("0.f")),
                 For(
@@ -188,7 +233,7 @@ def conv2d_input_grad() -> Kernel:
                                                 "*",
                                                 Load(
                                                     "dy",
-                                                    _conv_tap(
+                                                    tap(
                                                         "n",
                                                         "oi",
                                                         "O",
@@ -230,14 +275,21 @@ def conv2d_input_grad() -> Kernel:
     )
 
 
-def conv2d_weight_grad() -> Kernel:
+def conv2d_weight_grad(*, layout: str = "nchw") -> Kernel:
     """卷积对权重求梯度（gather 形式）：一个线程负责一个 ``dw`` 元素。
 
     沿整个 batch 与所有输出格累加，所以小 batch 训练时这里是计算瓶颈，
     与卷积前向同阶。同样用 gather 保持结果可复现（不用 float 原子加）。
+
+    ``layout="nhwc"``（REMIND 5.30）只改 ``x`` 与 ``dy`` 的取样下标；
+    ``dw`` 始终是 ``(O, C, KH, KW)``，展平下标的拆分不变。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
+    tap = _conv_tap_nhwc if nhwc else _conv_tap
     return Kernel(
-        name="conv2d_weight_grad",
+        name="conv2d_weight_grad_nhwc" if nhwc else "conv2d_weight_grad",
         params=(
             Tensor("x"),
             Tensor("dy"),
@@ -359,7 +411,7 @@ def conv2d_weight_grad() -> Kernel:
                                                 "*",
                                                 Load(
                                                     "dy",
-                                                    _conv_tap(
+                                                    tap(
                                                         "ni",
                                                         "oi",
                                                         "O",
@@ -371,7 +423,7 @@ def conv2d_weight_grad() -> Kernel:
                                                 ),
                                                 Load(
                                                     "x",
-                                                    _conv_tap(
+                                                    tap(
                                                         "ni",
                                                         "ci",
                                                         "C",

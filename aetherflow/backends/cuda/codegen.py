@@ -2800,9 +2800,9 @@ def tril_source() -> Kernel:
     return tril()
 
 
-def conv2d_input_grad_source() -> Kernel:
+def conv2d_input_grad_source(layout: str = "nchw") -> Kernel:
     """卷积输入梯度的 L2 描述（生产路径）。"""
-    return conv2d_input_grad()
+    return conv2d_input_grad(layout=layout)
 
 
 def conv2d_input_grad_template() -> str:
@@ -2810,9 +2810,9 @@ def conv2d_input_grad_template() -> str:
     return CONV2D_INPUT_GRAD_SRC
 
 
-def conv2d_weight_grad_source() -> Kernel:
+def conv2d_weight_grad_source(layout: str = "nchw") -> Kernel:
     """卷积权重梯度的 L2 描述（生产路径）。"""
-    return conv2d_weight_grad()
+    return conv2d_weight_grad(layout=layout)
 
 
 def conv2d_weight_grad_template() -> str:

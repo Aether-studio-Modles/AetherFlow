@@ -6212,6 +6212,19 @@ def _conv_geometry(attrs: dict):
     return stride, padding, dilation
 
 
+def _conv_layout(attrs: dict) -> str:
+    """卷积反向的布局：``nchw``（默认）或 ``nhwc``。
+
+    NHWC 下 ``input_shape`` / ``x`` 是 ``(N, H, W, C)``、``dy`` 是
+    ``(N, HO, WO, O)``；权重与 ``dw`` 始终是 ``(O, C, KH, KW)``。参考实现先
+    转成 NCHW 复用同一份计算，再转回，因此两种布局是同一份数学（REMIND 5.30）。
+    """
+    layout = attrs.get("layout", "nchw")
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"卷积反向的 layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    return layout
+
+
 def _infer_conv2d_input_grad(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     dy, weight = inputs
     if dy.rank != 4 or weight.rank != 4:
@@ -6221,13 +6234,14 @@ def _infer_conv2d_input_grad(inputs: Tuple[TensorType, ...], attrs: dict) -> Ten
             f"conv2d_input_grad 要求 dy 与 weight dtype 一致，得到 "
             f"{dy.dtype.value} 与 {weight.dtype.value}"
         )
+    layout = _conv_layout(attrs)
     shape = _as_shape(attrs["input_shape"])
     if len(shape) != 4:
         raise ValueError(f"input_shape 必须是 4 维，得到 {shape}")
     groups = int(attrs.get("groups", 1))
     if groups < 1:
         raise ValueError(f"conv2d_input_grad 的 groups 必须 >= 1，得到 {groups}")
-    c = shape[1]
+    c = shape[1] if layout == "nchw" else shape[3]
     cw = weight.shape[1]
     if isinstance(c, int) and isinstance(cw, int) and cw * groups != c:
         raise ValueError(
@@ -6261,10 +6275,19 @@ def _ref_conv2d_input_grad(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     ``ih = ho*sh - ph + ki*dh``。这就是"转置卷积"的那条散射关系，但这里
     不引入转置卷积的概念，只定义输入梯度——IR 里不该出现两套卷积语义。
     分组时每组独立做一次，再沿输入通道拼回。
+
+    NHWC（REMIND 5.30）先把 ``dy`` 转成 NCHW、按 ``(N,H,W,C)`` 解释
+    ``input_shape``，算完再转回；计算本身只有一份。
     """
     dy, weight = args[0], args[1]
+    layout = _conv_layout(attrs)
     (sh, sw), (ph, pw), (dh, dw) = _conv_geometry(attrs)
-    n, c, h, w = (int(v) for v in _as_shape(attrs["input_shape"]))
+    shape = tuple(int(v) for v in _as_shape(attrs["input_shape"]))
+    if layout == "nhwc":
+        n, h, w, c = shape
+        dy = np.transpose(dy, (0, 3, 1, 2))
+    else:
+        n, c, h, w = shape
     groups = int(attrs.get("groups", 1))
     cw = weight.shape[1]
     if cw * groups != c:
@@ -6273,18 +6296,19 @@ def _ref_conv2d_input_grad(args: List[np.ndarray], attrs: dict) -> np.ndarray:
             f"input_shape 通道 {c} 不一致"
         )
     if groups == 1:
-        return _conv2d_input_grad_single(dy, weight, n, c, h, w, sh, sw, ph, pw, dh, dw)
-
-    og = weight.shape[0] // groups
-    parts = [
-        _conv2d_input_grad_single(
-            dy[:, gi * og : (gi + 1) * og],
-            weight[gi * og : (gi + 1) * og],
-            n, cw, h, w, sh, sw, ph, pw, dh, dw,
-        )
-        for gi in range(groups)
-    ]
-    return np.concatenate(parts, axis=1)
+        out = _conv2d_input_grad_single(dy, weight, n, c, h, w, sh, sw, ph, pw, dh, dw)
+    else:
+        og = weight.shape[0] // groups
+        parts = [
+            _conv2d_input_grad_single(
+                dy[:, gi * og : (gi + 1) * og],
+                weight[gi * og : (gi + 1) * og],
+                n, cw, h, w, sh, sw, ph, pw, dh, dw,
+            )
+            for gi in range(groups)
+        ]
+        out = np.concatenate(parts, axis=1)
+    return np.transpose(out, (0, 2, 3, 1)) if layout == "nhwc" else out
 
 
 register(
@@ -6292,9 +6316,9 @@ register(
         name="conv2d_input_grad",
         infer=_infer_conv2d_input_grad,
         reference=_ref_conv2d_input_grad,
-        attrs_schema=("input_shape", "stride", "padding", "dilation", "groups"),
-        doc="conv2d 对 x 的梯度：dy(N,O,HO,WO) 与 w(O,C,kh,kw) -> dx(N,C,H,W)，"
-        "几何参数与 conv2d 同名同义",
+        attrs_schema=("input_shape", "stride", "padding", "dilation", "groups", "layout"),
+        doc="conv2d 对 x 的梯度：dy 与 w(O,C,kh,kw) -> dx，形状与 input_shape 相同；"
+        "layout='nhwc' 时 dy 是 (N,HO,WO,O)、input_shape 是 (N,H,W,C)",
     )
 )
 
@@ -6311,7 +6335,8 @@ def _infer_conv2d_weight_grad(inputs: Tuple[TensorType, ...], attrs: dict) -> Te
     groups = int(attrs.get("groups", 1))
     if groups < 1:
         raise ValueError(f"conv2d_weight_grad 的 groups 必须 >= 1，得到 {groups}")
-    c = x.shape[1]
+    layout = _conv_layout(attrs)
+    c = x.shape[1] if layout == "nchw" else x.shape[3]
     cw = shape[1]
     if isinstance(c, int) and isinstance(cw, int) and cw * groups != c:
         raise ValueError(
@@ -6340,8 +6365,16 @@ def _conv2d_weight_grad_single(x, dy, o, kh, kw, sh, sw, ph, pw, dh, dw):
 
 
 def _ref_conv2d_weight_grad(args: List[np.ndarray], attrs: dict) -> np.ndarray:
-    """卷积 w.r.t. 权重的梯度：``dw[o,c,ki,kj] = sum_{n,ho,wo} dy*x``。"""
+    """卷积 w.r.t. 权重的梯度：``dw[o,c,ki,kj] = sum_{n,ho,wo} dy*x``。
+
+    NHWC（REMIND 5.30）先把 ``x`` / ``dy`` 转成 NCHW 再复用同一份计算；
+    ``dw`` 的布局两种模式都是 ``(O, C, KH, KW)``。
+    """
     x, dy = args[0], args[1]
+    layout = _conv_layout(attrs)
+    if layout == "nhwc":
+        x = np.transpose(x, (0, 3, 1, 2))
+        dy = np.transpose(dy, (0, 3, 1, 2))
     (sh, sw), (ph, pw), (dh, dw) = _conv_geometry(attrs)
     n, c, h, w = x.shape
     o, cw, kh, kw = _as_shape(attrs["weight_shape"])
@@ -6372,8 +6405,9 @@ register(
         name="conv2d_weight_grad",
         infer=_infer_conv2d_weight_grad,
         reference=_ref_conv2d_weight_grad,
-        attrs_schema=("weight_shape", "stride", "padding", "dilation", "groups"),
-        doc="conv2d 对 weight 的梯度：x(N,C,H,W) 与 dy(N,O,HO,WO) -> dw(O,C,kh,kw)",
+        attrs_schema=("weight_shape", "stride", "padding", "dilation", "groups", "layout"),
+        doc="conv2d 对 weight 的梯度：x 与 dy -> dw(O,C,kh,kw)；"
+        "layout='nhwc' 时 x 是 (N,H,W,C)、dy 是 (N,HO,WO,O)",
     )
 )
 

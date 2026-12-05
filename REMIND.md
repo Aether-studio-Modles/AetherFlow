@@ -2714,3 +2714,47 @@ NHWC 落点变成 `ih*W + iw*C`（通道只乘到列偏移上），表现为"部
 
 **回归**：全量 `3303 passed / 484 skipped / 504 subtests`，0 失败（原 3300 +
 新增 3 个参考用例）。
+
+## 5.30 卷积反向支持 NHWC：训练图不必先转回 NCHW
+
+**问题**：5.334 起设备端卷积前向支持 NHWC（分块直算），但
+`conv2d_input_grad` / `conv2d_weight_grad` 的 IR 参考实现、L2 内核与
+`device_misc` 的形状校验都按 `(N,C,H,W)` 写死，`grad_rules` 直接
+`_require_nchw_backward` 抛 `NoGradientError`。结果：NHWC 前向能跑，反传必须
+先整块转回 NCHW，再转回来。这是 5.27"内核性能"清单里卷积反向那一项（池化
+反向已在 5.29 完成）。
+
+**做法**：
+
+- IR：两个反向算子的 `attrs_schema` 增加 `layout`（默认 nchw）；参考实现按
+  layout 先把 `dy`（weight_grad 还有 `x`）转成 NCHW、复用原计算、再转回，
+  因此 NHWC 与 NCHW 是同一份数学。`input_shape` 在 NHWC 下解释为
+  `(N,H,W,C)`；权重与 `dw` 两种布局都是 `(O,C,KH,KW)`，不做任何转换。
+- 反向规则：`conv2d` 不再拒绝 NHWC，`layout` 随 `stride/padding/dilation/
+  groups` 一起透传；`layout` 为默认值时不写进属性，NCHW 图与旧版逐字相同。
+- 内核：`conv2d_input_grad(layout=)` / `conv2d_weight_grad(layout=)` 只换
+  下标——`dx` 的展平下标按 `(N,H,W,C)` 拆分，`dy` / `x` 的取样改用
+  `_conv_tap_nhwc`（`(像素偏移)*C + 通道`）；权重的 `(O,C,KH,KW)` 下标不变。
+  NCHW 生成的 C 源码逐字不变。
+- 设备端：`device_misc` 两个反向按 layout 解析 / 校验形状、分组切片落在末轴、
+  选择 `*_nhwc` 内核；kernel cache 键带后缀，NCHW / NHWC 各编译一份。
+
+**单测**（`tests/test_layout.py`）：NHWC 卷积反向的 `dx` / `dw` 与 NCHW
+转置后逐位一致（参考后端）、反向节点继承 `layout`、HIP 上 allclose 一致；
+删除已失效的 `test_nhwc_conv_has_no_backward_rule`。
+
+**收益**（本机 HIP / gfx1102，`N=8,C=32,H=W=56,O=32`、3x3 / s=1 / p=1，
+30 轮中位数，`graph_mode=off`，端到端含 dx 与 dw，两轮独立测量）：
+
+| 轮次 | 原生 NHWC 反向 | 转 NCHW 反传 + 两次转置 | 差值 |
+| --- | --- | --- | --- |
+| 1 | 18.35 ms | 21.07 ms | −12.9% |
+| 2 | 17.61 ms | 23.30 ms | −24.4% |
+
+反向本体在 NHWC 下比 NCHW 慢（约 18 vs 12–14 ms：窗口与通道访存在 NHWC 下
+更跨步），但省掉 `x` 与 `dx` 两次整块转置（各约 4.3–5.0 ms）后整体仍是净
+收益。让内层沿通道走（按通道向量化）的原生 NHWC 反向留待后续。
+
+**回归**：全量 `3304 passed / 485 skipped / 504 subtests`，0 失败（原 3303 +
+新增 1 个参考用例；另有 1 个设备用例在全量跑里按既有 `HIP_AVAILABLE` 问题
+跳过）。单跑 `tests/test_layout.py` 30 passed。
