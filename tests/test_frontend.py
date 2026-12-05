@@ -2367,8 +2367,134 @@ class TestTorchExport(unittest.TestCase):
                     got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
                 )
 
+    def test_flip_rot_unfold_diag_match_torch(self):
+        """flip / rot90 / unfold 用视图拼装；diagonal / diag 用常量下标或掩码。"""
+        x3 = torch.randn(2, 3, 4)
+        square = torch.randn(3, 3)
+        cases = (
+            ("fliplr", lambda a: torch.fliplr(a), x3),
+            ("flipud", lambda a: torch.flipud(a), x3),
+            ("rot90_1", lambda a: torch.rot90(a, 1, [1, 2]), x3),
+            ("rot90_2", lambda a: torch.rot90(a, 2, [1, 2]), x3),
+            ("rot90_3", lambda a: torch.rot90(a, 3, [1, 2]), x3),
+            ("rot90_neg", lambda a: torch.rot90(a, -1), square),
+            ("unfold_last", lambda a: a.unfold(2, 2, 1), x3),
+            ("unfold_dim1", lambda a: a.unfold(1, 2, 2), x3),
+            ("diagonal", lambda a: torch.diagonal(a), square),
+            (
+                "diagonal_batch",
+                lambda a: torch.diagonal(a, offset=1, dim1=1, dim2=2),
+                x3,
+            ),
+            ("diagonal_neg", lambda a: torch.diagonal(a, offset=-1), square),
+            ("diag_2d", lambda a: torch.diag(a), square),
+            ("diag_1d", lambda a: torch.diag(a), torch.randn(4)),
+            ("diag_embed", lambda a: torch.diag_embed(a), square),
+            ("diag_embed_off", lambda a: torch.diag_embed(a, offset=1), x3),
+            ("trace", lambda a: torch.trace(a), square),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
 
-@unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_inner_vdot_tensordot_pdist_renorm_match_torch(self):
+        """内积类走 reshape + matmul；pdist 复用点对展开；renorm 用范数截断。"""
+        x3 = torch.randn(2, 3, 4)
+        matrix = torch.randn(4, 5)
+        cases = (
+            ("inner", lambda a, b: torch.inner(a, b), x3, torch.randn(4)),
+            ("inner_vec", lambda a, b: torch.inner(a, b), torch.randn(5), torch.randn(5)),
+            ("vdot", lambda a, b: torch.vdot(a, b), torch.randn(12), torch.randn(12)),
+            (
+                "tensordot",
+                lambda a, b: torch.tensordot(a, b, dims=([1, 2], [0, 1])),
+                x3,
+                torch.randn(3, 4, 5),
+            ),
+            (
+                "tensordot_outer",
+                lambda a, b: torch.tensordot(a, b, dims=0),
+                torch.randn(2, 3),
+                torch.randn(4),
+            ),
+            ("pdist", lambda a: F.pdist(a), matrix),
+            ("pdist_p1", lambda a: F.pdist(a, p=1), matrix),
+            ("pdist_pinf", lambda a: F.pdist(a, p=float("inf")), matrix),
+            ("renorm", lambda a: torch.renorm(a, 2, 0, 1.0), matrix),
+            ("renorm_p1", lambda a: torch.renorm(a, 1, 1, 2.0), matrix),
+            ("renorm_nochange", lambda a: torch.renorm(a, 2, 0, 100.0), matrix),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_meshgrid_take_along_dim_match_torch(self):
+        """meshgrid 是广播视图；take_along_dim 在非 dim 维上先裁剪再 gather。"""
+
+        class MeshIJ(nn.Module):
+            def forward(self, a, b):
+                return torch.stack(torch.meshgrid(a, b, indexing="ij"))
+
+        class MeshXY(nn.Module):
+            def forward(self, a, b):
+                return torch.stack(torch.meshgrid(a, b, indexing="xy"))
+
+        cases = (
+            ("mesh_ij", MeshIJ(), (torch.randn(2), torch.randn(3))),
+            ("mesh_xy", MeshXY(), (torch.randn(2), torch.randn(3))),
+            (
+                "take_dim1",
+                lambda a, i: torch.take_along_dim(a, i, dim=1),
+                (torch.randn(3, 4), torch.tensor([[0, 2], [1, 1], [2, 0]])),
+            ),
+            (
+                "take_dim0",
+                lambda a, i: torch.take_along_dim(a, i, dim=0),
+                (torch.randn(3, 4), torch.tensor([[0, 1, 2, 0], [2, 1, 0, 2]])),
+            ),
+            (
+                "take_flat",
+                lambda a, i: torch.take_along_dim(a, i, dim=None),
+                (
+                    torch.randn(3, 4),
+                    torch.tensor([[0, 5], [1, 4], [2, 3], [3, 2], [4, 1], [5, 0]]),
+                ),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+                if isinstance(fn, nn.Module):
+                    model = fn.eval()
+                else:
+
+                    class M(nn.Module):
+                        def forward(self, *v):
+                            return fn(*v)
+
+                    model = M().eval()
+                _, expected, got = self._import_and_run(model, inputs)
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+
+@unittest.skipUnless(CUDA_AVAILABLE, "需要 CUDA")
 class TestTorchExportOnCuda(unittest.TestCase):
     def test_block_matches_on_gpu(self):
         from aetherflow.backends.cuda import CudaBackend

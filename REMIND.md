@@ -4321,3 +4321,65 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 **验证**：定向 2 条通过；全量 `4110 tests / OK / 499 skipped`；ruff 通过。
 
 
+## 5.68 前端降解：flip/rot90/unfold/diagonal/diag/trace/meshgrid/内积/距离/renorm
+
+**背景**：继续补图变换、线性代数与距离类目标；全部由已有 IR 原语组合，不新增内核。
+
+**新增分支**（`frontend/torch_export.py`）：
+- 模块级 helper：
+  - `_diagonal_view`：两个目标维转置到最后并 reshape 成 `batch + (rows*cols,)`，
+    用静态 i32 线性下标 `(i+row0)*cols + (i+col0)` 一次 `gather`；两维必须静态，
+    空对角线拒绝。
+  - `_diag_embed`：常量 bool 对角掩码 + `where`；offset 用"值整体平移、掩码跟着
+    平移"实现（正值补行、负值补列），非对角位置不读输入（NaN 不会漏出）。
+  - `_unfold_dim`：目标维转置到最后，逐窗口 `slice` 后 `concat`，reshape 成
+    `base + (windows, size)`，再转置成 torch 的输出轴序。
+- `aten.fliplr` / `aten.flipud`：单轴 `g.flip`。
+- `aten.rot90`：k 取模 4；k=1 是 `flip(transpose)`、k=2 双 flip、k=3 先 flip 再
+  transpose。
+- `aten.unfold`：`_unfold_dim`。
+- `aten.diagonal`：`_diagonal_view`。
+- `aten.diag_embed`：只支持对角落在输出最后两维，其余位置先转置、暂拒绝。
+- `aten.diag`：1 维走 `_diag_embed`，2 维走 `_diagonal_view`。
+- `aten.trace`：要求方阵，取对角后 `reduce_sum`。
+- `aten.meshgrid`：ij / xy 两种下标；每个输出是 reshape 成单例维后的 `broadcast_to`，
+  返回 tuple。
+- `aten.take_along_dim`：`dim=None` 时按静态元素数展平后 `gather`；否则要求两侧
+  同秩、除 dim 外每维等长（与 torch 一致）后 `gather`。
+- `aten.inner`：把两侧 reshape 成互补的单例维布局后相乘，再归约最后一维。
+- `aten.vdot`：按静态元素数展平后相乘求和（torch 本身要求 1 维输入）。
+- `aten.tensordot`：收缩维转置到两端，reshape 成 `(A, K)` / `(K, B)` 后 `matmul`，
+  再 reshape 回外层维。
+- `aten.pdist`：`(n,1,d)` 与 `(1,n,d)` 相减取绝对值，复用 `_minkowski_lastdim`，
+  再用常量上三角下标 `gather` 成 1 维。
+- `aten.renorm`：风格沿**除 dim 以外**的所有维求范数，只有范数超过 maxnorm 时
+  才乘 `maxnorm / (norm + 1e-7)`（与 `torch._refs.renorm` 的分解规则一致）。
+
+**过程记录**：
+- `unfold` 的输出轴序与直觉相反：torch 把 dim 维替换成窗口数，并把 `size` 维
+  **追加到最后**（`(2,3,4).unfold(1,2,2)` 是 `(2,1,4,2)`，不是 `(2,1,2,4)`），
+  首版 perm 维度错了。
+- `renorm` 的文档文字与实现相反：`torch.renorm(x, p, dim, maxnorm)` 沿除 dim 外的
+  所有维求范数（`torch._refs.renorm` 里 `reduce_dims = 除 dim 外全部`），也就是
+  2D 下 dim=0 是"逐行"归一。首版按文档公式实现，导致数值全错；已按 refs 实现。
+  同时确认 `torch._refs.renorm` 与 eager 一致，这不是本机 kernel 的偏差。
+- IR 的 `reshape` 不支持 `-1` 推断（`元素个数不守恒: 12 -> -1`），展平处必须用
+  静态元素数。
+- `take_along_dim` 的 indices 在非 dim 维必须与输入**等长**（eager 也拒绝更小的
+  形状），删掉了"先裁剪"的多余逻辑；测试里 dim=0 的 indices 相应改成 `(2,4)`。
+- 上一批插入测试时误删了 `TestTorchExportOnCuda` 的 `@unittest.skipUnless`，
+  导致无 cupy 环境下两个 GPU 测试报错、ruff 报 `CUDA_AVAILABLE` 未使用；已补回。
+
+**测试**（`tests/test_frontend.py`，3 条）：
+- `test_flip_rot_unfold_diag_match_torch`：fliplr / flipud / rot90 的 1/2/3/-1；
+  unfold 的末尾维与中间维；diagonal 默认 / 正偏移 / 负偏移；diag 1D/2D；
+  diag_embed 默认与 offset=1；trace。
+- `test_inner_vdot_tensordot_pdist_renorm_match_torch`：inner 3D×1D 与 1D×1D；
+  vdot；tensordot 双收缩维与 dims=0；pdist 的 p=2/1/inf；renorm 的 p=2/dim0、
+  p=1/dim1 与 maxnorm 大于范数时不缩放。
+- `test_meshgrid_take_along_dim_match_torch`：meshgrid ij/xy；take_along_dim
+  dim=1 / dim=0 / dim=None。
+
+**验证**：定向 3 条通过；全量 `4113 tests / OK / 499 skipped`；ruff 通过。
+
+

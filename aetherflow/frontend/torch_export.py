@@ -929,6 +929,152 @@ def _minkowski_lastdim(
     )
 
 
+def _diagonal_view(
+    g: Graph, x: Value, offset: int, dim1: int, dim2: int, node_name: str
+) -> Value:
+    """``torch.diagonal``：把两个维摊平后用一条常量下标 gather 出对角线。
+
+    IR 没有"逐行取对角"的算子，但摊平后它就是一条静态下标序列：第 ``i`` 个
+    元素位于 ``(i + row0, i + col0)``，线性下标 ``(i+row0)*cols + (i+col0)``。
+    下标用 ``i32`` 常量承载、按 batch 维广播后一次 gather 取出。两个维的长度
+    都必须是静态量——下标序列在构图期就要算出来。
+    """
+    rank = x.type.rank
+    if rank < 2:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diagonal 需要秩 >= 2，得到 {rank}"
+        )
+    d1, d2 = _norm_dim(dim1, rank), _norm_dim(dim2, rank)
+    if d1 == d2:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diagonal 两个维相同（{d1}）"
+        )
+    rows, cols = x.type.shape[d1], x.type.shape[d2]
+    if not isinstance(rows, int) or not isinstance(cols, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diagonal 落在符号维上（{rows!r}, {cols!r}）；"
+            "对角线长度在构图期必须是常量"
+        )
+    length = min(rows + min(offset, 0), cols - max(offset, 0))
+    if length <= 0:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diagonal offset={offset} 在 {rows}x{cols} 上"
+            "得到空对角线；IR 的常量下标不支持零长度"
+        )
+    rest = [i for i in range(rank) if i not in (d1, d2)]
+    perm = tuple(rest + [d1, d2])
+    shifted = x if perm == tuple(range(rank)) else g.transpose(x, perm=perm)
+    batch = tuple(x.type.shape[i] for i in rest)
+    flat = g.reshape(shifted, shape=batch + (rows * cols,))
+    row0, col0 = max(-offset, 0), max(offset, 0)
+    data = [(i + row0) * cols + (i + col0) for i in range(length)]
+    idx = g.constant(data=data, dtype=i32, shape=(1,) * len(batch) + (length,))
+    if batch:
+        idx = g.broadcast_to(idx, shape=batch + (length,))
+    return g.gather(flat, idx, dim=len(batch))
+
+
+def _diag_embed(g: Graph, x: Value, offset: int, node_name: str) -> Value:
+    """``torch.diag_embed``：常量对角掩码 + ``where`` 铺成方阵。
+
+    比"乘一个单位阵"稳：``where`` 不读未选中位置的值，输入含 NaN 时非对角
+    仍然是 0（乘法会把 ``0 * NaN`` 变成 NaN）。偏移用"值整体平移、掩码跟着
+    平移"实现，两种符号分别沿行 / 列广播，不引入额外的索引算子。
+    """
+    rank = x.type.rank
+    if rank < 1:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diag_embed 需要至少 1 维输入"
+        )
+    inner = x.type.shape[-1]
+    if not isinstance(inner, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diag_embed 最后维是符号 {inner!r}；"
+            "对角掩码要静态构造"
+        )
+    side = inner + abs(offset)
+    if side <= 0:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 diag_embed 在长度 {inner}、offset={offset} 上是空矩阵"
+        )
+    mask_data = [
+        [
+            (col - row == offset and min(row, col) < inner)
+            for col in range(side)
+        ]
+        for row in range(side)
+    ]
+    batch = tuple(x.type.shape[:-1])
+    mask = g.constant(data=mask_data, dtype=boolean, shape=(side, side))
+    mask = g.broadcast_to(mask, shape=batch + (side, side))
+    if offset >= 0:
+        # 值在第 row 行，列方向复制；底部补 offset 行零。
+        value = g.reshape(x, shape=batch + (inner, 1))
+        value = g.broadcast_to(value, shape=batch + (inner, side))
+        if offset:
+            value = g.pad(value, dim=rank - 1, after=offset)
+    else:
+        # 值在第 col 列，行方向复制；右侧补 |offset| 列零。
+        value = g.reshape(x, shape=batch + (1, inner))
+        value = g.broadcast_to(value, shape=batch + (side, inner))
+        value = g.pad(value, dim=rank, after=-offset)
+    return g.where(mask, value, _scalar(g, 0.0, x.type.dtype))
+
+
+def _unfold_dim(
+    g: Graph, x: Value, dim: int, size: int, step: int, node_name: str
+) -> Value:
+    """``Tensor.unfold``：把目标维转置到最后，逐窗口 slice 后拼回。
+
+    每个窗口是连续切片，拼起来是一条 ``windows * size`` 的连续轴，再
+    reshape 成 ``(windows, size)``、转置回原维位置即可。这样只需要已有的
+    ``slice`` / ``concat`` / ``reshape`` / ``transpose``，不引入新算子。
+    """
+    rank = x.type.rank
+    if rank < 1:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 unfold 输入没有可展开的维"
+        )
+    d = _norm_dim(dim, rank)
+    length = x.type.shape[d]
+    if not isinstance(length, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 unfold 落在符号维 {length!r} 上；窗口数需要静态量"
+        )
+    if size <= 0 or step <= 0:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 unfold size={size} / step={step} 必须为正"
+        )
+    if size > length:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 unfold size={size} 超过第 {d} 维长度 {length}"
+        )
+    windows = (length - size) // step + 1
+    order = [i for i in range(rank) if i != d] + [d]
+    shifted = x if order == list(range(rank)) else g.transpose(x, perm=tuple(order))
+    last = rank - 1
+    parts = [
+        g.slice(shifted, dim=last, start=i * step, stop=i * step + size)
+        for i in range(windows)
+    ]
+    joined = parts[0] if len(parts) == 1 else g.concat(*parts, axis=last)
+    base = tuple(x.type.shape[i] for i in range(rank) if i != d)
+    stacked = g.reshape(joined, shape=base + (windows, size))
+    # torch 的输出把 dim 维替换成窗口数，并把 size 维追加到最后：
+    #   (*shape[:d], windows, *shape[d+1:], size)
+    # stacked 的轴序是 base + (windows, size)，其中 base 的前 d 个轴就是
+    # shape[:d]，后 rank-1-d 个轴是 shape[d+1:]，最后两轴是 windows / size。
+    perm_out = (
+        list(range(d))
+        + [rank - 1]
+        + [i for i in range(d, rank - 1)]
+        + [rank]
+    )
+    if perm_out == list(range(rank + 1)):
+        return stacked
+    return g.transpose(stacked, perm=tuple(perm_out))
+
+
 def _loss_reduction(g: Graph, value: Value, reduction, node, what: str) -> Value:
     """损失函数的 reduction：0=none、1=mean、2=sum（ATen 的枚举）。
 
@@ -3600,6 +3746,350 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         for src, dst in sorted(zip(source, destination), key=lambda pair: pair[1]):
             order.insert(dst, src)
         return g.transpose(x, perm=tuple(order))
+
+    if target == "aten.fliplr.default":
+        x = a(0)
+        if x.type.rank < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 fliplr 需要秩 >= 2，得到 {x.type.rank}"
+            )
+        return g.flip(x, axis=1)
+
+    if target == "aten.flipud.default":
+        x = a(0)
+        if x.type.rank < 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 flipud 需要秩 >= 1"
+            )
+        return g.flip(x, axis=0)
+
+    if target == "aten.rot90.default":
+        x = a(0)
+        rank = x.type.rank
+        turns = int(_aten_arg(args, kwargs, 1, "k", 1)) % 4
+        dims = _aten_arg(args, kwargs, 2, "dims", [0, 1])
+        dims = tuple(int(d) for d in dims)
+        if len(dims) != 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rot90 dims={dims} 必须是两个维"
+            )
+        d1, d2 = _norm_dim(dims[0], rank), _norm_dim(dims[1], rank)
+        if d1 == d2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rot90 两个维相同（{d1}）"
+            )
+        if turns == 0:
+            return x
+        swapped = list(range(rank))
+        swapped[d1], swapped[d2] = swapped[d2], swapped[d1]
+        if turns == 2:
+            return g.flip(g.flip(x, axis=d1), axis=d2)
+        if turns == 1:
+            # 逆时针 90°：先交换两维，再翻转第一个维。
+            return g.flip(g.transpose(x, perm=tuple(swapped)), axis=d1)
+        # turns == 3：先翻转第一个维，再交换两维。
+        return g.transpose(g.flip(x, axis=d1), perm=tuple(swapped))
+
+    if target == "aten.unfold.default":
+        x = a(0)
+        dim = int(_aten_arg(args, kwargs, 1, "dimension", 0))
+        size = int(_aten_arg(args, kwargs, 2, "size", 1))
+        step = int(_aten_arg(args, kwargs, 3, "step", 1))
+        return _unfold_dim(g, x, dim, size, step, node.name)
+
+    if target == "aten.diagonal.default":
+        x = a(0)
+        offset = int(_aten_arg(args, kwargs, 1, "offset", 0))
+        dim1 = int(_aten_arg(args, kwargs, 2, "dim1", 0))
+        dim2 = int(_aten_arg(args, kwargs, 3, "dim2", 1))
+        return _diagonal_view(g, x, offset, dim1, dim2, node.name)
+
+    if target == "aten.diag_embed.default":
+        x = a(0)
+        offset = int(_aten_arg(args, kwargs, 1, "offset", 0))
+        dim1 = int(_aten_arg(args, kwargs, 2, "dim1", -2))
+        dim2 = int(_aten_arg(args, kwargs, 3, "dim2", -1))
+        out_rank = x.type.rank + 1
+        if (_norm_dim(dim1, out_rank), _norm_dim(dim2, out_rank)) != (
+            x.type.rank - 1,
+            x.type.rank,
+        ):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 diag_embed dim1={dim1} / dim2={dim2} "
+                "不在输出最后两维；其余位置需要先转置，暂不支持"
+            )
+        return _diag_embed(g, x, offset, node.name)
+
+    if target == "aten.diag.default":
+        x = a(0)
+        offset = int(_aten_arg(args, kwargs, 1, "diagonal", 0))
+        if x.type.rank == 1:
+            return _diag_embed(g, x, offset, node.name)
+        if x.type.rank == 2:
+            return _diagonal_view(g, x, offset, 0, 1, node.name)
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 diag 只接受 1 维或 2 维输入，得到 {x.type.rank} 维"
+        )
+
+    if target == "aten.trace.default":
+        x = a(0)
+        if x.type.rank != 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 trace 需要 2 维输入，得到 {x.type.rank} 维"
+            )
+        rows, cols = x.type.shape
+        if rows != cols:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 trace 需要方阵，得到 {rows}x{cols}"
+            )
+        diagonal = _diagonal_view(g, x, 0, 0, 1, node.name)
+        return g.reduce_sum(diagonal, axis=(0,), keepdims=False)
+
+    if target == "aten.meshgrid.indexing":
+        items = args[0] if args else None
+        if items is None:
+            items = kwargs.get("tensors")
+        if not isinstance(items, (list, tuple)) or len(items) < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 meshgrid 需要至少两个输入"
+            )
+        indexing = kwargs.get("indexing", "ij")
+        if indexing not in ("ij", "xy"):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 meshgrid indexing={indexing!r} 只支持 ij / xy"
+            )
+        values = [env.get(getattr(item, "name", None)) for item in items]
+        for value in values:
+            if not isinstance(value, Value) or value.type.rank != 1:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 meshgrid 只接受一维张量输入"
+                )
+        sizes = tuple(v.type.shape[0] for v in values)
+        if not all(isinstance(s, int) for s in sizes):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 meshgrid 输入长度 {sizes} 含符号维；"
+                "输出形状需要静态量"
+            )
+        if indexing == "xy":
+            out_shape = (sizes[1], sizes[0]) + sizes[2:]
+        else:
+            out_shape = sizes
+        outs = []
+        for i, value in enumerate(values):
+            position = (1 - i) if (indexing == "xy" and i < 2) else i
+            shape = [1] * len(values)
+            shape[position] = sizes[i]
+            outs.append(
+                g.broadcast_to(g.reshape(value, shape=tuple(shape)), shape=out_shape)
+            )
+        return tuple(outs)
+
+    if target == "aten.take_along_dim.default":
+        x, indices = a(0), a(1)
+        dim = _aten_arg(args, kwargs, 2, "dim", None)
+        if dim is None:
+            total = 1
+            for size in x.type.shape:
+                if not isinstance(size, int):
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 take_along_dim dim=None 落在符号维 "
+                        f"{size!r} 上；展平长度需要静态量"
+                    )
+                total *= size
+            count = 1
+            for size in indices.type.shape:
+                if not isinstance(size, int):
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 take_along_dim 下标落在符号维 "
+                        f"{size!r} 上；展平长度需要静态量"
+                    )
+                count *= size
+            return g.gather(
+                g.reshape(x, shape=(total,)), g.reshape(indices, shape=(count,)), dim=0
+            )
+        d = _norm_dim(int(dim), x.type.rank)
+        if x.type.rank != indices.type.rank:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 take_along_dim 两侧秩不同："
+                f"{x.type.rank} 与 {indices.type.rank}"
+            )
+        # torch 要求 indices 在除 dim 以外的每一维与输入等长；不满足时 eager
+        # 本身就会报错，这里保持一致而不是悄悄裁剪。
+        for axis in range(x.type.rank):
+            if axis == d:
+                continue
+            xs, isz = x.type.shape[axis], indices.type.shape[axis]
+            if xs != isz:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 take_along_dim 在第 {axis} 维上 "
+                    f"indices={isz} 与输入 {xs} 不等长"
+                )
+        return g.gather(x, indices, dim=d)
+
+    if target == "aten.inner.default":
+        left, right = a(0), a(1)
+        if left.type.rank < 1 or right.type.rank < 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 inner 需要两侧都至少 1 维"
+            )
+        inner_size = left.type.shape[-1]
+        if inner_size != right.type.shape[-1]:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 inner 最后一维不等长："
+                f"{inner_size} 与 {right.type.shape[-1]}"
+            )
+        if not isinstance(inner_size, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 inner 最后一维是符号维；reshape 需要静态量"
+            )
+        left_shape = left.type.shape[:-1] + (1,) * (right.type.rank - 1) + (
+            inner_size,
+        )
+        right_shape = (1,) * (left.type.rank - 1) + right.type.shape[:-1] + (
+            inner_size,
+        )
+        product = g.mul(
+            g.reshape(left, shape=left_shape),
+            g.reshape(right, shape=right_shape),
+        )
+        return g.reduce_sum(product, axis=(len(left_shape) - 1,), keepdims=False)
+
+    if target == "aten.vdot.default":
+        left, right = a(0), a(1)
+        sizes = []
+        for value in (left, right):
+            total = 1
+            for size in value.type.shape:
+                if not isinstance(size, int):
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 vdot 落在符号维 {size!r} 上；"
+                        "展平长度需要静态量"
+                    )
+                total *= size
+            sizes.append(total)
+        if sizes[0] != sizes[1]:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 vdot 元素数不同：{sizes[0]} 与 {sizes[1]}"
+            )
+        return g.reduce_sum(
+            g.mul(
+                g.reshape(left, shape=(sizes[0],)),
+                g.reshape(right, shape=(sizes[1],)),
+            ),
+            axis=(0,),
+            keepdims=False,
+        )
+
+    if target == "aten.tensordot.default":
+        left, right = a(0), a(1)
+        dims_left = _aten_arg(args, kwargs, 2, "dims_a", None)
+        dims_right = _aten_arg(args, kwargs, 3, "dims_b", None)
+        if dims_left is None or dims_right is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 tensordot 缺少收缩维列表"
+            )
+        dims_left = list(dims_left)
+        dims_right = list(dims_right)
+        if len(dims_left) != len(dims_right):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 tensordot 两侧收缩维数量不同："
+                f"{dims_left} 与 {dims_right}"
+            )
+        l_dims = [_norm_dim(int(d), left.type.rank) for d in dims_left]
+        r_dims = [_norm_dim(int(d), right.type.rank) for d in dims_right]
+        contraction = 1
+        for l, r in zip(l_dims, r_dims):
+            ls, rs = left.type.shape[l], right.type.shape[r]
+            if ls != rs:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 tensordot 收缩维长度不同：{ls} 与 {rs}"
+                )
+            if not isinstance(ls, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 tensordot 收缩维含符号维 {ls!r}；"
+                    "reshape 需要静态量"
+                )
+            contraction *= ls
+        l_perm = [i for i in range(left.type.rank) if i not in l_dims] + l_dims
+        r_perm = r_dims + [i for i in range(right.type.rank) if i not in r_dims]
+        l_shape = tuple(left.type.shape[i] for i in l_perm)
+        r_shape = tuple(right.type.shape[i] for i in r_perm)
+        outer = l_shape[: len(l_shape) - len(l_dims)]
+        outer_right = r_shape[len(r_dims):]
+        if not all(isinstance(s, int) for s in outer + outer_right):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 tensordot 外层维含符号维；reshape 需要静态量"
+            )
+        l_flat = g.reshape(
+            left if l_perm == list(range(left.type.rank)) else g.transpose(left, perm=tuple(l_perm)),
+            shape=(int(np.prod(outer)) if outer else 1, contraction),
+        )
+        r_flat = g.reshape(
+            right if r_perm == list(range(right.type.rank)) else g.transpose(right, perm=tuple(r_perm)),
+            shape=(contraction, int(np.prod(outer_right)) if outer_right else 1),
+        )
+        product = g.matmul(l_flat, r_flat)
+        return g.reshape(product, shape=outer + outer_right)
+
+    if target == "aten.pdist.default":
+        x = a(0)
+        p = _aten_arg(args, kwargs, 1, "p", 2.0)
+        if x.type.rank != 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 pdist 需要 2 维输入，得到 {x.type.rank} 维"
+            )
+        count, width = x.type.shape
+        if not isinstance(count, int) or not isinstance(width, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 pdist 形状 {(count, width)} 含符号维；"
+                "上三角下标要在构图期算出来"
+            )
+        if count < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 pdist 只有 {count} 行；IR 的常量下标不支持零长度输出"
+            )
+        left = g.reshape(x, shape=(count, 1, width))
+        right = g.reshape(x, shape=(1, count, width))
+        distance = _minkowski_lastdim(
+            g, g.abs(g.sub(left, right)), p, node, "pdist"
+        )
+        flat = g.reshape(distance, shape=(1, count * count))
+        data = [
+            i * count + j for i in range(count) for j in range(i + 1, count)
+        ]
+        picked = g.gather(
+            flat,
+            g.constant(data=data, dtype=i32, shape=(1, len(data))),
+            dim=1,
+        )
+        return g.reshape(picked, shape=(len(data),))
+
+    if target == "aten.renorm.default":
+        x = a(0)
+        p = _aten_arg(args, kwargs, 1, "p", 2)
+        dim = int(_aten_arg(args, kwargs, 2, "dim", 0))
+        maxnorm = float(_aten_arg(args, kwargs, 3, "maxnorm", 1.0))
+        if x.type.rank < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 renorm 需要秩 >= 2，得到 {x.type.rank}"
+            )
+        if maxnorm < 0:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 renorm maxnorm={maxnorm} 不能为负"
+            )
+        d = _norm_dim(dim, x.type.rank)
+        # 语义以 torch 的分解规则为准（aten::renorm 的 norm 沿**除 dim 以外**
+        # 的所有维求，每个沿 dim 的纤维共用一个缩放因子），而不是文档里那句
+        # 容易读反的 "sub-tensor along dim"。只有范数超过 maxnorm 时才收缩。
+        axes = tuple(i for i in range(x.type.rank) if i != d)
+        norm = _vector_norm(g, x, p, axes, True, node)
+        upper = _scalar(g, maxnorm, x.type.dtype)
+        factor = g.where(
+            g.gt(norm, upper),
+            g.div(upper, g.add(norm, _scalar(g, 1e-7, x.type.dtype))),
+            _scalar(g, 1.0, x.type.dtype),
+        )
+        return g.mul(x, factor)
 
     raise UnsupportedOperatorError(
         f"未支持的 aten 算子: {target}（节点 {node.name}）。"
