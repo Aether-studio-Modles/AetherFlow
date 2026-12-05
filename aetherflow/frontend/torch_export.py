@@ -960,6 +960,91 @@ def _var_std(g: Graph, x: Value, axes, correction: float, keepdim: bool) -> Valu
     return g.reshape(var_keep, shape=shape)
 
 
+def _machine_eps(dtype: DType, node_name: str) -> float:
+    """``rms_norm`` 的 eps=None 在 torch 里取该 dtype 的机器 epsilon。"""
+    if dtype is DType.BF16:
+        return 2.0 ** -8
+    table = {DType.F16: np.float16, DType.F32: np.float32, DType.F64: np.float64}
+    np_dtype = table.get(dtype)
+    if np_dtype is None:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 rms_norm 在 {dtype.value} 上没有机器 epsilon"
+        )
+    return float(np.finfo(np_dtype).eps)
+
+
+#: 有限最大值。``isinf`` 用 ``abs(x) > max_finite`` 判定：常量里写 ``+inf``
+#: 会让 IR 的 JSON 序列化出现非标准字面量，跨语言读入不可靠。
+_MAX_FINITE = {
+    DType.F16: 65504.0,
+    DType.BF16: 3.3895313892515355e38,
+    DType.F32: 3.4028234663852886e38,
+    DType.F64: 1.7976931348623157e308,
+}
+
+
+def _vector_norm(
+    g: Graph, x: Value, p: Any, axes: tuple, keepdim: bool, node: Any
+) -> Value:
+    """``linalg_vector_norm`` 的降级：只展开 1 / 2 / inf 三种常用范数。
+
+    其他 p 需要 ``|x|^p`` 的泛化幂，而 IR 的 ``pow`` 只在前端按整数指数展开；
+    与其在这里用 ``exp(p·log|x|)`` 近似（-0 与 0 附近会偏），不如显式拒绝。
+    """
+    if p is None:
+        p = 2
+    if isinstance(p, str):
+        if p != "fro":
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 vector_norm ord={p!r} 暂不支持"
+            )
+        p = 2
+    if not isinstance(p, (int, float)):
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 vector_norm ord={p!r} 不是数值"
+        )
+    if p == 2:
+        squared = g.mul(x, x)
+        return g.sqrt(g.reduce_sum(squared, axis=axes, keepdims=keepdim))
+    if p == 1:
+        return g.reduce_sum(g.abs(x), axis=axes, keepdims=keepdim)
+    if p == float("inf"):
+        return g.reduce_max(g.abs(x), axis=axes, keepdims=keepdim)
+    raise UnsupportedOperatorError(
+        f"节点 {node.name} 的 vector_norm ord={p} 暂不支持；"
+        "当前只展开 1 / 2 / inf（含 'fro'）"
+    )
+
+
+def _logaddexp(g: Graph, a0: Value, a1: Value) -> Value:
+    """``max + log1p(exp(-|a-b|))``。
+
+    两个输入相等（含同为 ±inf）时 |a-b| 是 NaN，先按相等折成 0：
+    ``logaddexp(inf, inf)`` 应得 inf 而不是 NaN。
+    """
+    dtype = a0.type.dtype
+    diff = g.abs(g.sub(a0, a1))
+    zero = _scalar(g, 0.0, dtype)
+    safe_diff = g.where(g.eq(a0, a1), zero, diff)
+    bigger = g.where(g.gt(a0, a1), a0, a1)
+    return g.add(bigger, g.log1p(g.exp(g.neg(safe_diff))))
+
+
+def _hypot(g: Graph, a0: Value, a1: Value) -> Value:
+    """稳定形式 ``m·sqrt(1 + (n/m)²)``，m 为较大绝对值。
+
+    直接 ``sqrt(a²+b²)`` 在 1e20 这类可表示输入上会先让平方溢出成 inf；
+    这里先提出 m，比值不超过 1。m = n 时比值取 1（覆盖 0/0 与 inf/inf）。
+    """
+    one = _scalar(g, 1.0, a0.type.dtype)
+    abs0, abs1 = g.abs(a0), g.abs(a1)
+    first_bigger = g.gt(abs0, abs1)
+    m = g.where(first_bigger, abs0, abs1)
+    n = g.where(first_bigger, abs1, abs0)
+    ratio = g.where(g.eq(n, m), one, g.div(n, m))
+    return g.mul(m, g.sqrt(g.add(one, g.mul(ratio, ratio))))
+
+
 def _static_broadcast_shape(shapes, node_name: str) -> tuple:
     """把多个静态形状按 numpy 规则合并成一个广播形状。
 
@@ -1457,6 +1542,80 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         x = a(0)
         return _pow_scalar(g, x, _aten_arg(args, kwargs, 1, "exponent", None), node)
 
+    if target in ("aten.lerp.Scalar", "aten.lerp.Tensor"):
+        start, end = a(0), a(1)
+        raw_weight = args[2] if len(args) > 2 else kwargs.get("weight")
+        if isinstance(raw_weight, (int, float)):
+            weight = _scalar(g, float(raw_weight), start.type.dtype)
+        elif raw_weight is None:
+            raise UnsupportedOperatorError(f"节点 {node.name} 的 lerp 缺少 weight")
+        else:
+            weight = t(2, "weight")
+        return g.add(start, g.mul(weight, g.sub(end, start)))
+
+    if target in ("aten.addcmul.default", "aten.addcmul.Scalar"):
+        self_v, t1, t2 = a(0), a(1), a(2)
+        raw_value = _aten_arg(args, kwargs, 3, "value", 1.0)
+        if isinstance(raw_value, (int, float)):
+            scale = _scalar(g, float(raw_value), self_v.type.dtype)
+        else:
+            scale = t(3, "value")
+        return g.add(self_v, g.mul(scale, g.mul(t1, t2)))
+
+    if target == "aten.logaddexp.default":
+        return _logaddexp(g, a(0), a(1))
+
+    if target == "aten.hypot.default":
+        return _hypot(g, a(0), a(1))
+
+    if target == "aten.trunc.default":
+        x = a(0)
+        zero = _scalar(g, 0.0, x.type.dtype)
+        return g.where(g.ge(x, zero), g.floor(x), g.ceil(x))
+
+    if target == "aten.exp2.default":
+        x = a(0)
+        ln2 = _scalar(g, math.log(2.0), x.type.dtype)
+        return g.exp(g.mul(x, ln2))
+
+    if target == "aten.floor_divide.default":
+        x, y = a(0), a(1)
+        return g.floor(g.div(x, y))
+
+    if target in ("aten.remainder.Tensor", "aten.remainder.Scalar"):
+        x = a(0)
+        raw = args[1] if len(args) > 1 else kwargs.get("other")
+        if isinstance(raw, (int, float)):
+            y = _scalar(g, float(raw), x.type.dtype)
+        else:
+            y = t(1, "other")
+        return g.sub(x, g.mul(g.floor(g.div(x, y)), y))
+
+    if target == "aten.sinc.default":
+        x = a(0)
+        pi = _scalar(g, math.pi, x.type.dtype)
+        z = g.mul(x, pi)
+        return g.where(
+            g.eq(x, _scalar(g, 0.0, x.type.dtype)),
+            _scalar(g, 1.0, x.type.dtype),
+            g.div(g.sin(z), z),
+        )
+
+    if target in ("aten.isnan.default", "aten.isinf.default", "aten.isfinite.default"):
+        x = a(0)
+        nan = g.ne(x, x)
+        max_finite = _MAX_FINITE.get(x.type.dtype)
+        if max_finite is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 在 {x.type.dtype.value} 上没有有限最大值定义"
+            )
+        inf = g.gt(g.abs(x), _scalar(g, max_finite, x.type.dtype))
+        if target == "aten.isnan.default":
+            return nan
+        if target == "aten.isinf.default":
+            return inf
+        return g.logical_not(g.logical_or(nan, inf))
+
     if target == "aten.hardtanh.default":
         lo = n(1) if len(args) > 1 else -1.0
         hi = n(2) if len(args) > 2 else 1.0
@@ -1470,6 +1629,26 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
     # ------------------------------------------------------------------
     # 归约
     # ------------------------------------------------------------------
+    if target == "aten.linalg_vector_norm.default":
+        _reject_unknown_kwargs(node, kwargs, {"ord", "dim", "keepdim", "dtype"})
+        x = a(0)
+        dtype_arg = _aten_arg(args, kwargs, 4, "dtype", None)
+        if dtype_arg is not None:
+            x = g.cast(x, dtype=_to_dtype(dtype_arg))
+        p = _aten_arg(args, kwargs, 1, "ord", 2)
+        dim = _aten_arg(args, kwargs, 2, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 3, "keepdim", False))
+        if dim is None:
+            axes = tuple(range(x.type.rank))
+        else:
+            dims = dim if isinstance(dim, (list, tuple)) else (dim,)
+            axes = tuple(_norm_dim(int(d), x.type.rank) for d in dims)
+        if not axes:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 vector_norm 归约轴为空"
+            )
+        return _vector_norm(g, x, p, axes, keepdim, node)
+
     if target == "aten.mean.default":
         x = a(0)
         _reject_unknown_kwargs(node, kwargs, {"dtype"})
@@ -2235,6 +2414,38 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 f"暂只支持最后一维的 layer_norm，收到 normalized_shape={normalized_shape}"
             )
         return g.layernorm(x, weight, bias, axes=(-1,), eps=eps)
+
+    if target == "aten.rms_norm.default":
+        _reject_unknown_kwargs(node, kwargs, {"normalized_shape", "weight", "eps"})
+        x = a(0)
+        shape_arg = _aten_arg(args, kwargs, 1, "normalized_shape", None)
+        if shape_arg is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rms_norm 缺少 normalized_shape"
+            )
+        normalized = tuple(int(d) for d in shape_arg)
+        if not normalized or len(normalized) > x.type.rank:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rms_norm normalized_shape={normalized} "
+                f"与输入秩 {x.type.rank} 不匹配"
+            )
+        axes = tuple(range(x.type.rank - len(normalized), x.type.rank))
+        tail = tuple(x.type.shape[axis] for axis in axes)
+        if tail != normalized:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rms_norm normalized_shape={normalized} "
+                f"不是输入尾部维 {tail}（符号维请先固定）"
+            )
+        weight = t(2, "weight")
+        if weight is None:
+            weight = _scalar(g, 1.0, x.type.dtype)
+        eps_arg = _aten_arg(args, kwargs, 3, "eps", None)
+        eps = (
+            _machine_eps(x.type.dtype, node.name)
+            if eps_arg is None
+            else float(eps_arg)
+        )
+        return g.rmsnorm(x, weight, axes=axes, eps=eps)
 
     if target in ("aten.softmax.int", "aten._softmax.default"):
         dim = int(n(1))

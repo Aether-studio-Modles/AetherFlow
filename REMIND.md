@@ -4038,3 +4038,48 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
   `test_std_correction_nonpositive_is_rejected`。
 - 前端 106 tests 通过（skip 2）。
 - 全量回归 `4086 tests / OK / 499 skipped`，ruff 通过。
+
+### 5.61 前端补齐范数、归一化与逐元素降解（2026-12-05）
+
+**缺口探测**（临时脚本 `_probe_gap.py`，用后已删）实测 torch 2.13 的导出目标，
+按"纯前端可降解"筛选后补齐 13 个 aten 目标：
+
+- `aten.rms_norm.default` → IR `rmsnorm`（IR 早已有算子，此前前端没接）。
+  `eps=None` 时 torch 用该 dtype 的机器 epsilon（f16 2⁻¹⁰、bf16 2⁻⁸、
+  f32 2⁻²³、f64 2⁻⁵²），不能用 IR 默认的 1e-6 顶替；`weight=None` 时给
+  标量 1，避免为整块权重造常量。
+- `aten.linalg_vector_norm.default`：只展开 ord ∈ {1, 2, inf}（含 `'fro'`），
+  其他 p 需要泛化幂而 IR 没有，显式拒绝；`dim=None` 是全归约，`dtype`
+  参数先 cast。`F.normalize` / `torch.norm` 经它一并打通。
+- `aten.logaddexp.default`：`max + log1p(exp(-|a-b|))`；两个输入相等
+  （含同为 ±inf）时 |a-b| 是 NaN，先按相等折成 0，否则
+  `logaddexp(inf, inf)` 会得到 NaN。
+- `aten.hypot.default`：稳定式 `m·sqrt(1+(n/m)²)`（m 为较大绝对值），
+  直接平方在 1e20 上会先溢出；`n == m` 时比值取 1，同时覆盖 0/0 与 inf/inf。
+- `aten.lerp.Scalar/Tensor`：`start + w·(end-start)`。
+- `aten.addcmul.default/Scalar`：`self + value·t1·t2`。
+- `aten.trunc.default`：`where(x>=0, floor, ceil)`，-0.5 → -0.0 与 torch 一致。
+- `aten.exp2.default`：`exp(x·ln2)`。
+- `aten.floor_divide.default`：`floor(a/b)`。
+- `aten.remainder.Tensor/Scalar`：`a - floor(a/b)·b`。
+- `aten.sinc.default`：`where(x==0, 1, sin(πx)/(πx))`。
+- `aten.isnan/isinf/isfinite`：`isnan = ne(x,x)`；`isinf` 用
+  `abs(x) > 最大有限值`（避免在常量里写 +inf，IR 的 JSON 序列化会出现
+  非标准字面量）；`isfinite = not(isnan or isinf)`。
+- `aten.broadcast_tensors.default`（见 5.60）。
+
+**明确不补**（形状依赖数据，静态 IR 无法表达）：`masked_select`、
+`nonzero`、`argwhere`、`unique`；`one_hot` / `index_select` 留待有需求时
+再评估。
+
+**测试调整**：原 `test_trunc_is_rejected` 的前提已不成立，删除（trunc 由新的
+逐元素降解子例覆盖）；`test_unsupported_op_is_rejected` 改用仍未支持的
+`torch.erfinv` 继续守住"未知算子必须显式拒绝"这条线。
+
+**验证**：
+- 新增 `test_vector_norm_matches_torch`（5 组 ord/dim/keepdim）、
+  `test_normalize_matches_torch`、`test_rms_norm_matches_torch`（带/不带
+  weight）、`test_elementwise_decompositions_match_torch`（10 个算子）、
+  `test_logaddexp_handles_infinities`、`test_hypot_avoids_intermediate_overflow`、
+  `test_nan_inf_predicates_match_torch`。
+- 全量回归 `4092 tests / OK / 499 skipped`，ruff 通过。

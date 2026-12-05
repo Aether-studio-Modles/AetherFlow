@@ -133,9 +133,8 @@ class TestTorchExport(unittest.TestCase):
 
         class M(nn.Module):
             def forward(self, x):
-                # trunc 不在映射表里（floor/ceil/round/sign 已接上），必须显式
-                # 拒绝而不是猜一个近邻语义。
-                return torch.trunc(x)
+                # erfinv 不在映射表里，必须显式拒绝而不是猜一个近邻语义。
+                return torch.erfinv(x)
 
         ep = torch.export.export(M().eval(), (torch.randn(4),))
         with self.assertRaises(UnsupportedOperatorError):
@@ -678,16 +677,6 @@ class TestTorchExport(unittest.TestCase):
                     return fn(t)
 
             self._roundtrip(M().eval(), x.clone(), atol=0.0)
-
-    def test_trunc_is_rejected(self):
-        from aetherflow.frontend import UnsupportedOperatorError
-
-        class M(nn.Module):
-            def forward(self, x):
-                return torch.trunc(x)
-
-        with self.assertRaises(UnsupportedOperatorError):
-            self.import_exported(torch.export.export(M().eval(), (torch.randn(3),)))
 
     def test_reductions(self):
         cases = {
@@ -1644,6 +1633,147 @@ class TestTorchExport(unittest.TestCase):
         ep = torch.export.export(M().eval(), (torch.randn(2, 5),))
         with self.assertRaisesRegex(UnsupportedOperatorError, "correction"):
             self.import_exported(ep)
+
+    # ------------------------------------------------------------------
+    # 范数与归一化
+    # ------------------------------------------------------------------
+
+    def test_vector_norm_matches_torch(self):
+        """1 / 2 / inf 三种 ord 与 dim / keepdim 组合，含全归约。"""
+
+        x = torch.randn(3, 4, 5)
+        cases = (
+            (2, 1, False),
+            (2, (1, 2), True),
+            (1, 2, False),
+            (float("inf"), 1, True),
+            (2, None, False),
+        )
+        for p, dim, keepdim in cases:
+            with self.subTest(p=p, dim=dim, keepdim=keepdim):
+
+                class M(nn.Module):
+                    def forward(self, v):
+                        return torch.linalg.vector_norm(v, p, dim=dim, keepdim=keepdim)
+
+                _, expected, got = self._import_and_run(M().eval(), (x,))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_normalize_matches_torch(self):
+        """``F.normalize`` 会导出 vector_norm + clamp_min + expand_as + div。"""
+
+        x = torch.randn(4, 6)
+
+        class M(nn.Module):
+            def forward(self, v):
+                return F.normalize(v, dim=1)
+
+        _, expected, got = self._import_and_run(M().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_rms_norm_matches_torch(self):
+        """无 weight 时补标量 1；eps=None 按 dtype 的机器 epsilon 对齐 torch。"""
+
+        x = torch.randn(3, 4)
+
+        class NoWeight(nn.Module):
+            def forward(self, v):
+                return F.rms_norm(v, (4,))
+
+        _, expected, got = self._import_and_run(NoWeight().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+        class WithWeight(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.randn(4))
+
+            def forward(self, v):
+                return F.rms_norm(v, (4,), self.w, 1e-5)
+
+        imported, expected, got = self._import_and_run(WithWeight().eval(), (x,))
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+        self.assertIn("rmsnorm", [n.op.name for n in imported.graph.nodes])
+
+    # ------------------------------------------------------------------
+    # 逐元素降解
+    # ------------------------------------------------------------------
+
+    def test_elementwise_decompositions_match_torch(self):
+        x = torch.randn(3, 4)
+        y = torch.randn(3, 4) + 2.0  # 除数避开 0
+        w = torch.rand(3, 4)
+
+        cases = {
+            "logaddexp": (torch.logaddexp, (x, y)),
+            "hypot": (torch.hypot, (x, y)),
+            "lerp_scalar": (lambda a, b: torch.lerp(a, b, 0.3), (x, y)),
+            "lerp_tensor": (lambda a, b, c: torch.lerp(a, b, c), (x, y, w)),
+            "addcmul": (lambda a, b: torch.addcmul(a, b, b, value=0.5), (x, y)),
+            "trunc": (torch.trunc, (x,)),
+            "exp2": (torch.exp2, (x,)),
+            "floor_divide": (torch.floor_divide, (x, y)),
+            "remainder": (torch.remainder, (x, y)),
+            "sinc": (torch.sinc, (x,)),
+        }
+        for name, (fn, example) in cases.items():
+            with self.subTest(name=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), example)
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_logaddexp_handles_infinities(self):
+        """两个输入同为 ±inf 时 |a-b| 是 NaN，降解式要显式折叠成 0。"""
+
+        cases = (
+            (float("inf"), float("inf")),
+            (float("-inf"), float("-inf")),
+            (float("inf"), 0.0),
+            (float("-inf"), 0.0),
+        )
+        for a_val, b_val in cases:
+            with self.subTest(a=a_val, b=b_val):
+                a = torch.tensor([a_val], dtype=torch.float32)
+                b = torch.tensor([b_val], dtype=torch.float32)
+
+                class M(nn.Module):
+                    def forward(self, u, v):
+                        return torch.logaddexp(u, v)
+
+                _, expected, got = self._import_and_run(M().eval(), (a, b))
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_hypot_avoids_intermediate_overflow(self):
+        """1e20 的平方会溢出 f32，稳定式必须先提公因子。"""
+
+        x = torch.tensor([1e20], dtype=torch.float32)
+        y = torch.tensor([1e20], dtype=torch.float32)
+
+        class M(nn.Module):
+            def forward(self, u, v):
+                return torch.hypot(u, v)
+
+        _, expected, got = self._import_and_run(M().eval(), (x, y))
+        np.testing.assert_allclose(got, expected, rtol=1e-5)
+        self.assertTrue(np.isfinite(got).all())
+
+    def test_nan_inf_predicates_match_torch(self):
+        x = torch.tensor(
+            [[1.0, float("nan")], [float("inf"), float("-inf")]], dtype=torch.float32
+        )
+        for fn in (torch.isnan, torch.isinf, torch.isfinite):
+            with self.subTest(fn=fn.__name__):
+
+                class M(nn.Module):
+                    def forward(self, v):
+                        return fn(v)
+
+                _, expected, got = self._import_and_run(M().eval(), (x,))
+                np.testing.assert_array_equal(got, expected)
 
 
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
