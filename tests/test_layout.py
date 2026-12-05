@@ -14,7 +14,7 @@ import unittest
 
 import numpy as np
 
-from aetherflow import Graph, ReferenceBackend, backward, f32
+from aetherflow import Graph, ReferenceBackend, backward, f16, f32
 from aetherflow.backends.base import (
     DEFAULT_SUPPORTED_LAYOUTS,
     supported_layouts_of,
@@ -407,6 +407,49 @@ class TestHipNativeNHWC(unittest.TestCase):
             {"x": np.transpose(feed["x"], (0, 2, 3, 1)), "w": feed["w"]},
         )["y"]
         np.testing.assert_array_equal(np.transpose(got, (0, 3, 1, 2)), want)
+
+    def test_nhwc_conv_im2col_matches_nchw(self):
+        """强制 im2col：NHWC 的逐 batch GEMM 与 NCHW 批量 GEMM 数值一致。"""
+        data = _RNG.standard_normal((2, 3, 8, 8)).astype(np.float32)
+        weight = _RNG.standard_normal((4, 3, 3, 3)).astype(np.float32)
+        nchw, _, _ = _conv_graph(activation=False)
+        nhwc, _, _ = _conv_graph(layout="nhwc", activation=False)
+        backend = HipBackend(conv_impl="im2col")
+        want = backend.execute(nchw, {"x": data, "w": weight})["y"]
+        got = backend.execute(
+            nhwc, {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight}
+        )["y"]
+        self.assertEqual(got.shape, (2, 8, 8, 4))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
+        )
+
+    def test_nhwc_conv_float16_falls_back_to_im2col(self):
+        """f16 没有 NHWC 分块核，auto 回退 im2col，与 NCHW f16 结果一致。"""
+        data = _RNG.standard_normal((2, 3, 8, 8)).astype(np.float16)
+        weight = _RNG.standard_normal((4, 3, 3, 3)).astype(np.float16)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (2, 8, 8, 3) if layout == "nhwc" else (2, 3, 8, 8)
+            x = g.input("x", f16[shape])
+            w = g.input("w", f16[4, 3, 3, 3])
+            attrs = {"stride": 1, "padding": 1}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, **attrs), "y")
+            return g
+
+        backend = HipBackend()
+        want = backend.execute(build(), {"x": data, "w": weight})["y"]
+        got = backend.execute(
+            build("nhwc"), {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight}
+        )["y"]
+        self.assertEqual(got.dtype, np.float16)
+        self.assertEqual(got.shape, (2, 8, 8, 4))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=2e-2, atol=2e-2
+        )
 
     def test_nhwc_maxpool_matches_nchw(self):
         g_nchw = Graph()

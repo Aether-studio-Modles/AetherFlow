@@ -6,7 +6,8 @@
 1. 内核描述换的是**寻址**而不是数学——同名内核只把通道偏移从
    ``* H * W`` 换成"相邻"；
 2. 签名按布局分开，NCHW 的旧签名不带 ``layout`` 字段，库里既有记录不失效；
-3. 不支持实现（im2col / 隐式 / Winograd / 分组 / f16）在入口显式失败。
+3. 不支持实现（隐式 / Winograd / 分组）与 f32 分块核之外的 f16 请求在入口
+   显式失败；im2col 是 NHWC 的合法回退路径。
 """
 
 import unittest
@@ -16,7 +17,7 @@ import numpy as np
 from aetherflow.backends.base import BackendCapabilityError
 from aetherflow.backends.cuda import codegen
 from aetherflow.backends.device_backend import DeviceBackend
-from aetherflow.lower.kernels.conv import conv2d_tiled
+from aetherflow.lower.kernels.conv import conv2d_tiled, im2col
 from aetherflow.lower.kernels.pool import avgpool2d, maxpool2d
 from aetherflow.tuning.signature import conv2d_signature
 
@@ -31,13 +32,15 @@ class TestKernelDescriptions(unittest.TestCase):
     def test_names_carry_layout_suffix(self):
         self.assertEqual(conv2d_tiled().name, "conv2d_tiled")
         self.assertEqual(conv2d_tiled(layout="nhwc").name, "conv2d_tiled_nhwc")
+        self.assertEqual(im2col().name, "im2col")
+        self.assertEqual(im2col(layout="nhwc").name, "im2col_nhwc")
         self.assertEqual(maxpool2d().name, "maxpool2d")
         self.assertEqual(maxpool2d(layout="nhwc").name, "maxpool2d_nhwc")
         self.assertEqual(avgpool2d().name, "avgpool2d")
         self.assertEqual(avgpool2d(layout="nhwc").name, "avgpool2d_nhwc")
 
     def test_unknown_layout_is_refused(self):
-        for factory in (conv2d_tiled, maxpool2d, avgpool2d):
+        for factory in (conv2d_tiled, im2col, maxpool2d, avgpool2d):
             with self.assertRaises(ValueError):
                 factory(layout="chw")
 
@@ -53,6 +56,22 @@ class TestKernelDescriptions(unittest.TestCase):
         nhwc = _src(conv2d_tiled(layout="nhwc"))
         self.assertIn("((long long)n * O + oc) * HO * WO", nchw)
         self.assertIn("((long long)n * HO + ho) * WO * O + wo * O + oc", nhwc)
+
+    def test_im2col_nhwc_makes_channel_contiguous(self):
+        """列矩阵采样：NCHW 通道隔 ``H*W``，NHWC 通道相邻。"""
+        nchw = _src(im2col())
+        nhwc = _src(im2col(layout="nhwc"))
+        self.assertIn(
+            "((long long)n * C + c) * H * W + (long long)ih * W + iw", nchw
+        )
+        self.assertIn("(((long long)n * H + ih) * W + iw) * C + c", nhwc)
+
+    def test_im2col_nhwc_puts_k_inner(self):
+        """列矩阵分解：NHWC 的 K（``c*KH*KW+…``）在最内层，供二维 GEMM 直接取行。"""
+        nchw = _src(im2col())
+        nhwc = _src(im2col(layout="nhwc"))
+        self.assertIn("int wo = (int)(idx % WO);", nchw)
+        self.assertIn("int k = (int)(idx % per_n);", nhwc)
 
     def test_pool_base_and_tap_follow_nhwc(self):
         nchw = _src(maxpool2d())
@@ -107,7 +126,7 @@ class TestEntryRefusals(unittest.TestCase):
         x = np.zeros((1, 8, 8, 3), np.float32)
         weight = np.zeros((4, 3, 3, 3), np.float32)
         with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="im2col"), x, weight)
+            self._call(_bare(conv_impl="implicit"), x, weight)
         self.assertIn("NHWC", str(ctx.exception))
         self.assertIn("nchw", str(ctx.exception))
 
@@ -118,12 +137,31 @@ class TestEntryRefusals(unittest.TestCase):
             self._call(_bare(), x, weight, groups=2)
         self.assertIn("groups=1", str(ctx.exception))
 
-    def test_float16_is_refused(self):
+    def test_float16_with_tiled_is_refused(self):
+        """f16 只能走 im2col；显式要分块核时明确失败。"""
         x = np.zeros((1, 8, 8, 3), np.float16)
         weight = np.zeros((4, 3, 3, 3), np.float16)
         with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(), x, weight)
+            self._call(_bare(conv_impl="tiled"), x, weight)
         self.assertIn("float32", str(ctx.exception))
+
+    def test_float16_auto_falls_back_to_im2col(self):
+        """f16 + auto 不再被拒，而是分派到 im2col。"""
+        backend = _bare(conv_impl="auto")
+        seen = {}
+
+        def fake_im2col(x, weight, **dims):
+            seen["dtype"] = x.dtype
+            seen["k"] = dims["k"]
+            return np.zeros((dims["n"], dims["ho"], dims["wo"], dims["o"]), np.float16)
+
+        backend._conv2d_im2col_nhwc = fake_im2col
+        x = np.zeros((1, 8, 8, 3), np.float16)
+        weight = np.zeros((4, 3, 3, 3), np.float16)
+        out = backend._conv2d_nhwc(x, weight, None, {})
+        self.assertEqual(seen["dtype"], np.float16)
+        self.assertEqual(seen["k"], 27)
+        self.assertEqual(out.shape, (1, 6, 6, 4))
 
     def test_channel_mismatch_is_refused(self):
         x = np.zeros((1, 8, 8, 3), np.float32)

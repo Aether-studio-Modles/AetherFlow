@@ -2910,9 +2910,13 @@ def interpolate_bilinear_backward_source(align_corners: bool = False) -> Kernel:
     return interpolate_bilinear_backward(align_corners=align_corners)
 
 
-def im2col_source() -> Kernel:
-    """卷积展开的 L2 描述（生产路径）。"""
-    return im2col()
+def im2col_source(layout: str = "nchw") -> Kernel:
+    """卷积展开的 L2 描述（生产路径）。
+
+    ``layout="nhwc"``（5.335）把列矩阵排成 ``(N, HO*WO, K)``，K 在最内层，
+    以便逐 batch 直接做 ``(HO*WO, K) @ (K, O)`` 的二维 GEMM。
+    """
+    return im2col(layout=layout)
 
 
 def im2col_template() -> str:

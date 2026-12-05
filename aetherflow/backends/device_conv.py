@@ -219,17 +219,25 @@ class _ConvMixin:
         return out
 
     def _conv2d_nhwc(self, x, weight, bias, attrs):
-        """NHWC conv2d（5.334）：只走分块直算，输入 ``(N,H,W,C)``。
+        """NHWC conv2d（5.334 / 5.335）：输入 ``(N,H,W,C)``。
 
         NHWC 的收益来自"同一像素的通道连续"：分块核的内层沿输入通道走，
         NCHW 下每步跳 ``H*W`` 个元素，NHWC 下是相邻地址。所以这里不需要新
         算法，只需换寻址——内核描述在 ``lower/kernels/conv.py`` 里由
-        ``conv2d_tiled(layout="nhwc")`` 生成，累加顺序与 NCHW 版逐字相同。
+        ``conv2d_tiled(layout="nhwc")`` / ``im2col(layout="nhwc")`` 生成；
+        分块路径的累加顺序与 NCHW 版逐字相同。
+
+        两条实现路径：
+
+        - ``tiled``：K 不大、输出够大时的默认选择，判据复用 NCHW 版的
+          ``_use_tiled_conv``（含 shared 预算检查）；
+        - ``im2col``：f16、K 超过 ``CONV_TILED_MAX_K`` 或输出太小时的回退，
+          逐 batch 做 ``(HO*WO, K) @ (K, O)`` 的 GEMM，f16 走 GemmEx，
+          内部仍是 f32 累加。
 
         覆盖面刻意收窄：分组卷积（shared staging 假设"每个输出通道看全部
-        输入通道"）、混合精度（累加器是 float）以及 im2col / 隐式 / Winograd
-        / cuDNN 都没有 NHWC 内核，显式指定时明确失败，不静默换布局或换实现。
-        ``auto`` 在这里等价于 ``tiled``。
+        输入通道"）、隐式 GEMM、Winograd 与 cuDNN 都没有 NHWC 内核，显式
+        指定时明确失败，不静默换布局或换实现。
         """
         cp = self.cp
         if x.ndim != 4 or weight.ndim != 4:
@@ -242,17 +250,14 @@ class _ConvMixin:
                 f"conv2d 的 NHWC 内核只支持 groups=1，收到 groups={groups}；"
                 "分组卷积请用 layout='nchw'"
             )
-        if self.conv_impl not in ("auto", "tiled"):
+        if self.conv_impl not in ("auto", "tiled", "im2col"):
             raise BackendCapabilityError(
-                "conv2d 的 NHWC 内核只有分块直算（conv_impl='tiled' 或 'auto'），"
+                "conv2d 的 NHWC 内核只有分块直算与 im2col"
+                "（conv_impl='tiled' / 'im2col' / 'auto'），"
                 f"收到 conv_impl={self.conv_impl!r}；请改用 layout='nchw'"
             )
         x = self._contig(x)
         weight = self._contig(weight)
-        if x.dtype != cp.float32:
-            raise BackendCapabilityError(
-                f"conv2d 的 NHWC 内核只支持 float32，收到 {x.dtype}；请改用 layout='nchw'"
-            )
         n, h, w, c = (int(v) for v in x.shape)
         o, cw, kh, kw = (int(v) for v in weight.shape)
         if cw != c:
@@ -273,10 +278,7 @@ class _ConvMixin:
             raise BackendCapabilityError(f"conv2d 的 bias 必须是 ({o},)，收到 {bias.shape}")
         if n * o * ho * wo == 0:
             return cp.empty((n, ho, wo, o), dtype=x.dtype)
-        return self._conv2d_tiled(
-            x,
-            weight,
-            bias,
+        dims = dict(
             n=n,
             c=c,
             h=h,
@@ -293,8 +295,22 @@ class _ConvMixin:
             dh=dh,
             dw=dw,
             k=c * kh * kw,
-            layout="nhwc",
         )
+        if x.dtype == cp.float16:
+            # 分块核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
+            if self.conv_impl == "tiled":
+                raise BackendCapabilityError(
+                    "conv2d 的 NHWC 分块核只支持 float32；"
+                    "f16 请用 conv_impl='auto' 或 'im2col'"
+                )
+            out = self._conv2d_im2col_nhwc(x, weight, **dims)
+        elif self._use_tiled_conv(**dims):
+            return self._conv2d_tiled(x, weight, bias, layout="nhwc", **dims)
+        else:
+            out = self._conv2d_im2col_nhwc(x, weight, **dims)
+        if bias is not None:
+            out = self._binary("add", [out, bias.reshape(1, 1, 1, o)])
+        return out
 
     def _use_tiled_conv(self, *, n, o, k, kh, kw, ho, wo, **_ignored) -> bool:
         """是否走分块核。
@@ -968,3 +984,62 @@ class _ConvMixin:
         else:
             blas.sgemm_batched(weight.reshape(o, k), cols, out, n, 0, k * ho * wo, o * ho * wo)
         return out.reshape((n, o, ho, wo))
+
+    def _conv2d_im2col_nhwc(
+        self, x, weight, *, n, c, h, w, o, kh, kw, ho, wo, sh, sw, ph, pw, dh, dw, k
+    ):
+        """NHWC 版 im2col + 逐 batch 的二维 GEMM（5.335）。
+
+        列矩阵按 ``(N, HO*WO, K)`` 分段：每个 batch 是一块 ``(HO*WO, K)``
+        行主序矩阵，直接作为 GEMM 的 ``A``；权重 ``(O, K)`` 取转置作 ``B``，
+        输出 ``(HO*WO, O)`` 就是该 batch 的 NHWC 结果块，不需要额外转置或
+        col2im。
+
+        逐 batch 调 GEMM 而不是批量 GEMM：批量接口这里只绑了
+        ``trans_b=False``，而 NHWC 需要的正是权重转置；batch 数通常很小，
+        多几次下发可以忽略。f16 由 ``gemm_transposed`` 走 GemmEx，内部仍按
+        f32 累加。
+        """
+        cp = self.cp
+        cols = cp.empty((n, ho * wo, k), dtype=x.dtype)
+        out = cp.empty((n, ho * wo, o), dtype=x.dtype)
+        total = int(cols.size)
+        kernel = self._kernel(
+            ("im2col_nhwc", self._kind(x)),
+            lambda: self.codegen.render(self.codegen.im2col_source("nhwc"), x.dtype),
+            "im2col_nhwc",
+        )
+        block, grid = self._grid("conv2d", total)
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                cols,
+                np.int32(c),
+                np.int32(h),
+                np.int32(w),
+                np.int32(kh),
+                np.int32(kw),
+                np.int32(ho),
+                np.int32(wo),
+                np.int32(sh),
+                np.int32(sw),
+                np.int32(ph),
+                np.int32(pw),
+                np.int32(dh),
+                np.int32(dw),
+                np.int64(total),
+            ),
+        )
+
+        blas = self._cublas()
+        blas.set_stream(self.current_stream_ptr())
+        w2 = weight.reshape(o, k)
+        for b in range(n):
+            # HIP / CuPy 都不支持会降秩的整数下标，用长度 1 的切片再 reshape
+            # 成二维视图；两者共享同一块连续内存，reshape 不拷贝。
+            a_b = cols[b : b + 1].reshape(ho * wo, k)
+            c_b = out[b : b + 1].reshape(ho * wo, o)
+            blas.gemm_transposed(a_b, w2, c_b, trans_b=True)
+        return out.reshape((n, ho, wo, o))

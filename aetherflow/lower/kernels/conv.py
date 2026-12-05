@@ -459,35 +459,88 @@ def _plane_prefix(*, taint: bool) -> tuple:
     return (Paren(head),) if taint else (head,)
 
 
-def im2col() -> Kernel:
+def im2col(*, layout: str = "nchw") -> Kernel:
     """卷积展开：``NCHW`` -> ``(N, C*KH*KW, HO*WO)`` 的列矩阵。
 
     列矩阵按 batch 分段（不合并成一个大矩阵），于是 GEMM 的输出已经是
     ``(N, O, HO*WO)``，既不需要 col2im 也不需要额外转置。
 
+    ``layout="nhwc"``（5.335）把列矩阵排成 ``(N, HO*WO, C*KH*KW)``：
+    每个 batch 是一块 ``(HO*WO, K)`` 行主序矩阵，作为 GEMM 的 ``A`` 去乘
+    权重转置，输出 ``(HO*WO, O)`` 就是该 batch 的 NHWC 结果块，同样不需要
+    col2im 或转置。K 的次序（``c*KH*KW + ki*KW + kj``）与 NCHW 版逐字相同，
+    两种布局的 GEMM 因此吃到同一份权重展平。
+
     越界采样点写 0：填充在语义上等价于在图像外补零，而不是跳过该列。
     """
-    # ((long long)n * C + c) * H * W + (long long)ih * W + iw
-    src = Bin(
-        "+",
-        Bin("*", *_plane_prefix(taint=True), Bin("*", Var("H"), Var("W"))),
-        Bin(
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
+    if nhwc:
+        # (((long long)n * H + ih) * W + iw) * C + c
+        src = Bin(
             "+",
-            Bin("*", Cast("long long", Var("ih")), Var("W")),
-            Var("iw"),
-        ),
-    )
-    body = (
-        Let(
-            "int",
-            "wo",
-            Cast("int", Paren(Bin("%", Var("idx"), Var("WO")))),
-        ),
-        Let("long long", "t", Bin("/", Var("idx"), Var("WO"))),
-        Let("int", "ho", Cast("int", Paren(Bin("%", Var("t"), Var("HO"))))),
-        AugAssign(Var("t"), "/", Var("HO")),
-        Let("int", "k", Cast("int", Paren(Bin("%", Var("t"), Var("per_n"))))),
-        Let("long long", "n", Bin("/", Var("t"), Var("per_n"))),
+            Bin(
+                "*",
+                Paren(
+                    Bin(
+                        "+",
+                        Bin(
+                            "*",
+                            Paren(
+                                Bin(
+                                    "+",
+                                    Bin("*", Cast("long long", Var("n")), Var("H")),
+                                    Var("ih"),
+                                )
+                            ),
+                            Var("W"),
+                        ),
+                        Var("iw"),
+                    )
+                ),
+                Var("C"),
+            ),
+            Var("c"),
+        )
+        # 列矩阵下标是 ((n*HO + ho)*WO + wo)*per_n + k：k 在最内层。
+        split = (
+            Let("int", "k", Cast("int", Paren(Bin("%", Var("idx"), Var("per_n"))))),
+            Let("long long", "t", Bin("/", Var("idx"), Var("per_n"))),
+            Let(
+                "int",
+                "wo",
+                Cast("int", Paren(Bin("%", Var("t"), Var("WO")))),
+            ),
+            AugAssign(Var("t"), "/", Var("WO")),
+            Let("int", "ho", Cast("int", Paren(Bin("%", Var("t"), Var("HO"))))),
+            Let("long long", "n", Bin("/", Var("t"), Var("HO"))),
+        )
+    else:
+        # ((long long)n * C + c) * H * W + (long long)ih * W + iw
+        src = Bin(
+            "+",
+            Bin("*", *_plane_prefix(taint=True), Bin("*", Var("H"), Var("W"))),
+            Bin(
+                "+",
+                Bin("*", Cast("long long", Var("ih")), Var("W")),
+                Var("iw"),
+            ),
+        )
+        # 列矩阵下标是 ((n*per_n + k)*HO + ho)*WO + wo：wo 在最内层。
+        split = (
+            Let(
+                "int",
+                "wo",
+                Cast("int", Paren(Bin("%", Var("idx"), Var("WO")))),
+            ),
+            Let("long long", "t", Bin("/", Var("idx"), Var("WO"))),
+            Let("int", "ho", Cast("int", Paren(Bin("%", Var("t"), Var("HO"))))),
+            AugAssign(Var("t"), "/", Var("HO")),
+            Let("int", "k", Cast("int", Paren(Bin("%", Var("t"), Var("per_n"))))),
+            Let("long long", "n", Bin("/", Var("t"), Var("per_n"))),
+        )
+    body = split + (
         Let("int", "kj", Bin("%", Var("k"), Var("KW"))),
         Let(
             "int",
@@ -529,7 +582,7 @@ def im2col() -> Kernel:
         Store("cols", Var("idx"), Var("v")),
     )
     return Kernel(
-        name="im2col",
+        name="im2col_nhwc" if nhwc else "im2col",
         params=(
             Tensor("x"),
             Tensor("cols", read_only=False),

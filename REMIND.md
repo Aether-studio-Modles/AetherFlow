@@ -2758,3 +2758,48 @@ NHWC 落点变成 `ih*W + iw*C`（通道只乘到列偏移上），表现为"部
 **回归**：全量 `3304 passed / 485 skipped / 504 subtests`，0 失败（原 3303 +
 新增 1 个参考用例；另有 1 个设备用例在全量跑里按既有 `HIP_AVAILABLE` 问题
 跳过）。单跑 `tests/test_layout.py` 30 passed。
+
+## 5.31 卷积 NHWC 前向补 im2col：f16 与大 K 有了回退路径
+
+**问题**：5.334 起的 NHWC 前向只有分块直算一条路——f16 在入口直接报错，
+`auto` 遇到 `K > CONV_TILED_MAX_K` 或输出总量太小也没有别的选择（判据虽然
+存在，但失败只因 `conv_impl="tiled"` 是唯一实现）。5.27 追赶清单里"NHWC
+前向覆盖"因此不完整：混合精度训练与深通道卷积要么退回 NCHW，要么跑不动。
+
+**做法**：
+
+- 内核：`im2col(layout=)` 在 NHWC 下把列矩阵排成 `(N, HO*WO, C*KH*KW)`，
+  K 在最内层（`c*KH*KW + ki*KW + kj`，与 NCHW 逐字相同，两种布局共用同一份
+  权重展平）；采样地址换成 `(((n*H + ih)*W + iw)*C + c)`，通道相邻。
+  codegen 的 `im2col_source(layout=)` 透传，NCHW 生成的 C 源码逐字不变。
+- 设备端：新增 `_conv2d_im2col_nhwc`，逐 batch 做二维 GEMM
+  `(HO*WO, K) @ (K, O)`，输出块正好是 NHWC 的连续切片，不需要转置或 col2im。
+  用 `gemm_transposed(trans_b=True)`（批量接口只绑了不转置的版本，batch 数
+  通常很小）；HIP / CuPy 都不支持会降秩的整数下标，取 `b:b+1` 切片再
+  `reshape` 成二维视图，不拷贝。f16 由 GemmEx 承接，内部仍按 f32 累加。
+- 入口：`_conv2d_nhwc` 的合法 `conv_impl` 扩到 `auto / tiled / im2col`。
+  f16 强制 im2col（显式 `tiled` 明确报错）；f32 的 `auto` 复用
+  `_use_tiled_conv`，K 超限 / 输出过小时回退 im2col。bias 与 NCHW im2col
+  一样用一次 broadcast add 融合。
+
+**单测**：`tests/test_nhwc_native.py` 增加 im2col 的内核名、未知布局、通道
+相邻采样与 K 内层分解断言；`f16 + tiled` 仍拒绝，`f16 + auto` 改为分派
+im2col（替掉已失效的"f16 一律拒绝"用例）。`tests/test_layout.py` 新增 HIP
+对拍：强制 im2col 时 NHWC 与 NCHW 数值一致；f16 自动回退 im2col 后与 NCHW
+f16 结果一致（半精度容差）。
+
+**收益**（本机 HIP / gfx1102，3x3 / s=1 / p=1，30 轮中位数，`graph_mode=off`）：
+
+| 形状 | f32 tiled | f32 im2col | f16 im2col |
+| --- | --- | --- | --- |
+| N8 C32 H56 O32，K=288 | 7.25 ms | 7.32 ms（1.01x） | 4.40 ms（0.60x vs f32） |
+| N4 C256 H28 O256，K=2304 | 17.35 ms | 10.38 ms（0.60x） | 6.17 ms（0.60x vs f32） |
+
+K=288 两者持平（首轮独立测量一度是 im2col 慢 12%，属噪声量级），说明
+`CONV_TILED_MAX_K=32` 在 HIP 上偏保守但不会踩坑；K=2304 时 im2col 快 40%，
+这才是补这条路的实际收益。f16 相对 f32 约快 40%（列矩阵与输出带宽减半）。
+tiled 与 im2col 的交集形状最大绝对误差 3.3e-5（0.025% 元素，累加顺序差异）。
+
+**回归**：全量 `3307 passed / 487 skipped / 504 subtests`，0 失败（新增 3 个
+用例）。刻意没做：批量 GEMM 的转置绑定（batch 很小时几次下发可忽略）、
+NHWC 的 col2im / 分组 / Winograd（前向仍按 5.27 的边界显式失败）。
