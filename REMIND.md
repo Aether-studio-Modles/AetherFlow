@@ -2519,3 +2519,38 @@ conv 输出，被消掉后两段卷积连通成一段，中间少了一对边界
 
 **回归**：本机 HIP 全量 `3295 passed / 475 skipped / 504 subtests`，0 失败
 （比 5.23 的 3292 多 3 个）。
+
+## 5.25 HIP NHWC 分块卷积的边界分支使用了 NCHW 通道偏移
+
+**现象**：单跑 `tests/test_layout.py` 时
+`TestHipNativeNHWC::test_nhwc_conv_matches_nchw` 失败，输出与 NCHW 参考相差
+10.17 量级（结构正确、数值错位）。用 `git stash` 回退本轮所有改动后仍然复现，
+确认是**既有 bug**，与 5.22 ~ 5.24 的构图期抵消无关。
+
+**根因**：`conv2d_tiled` 内核在输入越界的 `inside == false` 分支里，把
+"取零"元素的地址硬编码成 `xn + (c0+cc)*H*W`。这是 NCHW 的通道偏移（通道
+跨度 `H*W`）；NHWC 下相邻通道只差一个元素，通道跨度应为 1。于是边界像素
+读到的是别的像素（甚至越界之后的地址），只在卷积核触及图像边缘、且走分块
+直算路径（NHWC 唯一承接的实现）时暴露。`inside` 分支用的本来就是随
+`layout` 生成的 `_channel_offset`，两条分支不一致。
+
+**修复**：边界分支改用同一个 `_channel_offset(Bin("+", Var("c0"), Var("cc")))`
+（NHWC 返回 `Cast(long long, index)`，NCHW 仍是 `index*H*W`），让两条分支
+共用一份偏移定义。改动在
+[aetherflow/lower/kernels/conv.py](aetherflow/lower/kernels/conv.py) 的
+`conv2d_tiled` 源码生成段。
+
+**验证**：临时诊断脚本对同一输入比较 NHWC 与 NCHW 分块卷积，最大绝对误差
+19.53 -> 4.77e-06；`TestHipNativeNHWC` 单跑通过，`tests/test_layout.py`
+单跑 24 passed；全量回归 `3295 passed / 475 skipped / 504 subtests`，0 失败。
+
+**已知的测试环境问题（与本修复无关，未在本轮处理）**：
+
+- 全量跑 `pytest tests` 时 `TestHipNativeNHWC` 会被 SKIPPED（`pytest -v`
+  确认），所以这个真实 bug 只在单跑 `tests/test_layout.py` 时暴露；原因未
+  查清，疑与 `HIP_AVAILABLE` 在 import 时求值、被前面测试的设备枚举影响有关
+  （`tests/test_hip_backend.py tests/test_layout.py` 组合下该用例是 PASSED）。
+- 单跑 `tests/test_hip_backend.py` 有 2 个失败
+  （`TestHipDeviceStateTraining::test_sgd_trajectory_matches_host`、
+  `TestHipReduceTuning::test_reduce_block_override_reaches_launch`）；
+  stash 回退到 64121c3 后同样失败，属既有环境问题。

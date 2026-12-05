@@ -1076,23 +1076,12 @@ def conv2d_tiled(*, layout: str = "nchw") -> Kernel:
                                         Bin(
                                             "+",
                                             Var("xn"),
-                                            Bin(
-                                                "*",
-                                                Bin(
-                                                    "*",
-                                                    Cast(
-                                                        "long long",
-                                                        Paren(
-                                                            Bin(
-                                                                "+",
-                                                                Var("c0"),
-                                                                Var("cc"),
-                                                            )
-                                                        ),
-                                                    ),
-                                                    Var("H"),
-                                                ),
-                                                Var("W"),
+                                            # 通道偏移必须与布局一致：NHWC 下相邻通道
+                                            # 只差一个元素，硬编码 ``c*H*W`` 会读到
+                                            # 别的像素。``inside`` 分支用的就是
+                                            # ``_channel_offset``，这里同理。
+                                            _channel_offset(
+                                                Bin("+", Var("c0"), Var("cc"))
                                             ),
                                         ),
                                     ),
