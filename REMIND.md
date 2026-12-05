@@ -3734,3 +3734,60 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
 **仍缺**（明确没做）：设备端 5D 内核（nearest / trilinear 前向 + 反向）。
 当前 5D 在设备端按 `BackendCapabilityError` 显式拒绝，参考后端与 conformance
 完整承接；5D `bicubic` / `antialias` 与 PyTorch 一样不支持。
+
+
+## 5.53 设备端 5D interpolate 内核（nearest / trilinear 前向 + 反向）
+
+**目标**：把 5D（NCDHW）从设备调度层的"显式拒绝"变成真承接，语义继续以
+`ir/ops.py` 的 `_ref_interpolate` 为唯一口径。5D 只支持 `nearest` /
+`trilinear`；`bicubic` 与 `antialias=True` 构图期已拒绝，设备端不重复判断。
+
+**内核**（`lower/kernels/interpolate.py`，CUDA / HIP 共用）：
+- `interpolate_nearest3d` / `_backward`、`interpolate_trilinear` /
+  `_backward`，各带 `scale` 变体；size 与 scale 两种口径编译成不同源码
+  （与 4D 的做法一致，执行期不分支）。
+- 5D 索引布局 `_FIVE_D_LAYOUT = Layout(("n","c","d","h","w"), ...)`；
+  平面下标统一走 `_flat_5d`（`((d*H + h)*W + w)`），偏移量用 `long long`，
+  避免大张量（D*H*W 超 2^31）溢出。
+- trilinear 三轴各自展开成 `i0/i1 + lam`，8 角权重是三轴 `(1-lam, lam)` 之积；
+  反向每个角一条 `AtomicAdd`，重复命中（下采样 / scale<1）按 atomicAdd 累加。
+- 8 角公式复用 `_bilinear_index` / `_bilinear_index_scale`，与 4D 的双线性
+  坐标逐字一致；scale 口径 `src=(1/scale)*(dst+0.5)-0.5` 下界截 0。
+
+**几何解析**（`backends/device_pool.py`）：
+- 新增 `_interp_scale3`：`scale_factor` 允许标量或长度 1/3 序列，长度 1 三轴
+  展开，长度 2 显式拒绝（5D 没有"只给 H/W"的口径）。
+- 新增 `_interp_geometry3d(attrs, where, in_d, in_h, in_w)`，返回
+  `(mode, align, OD, OH, OW, RD, RH, RW)`；`recompute_scale_factor=True` 或
+  `align_corners=True` 回退 size 口径（`R*` 全 None）；size 与 scale 互斥。
+- **scale 口径的恒等轴只有 trilinear 有**：`mode != "nearest"` 且
+  `floor(in*s) == in` 时把该轴 `R` 置 1（原样拷贝）；5D nearest **没有**
+  这条早退，仍按 `1/scale` 取坐标——与参考层 5.51 的 `same_size_identity`
+  传 `False` 完全对齐。这条差异单独在单测里锁住。
+- `_op_interpolate` / `_op_interpolate_backward` 按秩分派到新增的
+  `_interpolate_5d` / `_interpolate_backward_5d`（刻意不用 `_op_` 前缀：
+  `test_kernel_registry` 的反射检查要求 `CUDA_OPS` 与 `_op_*` 一一对应，
+  5D 与 4D 共用同一个 IR 算子名，不能多出 `interpolate_5d` 条目）。
+- 5D 反向 `cp.zeros(shape)` 后交给原子加；dy 形状按 `(N,C,OD,OH,OW)` 校验。
+
+**codegen**（`backends/cuda/codegen.py`）：新增
+`interpolate_nearest3d_source` / `interpolate_trilinear_source` 及两个
+`*_backward_source`，均带 `scale` / `align_corners` 参数；HIP codegen 通过
+`__getattr__` 转发，不需要单独注册。
+
+**验证**（本机无 GPU，只做渲染 + 数值公式仿真）：
+- 设备公式的 numpy 仿真 vs 参考层前向 / 解析反向：7 个场景（size 的
+  nearest / trilinear、align、scale 的 nearest / trilinear（含 out==in 轴）、
+  scale nearest 含恒等轴）全部 `rtol=1e-6, atol=1e-6` 通过。
+- 新增 `test_device_geometry_parse_5d`（9 种拒绝 + size/scale/长度 1 展开 +
+  trilinear 恒等轴 R=1 + nearest 不恒等 + recompute/align 回退）与
+  `test_device_kernels_render_5d`（4 个 source × scale/align × f32/f16，
+  断言符号名、`int OD/OH/OW`、`&base[` 原子站点数：前向 0、nearest 反向 1、
+  trilinear 反向 8、scale 参数 `float SD/SH/SW`）。
+- `TestInterpolate5D` 15 条 OK；全量回归 `4039 tests / OK / 499 skipped`；
+  ruff 0.17.6 通过。
+- 临时探针 `_tmp_5d_device.py` 用完即删，结论已并入本章。
+
+**明确没做**：5D `bicubic` / `antialias`（PyTorch 同样不支持，构图期拒绝）；
+5D 真机执行验证（本机无 GPU，只有渲染与公式仿真，conformance 的设备路径
+需在 GPU 机器上跑）。

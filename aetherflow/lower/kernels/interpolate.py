@@ -38,13 +38,19 @@ from ..kernel import (
     Load,
     Num,
     Paren,
+    Ptr,
     Scalar,
     Store,
     Tensor,
     Var,
 )
+from ..indexing import Layout
 from .common import _flat_loop
 from .image import _image_slice, _split_output_index, _tap_at
+
+# NCDHW 的展平顺序：通道后的三段是 D/H/W。5D 只用于 interpolate，
+# 布局放在这里而不是 image.py，避免把二维图像寻址的约定继续外扩。
+_FIVE_D_LAYOUT = Layout(("n", "c", "d", "h", "w"), (None, "C", "D", "H", "W"))
 
 
 def _params(scale: bool = False) -> tuple:
@@ -86,6 +92,82 @@ def _backward_params(scale: bool = False) -> tuple:
 def _index_expr(ih: Expr, iw: Expr) -> Expr:
     """``(long long)ih * W + iw``——与 :func:`_tap_at` 的偏移公式相同。"""
     return Bin("+", Bin("*", Cast("long long", ih), Var("W")), iw)
+
+
+def _params_5d(scale: bool = False) -> tuple:
+    """5D（NCDHW）参数：多一个 D / OD，scale 口径多一个 SD。"""
+    base = (
+        Tensor("x"),
+        Tensor("out", read_only=False),
+        Scalar("int", "C"),
+        Scalar("int", "D"),
+        Scalar("int", "H"),
+        Scalar("int", "W"),
+        Scalar("int", "OD"),
+        Scalar("int", "OH"),
+        Scalar("int", "OW"),
+        Scalar("long long", "total"),
+    )
+    if scale:
+        return base + (
+            Scalar("float", "SD"),
+            Scalar("float", "SH"),
+            Scalar("float", "SW"),
+        )
+    return base
+
+
+def _backward_params_5d(scale: bool = False) -> tuple:
+    base = (
+        Tensor("dy"),
+        Tensor("dx", read_only=False),
+        Scalar("int", "C"),
+        Scalar("int", "D"),
+        Scalar("int", "H"),
+        Scalar("int", "W"),
+        Scalar("int", "OD"),
+        Scalar("int", "OH"),
+        Scalar("int", "OW"),
+        Scalar("long long", "total"),
+    )
+    if scale:
+        return base + (
+            Scalar("float", "SD"),
+            Scalar("float", "SH"),
+            Scalar("float", "SW"),
+        )
+    return base
+
+
+def _split_output_index_5d() -> tuple:
+    """展平下标 -> ``(n, c, od, oh, ow)``（按 ``(N, C, D, H, W)`` 行优先）。"""
+    return _FIVE_D_LAYOUT.unravel_steps(
+        Var("idx"), ("n", "c", "od", "oh", "ow")
+    )
+
+
+def _image_slice_5d(buf: str, name: str = "base", *, const: bool = True) -> Ptr:
+    """``x + ((long long)n * C + c) * (long long)D * H * W``"""
+    return Ptr(name, buf, _FIVE_D_LAYOUT.offset(("n", "c")), const=const)
+
+
+def _flat_5d(id_: Expr, ih: Expr, iw: Expr) -> Expr:
+    """``((long long)d * H + h) * W + w``：通道平面内的三段下标。"""
+    return Bin(
+        "+",
+        Bin(
+            "*",
+            Paren(
+                Bin(
+                    "+",
+                    Bin("*", Cast("long long", id_), Var("H")),
+                    ih,
+                )
+            ),
+            Var("W"),
+        ),
+        iw,
+    )
 
 
 def _nearest_index(prefix: str, out_var: str, in_dim: str, out_dim: str) -> Let:
@@ -1203,6 +1285,189 @@ def interpolate_bicubic_backward(
             + (_image_slice("dx", const=False),)
             + axis_h
             + axis_w
+            + (Let("float", "g", Load("dy", Var("idx"))),)
+            + tuple(adds)
+        ),
+    )
+
+
+def _trilinear_axes(
+    *, align_corners: bool, scale: bool
+) -> tuple:
+    """三轴的 ``i0 / i1 / lam`` 语句序列，口径与 4D 双线性逐字一致。"""
+    if scale:
+        return (
+            _bilinear_index_scale("di", "od", "D", "SD")
+            + _bilinear_index_scale("hi", "oh", "H", "SH")
+            + _bilinear_index_scale("wi", "ow", "W", "SW")
+        )
+    return (
+        _bilinear_index("di", "od", "D", "OD", align_corners=align_corners)
+        + _bilinear_index("hi", "oh", "H", "OH", align_corners=align_corners)
+        + _bilinear_index("wi", "ow", "W", "OW", align_corners=align_corners)
+    )
+
+
+def _trilinear_weights() -> tuple:
+    """三轴各两个权重 ``w?0 = 1-lam`` / ``w?1 = lam``。"""
+    out = []
+    for axis, lam in (("wd", "dilam"), ("wh", "hilam"), ("ww", "wilam")):
+        out.append(Let("float", axis + "0", Bin("-", Num("1.f"), Var(lam))))
+        out.append(Let("float", axis + "1", Var(lam)))
+    return tuple(out)
+
+
+def _trilinear_terms() -> list:
+    """8 个角的下标与权重之积，按 (d, h, w) 的二进制顺序展开。"""
+    terms = []
+    for a in (0, 1):
+        for b in (0, 1):
+            for c in (0, 1):
+                terms.append(
+                    (
+                        Bin(
+                            "*",
+                            Bin(
+                                "*",
+                                Var(f"wd{a}"),
+                                Var(f"wh{b}"),
+                            ),
+                            Var(f"ww{c}"),
+                        ),
+                        Var(f"di{a}"),
+                        Var(f"hi{b}"),
+                        Var(f"wi{c}"),
+                    )
+                )
+    return terms
+
+
+def interpolate_nearest3d(*, scale: bool = False) -> Kernel:
+    """5D 最近邻：一个线程一个输出体素，三轴各自取源下标。
+
+    与 4D 不同，5D nearest **没有** "out==in 原样拷贝" 特例（PyTorch 实测），
+    所以 scale 口径下即使某轴 ``floor(in*scale) == in`` 也仍按 ``1/scale``
+    取坐标；宿主侧 ``_interp_geometry3d`` 不把该轴的 ``R`` 改成 1。
+    """
+    axis_d = (
+        _nearest_index_scale("id", "od", "D", "SD")
+        if scale
+        else (_nearest_index("id", "od", "D", "OD"),)
+    )
+    axis_h = (
+        _nearest_index_scale("ih", "oh", "H", "SH")
+        if scale
+        else (_nearest_index("ih", "oh", "H", "OH"),)
+    )
+    axis_w = (
+        _nearest_index_scale("iw", "ow", "W", "SW")
+        if scale
+        else (_nearest_index("iw", "ow", "W", "OW"),)
+    )
+    return Kernel(
+        name="interpolate_nearest3d",
+        params=_params_5d(scale),
+        body=_flat_loop(
+            _split_output_index_5d()
+            + (_image_slice_5d("x"),)
+            + axis_d
+            + axis_h
+            + axis_w
+            + (
+                Store(
+                    "out",
+                    Var("idx"),
+                    Load("base", _flat_5d(Var("id"), Var("ih"), Var("iw"))),
+                ),
+            )
+        ),
+    )
+
+
+def interpolate_trilinear(*, align_corners: bool, scale: bool = False) -> Kernel:
+    """5D 三线性：三轴权重之积展开成 8 个角。"""
+    acc = None
+    for weight, id_, ih, iw in _trilinear_terms():
+        term = Bin(
+            "*",
+            weight,
+            Load("base", _flat_5d(id_, ih, iw)),
+        )
+        acc = term if acc is None else Bin("+", acc, term)
+    return Kernel(
+        name="interpolate_trilinear",
+        params=_params_5d(scale),
+        body=_flat_loop(
+            _split_output_index_5d()
+            + (_image_slice_5d("x"),)
+            + _trilinear_axes(align_corners=align_corners, scale=scale)
+            + _trilinear_weights()
+            + (
+                Let("float", "acc", acc),
+                Store("out", Var("idx"), Var("acc")),
+            )
+        ),
+    )
+
+
+def interpolate_nearest3d_backward(*, scale: bool = False) -> Kernel:
+    """5D 最近邻反向：dy 原子加回三轴定位的源体素。"""
+    axis_d = (
+        _nearest_index_scale("id", "od", "D", "SD")
+        if scale
+        else (_nearest_index("id", "od", "D", "OD"),)
+    )
+    axis_h = (
+        _nearest_index_scale("ih", "oh", "H", "SH")
+        if scale
+        else (_nearest_index("ih", "oh", "H", "OH"),)
+    )
+    axis_w = (
+        _nearest_index_scale("iw", "ow", "W", "SW")
+        if scale
+        else (_nearest_index("iw", "ow", "W", "OW"),)
+    )
+    return Kernel(
+        name="interpolate_nearest3d_backward",
+        params=_backward_params_5d(scale),
+        body=_flat_loop(
+            _split_output_index_5d()
+            + (_image_slice_5d("dx", const=False),)
+            + axis_d
+            + axis_h
+            + axis_w
+            + (
+                AtomicAdd(
+                    "base",
+                    _flat_5d(Var("id"), Var("ih"), Var("iw")),
+                    Load("dy", Var("idx")),
+                ),
+            )
+        ),
+    )
+
+
+def interpolate_trilinear_backward(
+    *, align_corners: bool, scale: bool = False
+) -> Kernel:
+    """5D 三线性反向：8 个角各自原子加回 ``dy*wd*wh*ww``。"""
+    adds = []
+    for weight, id_, ih, iw in _trilinear_terms():
+        adds.append(
+            AtomicAdd(
+                "base",
+                _flat_5d(id_, ih, iw),
+                Bin("*", Var("g"), weight),
+            )
+        )
+    return Kernel(
+        name="interpolate_trilinear_backward",
+        params=_backward_params_5d(scale),
+        body=_flat_loop(
+            _split_output_index_5d()
+            + (_image_slice_5d("dx", const=False),)
+            + _trilinear_axes(align_corners=align_corners, scale=scale)
+            + _trilinear_weights()
             + (Let("float", "g", Load("dy", Var("idx"))),)
             + tuple(adds)
         ),

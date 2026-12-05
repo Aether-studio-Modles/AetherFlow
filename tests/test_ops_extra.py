@@ -2713,6 +2713,103 @@ class TestInterpolate5D(unittest.TestCase):
         with self.assertRaises(TypeError):
             g.interpolate(x, size=(2, 2, 2), mode="trilinear")
 
+    def test_device_geometry_parse_5d(self):
+        # 设备调度层的 5D 解析是纯 Python，无 GPU 也能验证：尺寸、scale 口径
+        # 与 out==in 的轴规则都要与参考层一致。
+        from aetherflow.backends.base import BackendCapabilityError
+        from aetherflow.backends.device_pool import _interp_geometry3d
+
+        self.assertEqual(
+            _interp_geometry3d({"size": (5, 7, 6)}, "t", 3, 4, 5),
+            ("nearest", False, 5, 7, 6, None, None, None),
+        )
+        # 长度 1 的 size / scale 按三轴展开。
+        self.assertEqual(
+            _interp_geometry3d({"size": (4,), "mode": "trilinear"}, "t", 3, 4, 5),
+            ("trilinear", False, 4, 4, 4, None, None, None),
+        )
+        got = _interp_geometry3d({"scale_factor": (1.5, 1.2, 1.4)}, "t", 3, 4, 5)
+        self.assertEqual(got[:5], ("nearest", False, 4, 4, 7))
+        self.assertAlmostEqual(got[5], 1.0 / 1.5)
+        # 5D nearest 没有 out==in 早退：OH==4==in_h 仍取 1/1.2。
+        self.assertAlmostEqual(got[6], 1.0 / 1.2)
+        self.assertAlmostEqual(got[7], 1.0 / 1.4)
+        # trilinear 有：out==in 的轴 R=1（原样拷贝）。
+        got = _interp_geometry3d(
+            {"scale_factor": (1.5, 1.2, 1.4), "mode": "trilinear"}, "t", 3, 4, 5
+        )
+        self.assertEqual(got[6], 1.0)
+        self.assertAlmostEqual(got[5], 1.0 / 1.5)
+        # 两轴的恒等规则在同一个例子上对照。
+        got = _interp_geometry3d(
+            {"scale_factor": (1.0, 1.2, 0.9), "mode": "trilinear"}, "t", 3, 4, 5
+        )
+        self.assertEqual((got[5], got[6]), (1.0, 1.0))
+        self.assertAlmostEqual(got[7], 1.0 / 0.9)
+        got = _interp_geometry3d(
+            {"scale_factor": (1.0, 1.2, 0.9)}, "t", 3, 4, 5
+        )
+        self.assertAlmostEqual(got[5], 1.0)
+        self.assertAlmostEqual(got[6], 1.0 / 1.2)
+
+        # align_corners / recompute 回退到 size 口径。
+        for attrs in (
+            {"scale_factor": (1.5, 1.2, 1.4), "recompute_scale_factor": True},
+            {"scale_factor": (1.5, 1.2, 1.4), "mode": "trilinear",
+             "align_corners": True},
+        ):
+            with self.subTest(attrs=attrs):
+                got = _interp_geometry3d(attrs, "t", 3, 4, 5)
+                self.assertEqual(got[2:5], (4, 4, 7))
+                self.assertEqual(got[5:], (None, None, None))
+
+        for attrs in (
+            {"size": (2, 2), "mode": "trilinear"},
+            {"size": (2, 2, 2, 2), "mode": "trilinear"},
+            {"scale_factor": (1.2, 1.2)},
+            {"size": (2, 2, 2), "mode": "bicubic"},
+            {"size": (2, 2, 2), "mode": "trilinear", "antialias": True},
+            {"size": (2, 2, 2), "mode": "nearest", "align_corners": True},
+            {"size": (2, 2, 2), "scale_factor": (1.2, 1.2, 1.2)},
+            {"scale_factor": (1.2, 1.2, 0.0)},
+            {"scale_factor": (0.01, 1.0, 1.0)},
+        ):
+            with self.subTest(attrs=attrs):
+                with self.assertRaises(BackendCapabilityError):
+                    _interp_geometry3d(attrs, "t", 3, 4, 5)
+
+    def test_device_kernels_render_5d(self):
+        # 内核渲染不需要 GPU：确认符号名、5D 参数与反向的原子加站点数。
+        from aetherflow.backends.cuda import codegen
+
+        cases = (
+            ("interpolate_nearest3d", {}, 0),
+            ("interpolate_nearest3d", {"scale": True}, 0),
+            ("interpolate_trilinear", {"align_corners": False}, 0),
+            ("interpolate_trilinear", {"align_corners": True, "scale": True}, 0),
+            ("interpolate_nearest3d_backward", {}, 1),
+            ("interpolate_nearest3d_backward", {"scale": True}, 1),
+            ("interpolate_trilinear_backward", {"align_corners": False}, 8),
+            ("interpolate_trilinear_backward", {"align_corners": True,
+                                                "scale": True}, 8),
+        )
+        for name, kw, adds in cases:
+            for dtype in (np.float32, np.float16):
+                with self.subTest(name=name, kw=kw, dtype=dtype):
+                    src = codegen.render(
+                        getattr(codegen, name + "_source")(**kw), dtype
+                    )
+                    self.assertIn(name, src)
+                    self.assertIn("int OD", src)
+                    self.assertIn("int OH", src)
+                    self.assertIn("int OW", src)
+                    self.assertEqual(src.count("&base["), adds)
+                    if kw.get("scale"):
+                        for p in ("float SD", "float SH", "float SW"):
+                            self.assertIn(p, src)
+                    else:
+                        self.assertNotIn("float SD", src)
+
 
 if __name__ == "__main__":
     unittest.main()

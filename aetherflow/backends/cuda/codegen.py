@@ -51,6 +51,10 @@ from ...lower.kernels import (
     interpolate_bilinear_backward,
     interpolate_nearest,
     interpolate_nearest_backward,
+    interpolate_nearest3d,
+    interpolate_nearest3d_backward,
+    interpolate_trilinear,
+    interpolate_trilinear_backward,
     ew_mod_int,
     ew_step,
     ew_unary,
@@ -2955,6 +2959,34 @@ def interpolate_bicubic_backward_source(
 ) -> Kernel:
     """双三次插值反向的 L2 描述（生产路径）。"""
     return interpolate_bicubic_backward(align_corners=align_corners, scale=scale)
+
+
+def interpolate_nearest3d_source(scale: bool = False) -> Kernel:
+    """5D（NCDHW）最近邻插值的 L2 描述（生产路径）。
+
+    5D nearest 没有 out==in 的原样拷贝特例，``scale=True`` 时三轴都用
+    ``1/scale_factor``。
+    """
+    return interpolate_nearest3d(scale=scale)
+
+
+def interpolate_trilinear_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
+    """5D 三线性插值的 L2 描述（生产路径）；8 角权重之积。"""
+    return interpolate_trilinear(align_corners=align_corners, scale=scale)
+
+
+def interpolate_nearest3d_backward_source(scale: bool = False) -> Kernel:
+    """5D 最近邻插值反向的 L2 描述（生产路径）。"""
+    return interpolate_nearest3d_backward(scale=scale)
+
+
+def interpolate_trilinear_backward_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
+    """5D 三线性插值反向的 L2 描述（生产路径）。"""
+    return interpolate_trilinear_backward(align_corners=align_corners, scale=scale)
 
 
 def im2col_source(layout: str = "nchw") -> Kernel:

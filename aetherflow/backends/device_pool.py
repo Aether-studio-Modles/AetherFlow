@@ -163,6 +163,121 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
     return mode, align, oh, ow, rh, rw, antialias
 
 
+def _interp_scale3(attrs, where: str):
+    """5D 的 ``scale_factor`` -> ``(SD, SH, SW)``；未给出返回 None。
+
+    与 ``ir/ops.py`` 的 ``_interp_scale`` 同口径：标量或长度 1/3 的序列，
+    长度 1 表示三轴同值。长度 2 会被拒绝——5D 需要三个空间维。
+    """
+    if "scale_factor" not in attrs:
+        return None
+    raw = attrs["scale_factor"]
+    if isinstance(raw, bool):
+        raise BackendCapabilityError(
+            f"{where} 的 scale_factor 必须是正数，收到 {raw!r}"
+        )
+    if isinstance(raw, (int, float)):
+        vals = (float(raw),) * 3
+    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 3):
+        vals = tuple(float(v) for v in raw)
+        if len(vals) == 1:
+            vals = vals * 3
+    else:
+        raise BackendCapabilityError(
+            f"{where} 的 5D scale_factor 必须是数值或长度 1/3 的序列，收到 {raw!r}"
+        )
+    for s in vals:
+        if not math.isfinite(s) or s <= 0.0:
+            raise BackendCapabilityError(
+                f"{where} 的 scale_factor 必须是正有限数，收到 {vals}"
+            )
+    return vals
+
+
+def _interp_geometry3d(attrs, where: str, in_d: int, in_h: int, in_w: int) -> tuple:
+    """5D 的 ``(mode, align_corners, OD, OH, OW, RD, RH, RW)``。
+
+    与 ``ir/ops.py`` 的 5D 参考口径一致：只支持 ``nearest`` / ``trilinear``，
+    ``bicubic`` 与 ``antialias`` 显式拒绝。``RD/RH/RW`` 为 None 表示坐标走
+    size 的整数分子/分母路径；否则走 ``1/scale_factor`` 的浮点路径。
+
+    与 4D 的关键差异：5D nearest **没有** "out==in 原样拷贝" 特例，所以
+    scale 口径下即使 ``floor(in*scale) == in`` 也不把该轴的 ``R`` 改成 1；
+    只有 trilinear 跟随参考层的 ``same_size_identity``。
+    """
+    mode = attrs.get("mode", "nearest")
+    if mode not in ("nearest", "trilinear"):
+        raise BackendCapabilityError(
+            f"{where} 的 5D 输入只支持 mode='nearest' / 'trilinear'，收到 {mode!r}"
+            "（PyTorch 的 5D 不支持 bicubic）"
+        )
+    align = attrs.get("align_corners", False)
+    if not isinstance(align, bool):
+        raise BackendCapabilityError(
+            f"{where} 的 align_corners 必须是 bool，收到 {align!r}"
+        )
+    if mode == "nearest" and align:
+        raise BackendCapabilityError(
+            f"{where} 的 nearest 模式不接受 align_corners=True"
+        )
+    if attrs.get("antialias", False):
+        raise BackendCapabilityError(
+            f"{where} 的 antialias=True 只支持 4D 输入：PyTorch 的 5D "
+            "trilinear 没有抗锯齿语义"
+        )
+    scale = _interp_scale3(attrs, where)
+    raw = attrs.get("size")
+    if raw is not None:
+        if scale is not None:
+            raise BackendCapabilityError(
+                f"{where} 的 size 与 scale_factor 只能给一个"
+                f"（PyTorch 同样拒绝同时给出）"
+            )
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            od = oh = ow = int(raw)
+        elif isinstance(raw, (tuple, list)) and len(raw) in (1, 3):
+            vals = [int(v) for v in raw]
+            if len(vals) == 1:
+                vals = vals * 3
+            od, oh, ow = vals
+        else:
+            raise BackendCapabilityError(
+                f"{where} 的 5D size 必须是 int 或长度 1/3 的序列，收到 {raw!r}"
+            )
+        if od < 1 or oh < 1 or ow < 1:
+            raise BackendCapabilityError(
+                f"{where} 的 size 必须 >= 1，收到 {(od, oh, ow)}"
+            )
+        return mode, align, od, oh, ow, None, None, None
+    if scale is None:
+        raise BackendCapabilityError(
+            f"{where} 需要 size 或 scale_factor，二者至少要给一个"
+        )
+    od = int(math.floor(in_d * scale[0]))
+    oh = int(math.floor(in_h * scale[1]))
+    ow = int(math.floor(in_w * scale[2]))
+    if od < 1 or oh < 1 or ow < 1:
+        raise BackendCapabilityError(
+            f"{where} 的 scale_factor 使输出尺寸为 {(od, oh, ow)}；"
+            f"输入 {(in_d, in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
+        )
+    if align or _interp_recompute(attrs, where):
+        return mode, align, od, oh, ow, None, None, None
+    rd = 1.0 / scale[0]
+    rh = 1.0 / scale[1]
+    rw = 1.0 / scale[2]
+    # 5D nearest 没有原样拷贝早退（5.51 的参考层结论）；trilinear 有，
+    # out==in 的轴取 R=1 即原位坐标。
+    if mode != "nearest":
+        if od == in_d:
+            rd = 1.0
+        if oh == in_h:
+            rh = 1.0
+        if ow == in_w:
+            rw = 1.0
+    return mode, align, od, oh, ow, rd, rh, rw
+
+
 class _PoolMixin:
     """池化：最大 / 平均 / 自适应平均，含反向与取值位置。"""
 
@@ -568,9 +683,12 @@ class _PoolMixin:
         """
         cp = self.cp
         x = self._contig(args[0])
+        if x.ndim == 5:
+            return self._interpolate_5d(x, attrs)
         if x.ndim != 4:
             raise BackendCapabilityError(
-                f"{self._LABEL}的 interpolate 要求 NCHW 秩 4，收到 {x.shape}"
+                f"{self._LABEL}的 interpolate 要求 NCHW 秩 4 或 NCDHW 秩 5，"
+                f"收到 {x.shape}"
             )
         n, c, h, w = (int(v) for v in x.shape)
         mode, align, oh, ow, rh, rw, antialias = _interp_geometry(
@@ -638,6 +756,66 @@ class _PoolMixin:
         )
         return out
 
+    def _interpolate_5d(self, x, attrs):
+        """5D（NCDHW）插值：nearest 一个源体素、trilinear 8 个角。
+
+        几何口径见 :func:`_interp_geometry3d`；5D nearest 没有 out==in 的
+        原样拷贝特例，trilinear 有（与参考层 5.51 的 ``same_size_identity``
+        一致）。
+        """
+        cp = self.cp
+        n, c, d, h, w = (int(v) for v in x.shape)
+        mode, align, od, oh, ow, rd, rh, rw = _interp_geometry3d(
+            attrs, "interpolate", d, h, w
+        )
+        use_scale = rd is not None
+
+        out = cp.empty((n, c, od, oh, ow), dtype=x.dtype)
+        total = int(out.size)
+        if total == 0:
+            return out
+
+        suffix = "_scale" if use_scale else ""
+        if mode == "nearest":
+            key = func = "interpolate_nearest3d"
+            key += suffix
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_nearest3d_source(scale=use_scale),
+                x.dtype,
+            )
+        else:
+            key = "interpolate_trilinear" + ("_ac" if align else "_half") + suffix
+            func = "interpolate_trilinear"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_trilinear_source(align, scale=use_scale),
+                x.dtype,
+            )
+
+        dtype_key = self._kind(x)
+        kernel = self._kernel((key, dtype_key), render, func)
+        block, grid = self._grid(key, total)
+        extra = (
+            (np.float32(rd), np.float32(rh), np.float32(rw)) if use_scale else ()
+        )
+        kernel(
+            (grid,),
+            (block,),
+            (
+                x,
+                out,
+                np.int32(c),
+                np.int32(d),
+                np.int32(h),
+                np.int32(w),
+                np.int32(od),
+                np.int32(oh),
+                np.int32(ow),
+                np.int64(total),
+            )
+            + extra,
+        )
+        return out
+
     def _op_interpolate_backward(self, node, args, attrs):
         """插值反向：dy 按源位置散射回 dx。
 
@@ -648,10 +826,12 @@ class _PoolMixin:
         cp = self.cp
         dy = self._contig(args[0])
         shape = tuple(int(d) for d in attrs["input_shape"])
+        if len(shape) == 5:
+            return self._interpolate_backward_5d(dy, shape, attrs)
         if len(shape) != 4:
             raise BackendCapabilityError(
                 f"{self._LABEL}的 interpolate_backward 的 input_shape "
-                f"必须是 NCHW 四元组，收到 {shape}"
+                f"必须是 NCHW 四元组或 NCDHW 五元组，收到 {shape}"
             )
         n, c, h, w = shape
         mode, align, oh, ow, rh, rw, antialias = _interp_geometry(
@@ -712,6 +892,72 @@ class _PoolMixin:
                 np.int32(c),
                 np.int32(h),
                 np.int32(w),
+                np.int32(oh),
+                np.int32(ow),
+                np.int64(total),
+            )
+            + extra,
+        )
+        return dx
+
+    def _interpolate_backward_5d(self, dy, shape, attrs):
+        """5D 插值反向：dy 按三轴定位散射回 dx，重复命中走 atomicAdd。"""
+        cp = self.cp
+        n, c, d, h, w = shape
+        mode, align, od, oh, ow, rd, rh, rw = _interp_geometry3d(
+            attrs, "interpolate_backward", d, h, w
+        )
+        use_scale = rd is not None
+        if tuple(dy.shape) != (n, c, od, oh, ow):
+            raise BackendCapabilityError(
+                f"interpolate_backward 的 dy 形状应为 {(n, c, od, oh, ow)}，"
+                f"收到 {dy.shape}"
+            )
+
+        dx = cp.zeros(shape, dtype=dy.dtype)
+        total = int(dy.size)
+        if total == 0:
+            return dx
+
+        suffix = "_scale" if use_scale else ""
+        if mode == "nearest":
+            key = func = "interpolate_nearest3d_backward"
+            key += suffix
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_nearest3d_backward_source(scale=use_scale),
+                dy.dtype,
+            )
+        else:
+            key = (
+                "interpolate_trilinear_backward"
+                + ("_ac" if align else "_half")
+                + suffix
+            )
+            func = "interpolate_trilinear_backward"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_trilinear_backward_source(
+                    align, scale=use_scale
+                ),
+                dy.dtype,
+            )
+
+        dtype_key = self._kind(dy)
+        kernel = self._kernel((key, dtype_key), render, func)
+        block, grid = self._grid(key, total)
+        extra = (
+            (np.float32(rd), np.float32(rh), np.float32(rw)) if use_scale else ()
+        )
+        kernel(
+            (grid,),
+            (block,),
+            (
+                dy,
+                dx,
+                np.int32(c),
+                np.int32(d),
+                np.int32(h),
+                np.int32(w),
+                np.int32(od),
                 np.int32(oh),
                 np.int32(ow),
                 np.int64(total),

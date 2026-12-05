@@ -160,6 +160,10 @@ from .interpolate import (
     interpolate_nearest_backward,
     interpolate_bilinear_backward,
     interpolate_bicubic_backward,
+    interpolate_nearest3d,
+    interpolate_trilinear,
+    interpolate_nearest3d_backward,
+    interpolate_trilinear_backward,
 )
 
 # 兼容转口：这些名字在拆分前直接住在 ``kernels`` 模块里（自身定义或从邻近
@@ -279,6 +283,10 @@ __all__ = [
     "interpolate_nearest_backward",
     "interpolate_bilinear_backward",
     "interpolate_bicubic_backward",
+    "interpolate_nearest3d",
+    "interpolate_trilinear",
+    "interpolate_nearest3d_backward",
+    "interpolate_trilinear_backward",
     "im2col",
     "conv2d_tiled",
     "conv2d_grouped",
