@@ -10,7 +10,7 @@
 verifier + 中层优化 pass + torch.export 前端适配 + CUDA 后端 + 后端一致性套件 +
 插件契约分层（准入面 + 可选契约）+ 算子注册与调度（含多实现按代价选择）+
 插件算子扩展面 + 自动微分（语义 IR 层的反向展开）+
-训练闭环（参数容器 + SGD/Adam + 图内损失）+ 模型构件（MLP / CNN / RNN(LSTM/GRU) /
+训练闭环（参数容器 + SGD/Adam/AdamW + 图内损失）+ 模型构件（MLP / CNN / RNN(LSTM/GRU) /
 多层 Transformer / Mamba block / 多层 SNN）+ eager 构图前端（语法糖，产物仍是静态 IR）
 + SNN 的稀疏事件表示与事件内存池（`runtime/events.py`，数据侧，不进 IR）
 + 自动调优（参数空间 + 网格搜索 + 配置库）+ 运行时数据上报 + 只读智能体查询面

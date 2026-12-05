@@ -141,10 +141,12 @@ GPU_OPS: FrozenSet[str] = frozenset(
         "reduce_any",
         "reduce_all",
         "argmax",
-        # 5.349：argmin 与 argmax 同构（并列取第一次出现），设备端多一份内核；
-        # ``sort`` 刻意不在这里——设备排序需要 bitonic + shared 或库内核，
-        # 拿 O(n²) 的串行实现凑数不如明确拒绝（见 DESIGN 5.349）。
+        # 5.349：argmin 与 argmax 同构（并列取第一次出现），设备端多一份内核。
+        # 5.54：sort 改用 bitonic + 共享内存（一 block 一行，轴长补齐到 2 的幂）。
+        # 共享内存 48 KiB 的上限意味着 f32 轴长 ≤ 8192；超限显式拒绝，
+        # 不退回 O(n²) 串行实现。
         "argmin",
+        "sort",
         "topk_values",
         "topk_indices",
         "topk_mask",

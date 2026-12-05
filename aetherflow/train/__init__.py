@@ -43,7 +43,7 @@ from .lm import lm_batch
 from .loop import Trainer, TrainingState
 
 from .monitor import TrainingMonitor
-from .optim import SGD, Adam, Optimizer
+from .optim import SGD, Adam, AdamW, Optimizer
 from .parallel import (
     CollectiveSupport,
     DataParallelTrainer,
@@ -82,6 +82,7 @@ __all__ = [
     "Optimizer",
     "SGD",
     "Adam",
+    "AdamW",
     "ShardedOptimizer",
     "ShardedCheckpoint",
     "merge_shards",

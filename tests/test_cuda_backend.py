@@ -3943,6 +3943,114 @@ class TestCodegenDtypes(unittest.TestCase):
                 self.assertNotIn(leftover, src)
 
 
+class TestDeviceSortKernel(unittest.TestCase):
+    """设备端 sort 的静态约束，不需要 GPU：模板渲染 + 共享内存预算。
+
+    bitonic 的算法正确性已用等价仿真核对过；这里钉住的是"渲染后的源码形状"
+    与"预算边界"——这两件事在真机上只会以 ``illegal memory access`` 或未排序
+    结果暴露，很难从现象倒推。
+    """
+
+    class _Stub:
+        """只提供 ``_sort_launch`` 需要的四个属性，不建任何设备上下文。"""
+
+        _LABEL = "测试后端"
+        cp = None  # 轴校验在用到 cupy 之前就返回，这里给个哨兵
+
+        def __init__(self):
+            from aetherflow.backends.cuda import codegen
+
+            self.codegen = codegen
+            self.calls = []
+
+        def _kind(self, x):
+            return "f32"
+
+        def _kernel(self, key, source_fn, func):
+            def launch(grid, block, args, shared_mem=0):
+                self.calls.append((key, func, grid, block, args, shared_mem))
+
+            return launch
+
+        def _reduce_block(self, op, cols):
+            return 128
+
+    def test_renders_bitonic_for_f32_and_f16(self):
+        from aetherflow.backends.cuda import codegen
+        from aetherflow.backends.hip import codegen as hip_codegen
+
+        f32 = codegen.render(codegen.sort_source(), np.float32)
+        for symbol in ("sort_last", "af_sort_gt", "af_sort_lt"):
+            self.assertIn(symbol, f32)
+        self.assertIn("af_ld_f", f32)
+        self.assertIn("af_st_f", f32)
+        # 补齐哨兵必须是 NaN：+inf 会被比较函数换进数据区
+        self.assertIn("__int_as_float(0x7fc00000)", f32)
+        self.assertNotIn("0x7f800000", f32)
+        for leftover in ("%T%", "%LD%", "%ST%", "%PRELUDE%"):
+            self.assertNotIn(leftover, f32)
+
+        f16 = codegen.render(codegen.sort_source(), np.float16)
+        self.assertIn("unsigned short", f16)
+        self.assertIn("af_ld_h", f16)
+        self.assertIn("af_st_h", f16)
+        self.assertTrue(f16.isascii())
+        # HIP 复用同一份模板，只换 f16 方言
+        hip = hip_codegen.render(codegen.sort_source(), np.float16)
+        self.assertIn("sort_last", hip)
+        self.assertIn("_Float16", hip)
+
+    def test_launch_pads_to_power_of_two_and_forwards_descending(self):
+        from aetherflow.backends.device_reduce import _ReduceMixin
+
+        stub = self._Stub()
+        flat = np.zeros((3, 1000), dtype=np.float32)
+        out = np.empty_like(flat)
+        _ReduceMixin._sort_launch(stub, flat, out, 3, 1000, True)
+        self.assertEqual(len(stub.calls), 1)
+        key, func, grid, block, args, shared_mem = stub.calls[0]
+        self.assertEqual(key, ("sort", "f32"))
+        self.assertEqual(func, "sort_last")
+        self.assertEqual(grid, (3,))
+        self.assertEqual(block, (128,))
+        self.assertEqual(shared_mem, 4 * 1024)  # 1000 补齐到 1024
+        self.assertIs(args[0], flat)
+        self.assertIs(args[1], out)
+        self.assertEqual(int(args[2]), 3)
+        self.assertEqual(int(args[3]), 1000)
+        self.assertEqual(int(args[4]), 1024)
+        self.assertEqual(int(args[5]), 1)
+
+    def test_oversized_axis_is_rejected(self):
+        from aetherflow.backends.device_reduce import _ReduceMixin
+
+        stub = self._Stub()
+        # pad 必须是 2 的幂：8192 个 float = 32 KiB 通过，8193 补齐到 16384
+        # 就是 64 KiB，超过 48 KiB
+        _ReduceMixin._sort_launch(
+            stub, np.zeros((1, 8192), np.float32), np.empty((1, 8192), np.float32),
+            1, 8192, False,
+        )
+        self.assertEqual(len(stub.calls), 1)
+        with self.assertRaises(BackendCapabilityError):
+            _ReduceMixin._sort_launch(
+                stub, np.zeros((1, 8193), np.float32),
+                np.empty((1, 8193), np.float32), 1, 8193, False,
+            )
+        self.assertEqual(len(stub.calls), 1, "超限时不应发起 launch")
+
+    def test_axis_limits_are_checked_before_touching_cupy(self):
+        from aetherflow.backends.device_reduce import _ReduceMixin
+
+        stub = self._Stub()
+        with self.assertRaises(BackendCapabilityError):
+            _ReduceMixin._op_sort(stub, None, [np.float32(1.0)], {})
+        with self.assertRaises(BackendCapabilityError):
+            _ReduceMixin._op_sort(
+                stub, None, [np.zeros((2, 3), np.float32)], {"axis": (0, 1)}
+            )
+
+
 class TestCudaTransformerBlock(CudaTestCase):
     spec = BlockSpec(d_model=32, num_heads=4, d_ff=64)
 

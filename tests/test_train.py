@@ -21,6 +21,7 @@ from aetherflow import Graph, ReferenceBackend, backward, f16, f32
 from aetherflow.train import (
     SGD,
     Adam,
+    AdamW,
     DataLoader,
     ParameterStore,
     init_array,
@@ -252,6 +253,59 @@ class TestOptimizers(unittest.TestCase):
             Adam(params)
         # f32 参数不受影响
         Adam({"w": np.ones(2, dtype=np.float32)})
+
+    def test_adamw_decays_with_zero_gradient(self):
+        """零梯度下解耦衰减仍然生效，且不经过二阶矩缩放。"""
+        p = {"w": np.array([1.0], dtype=np.float32)}
+        opt = AdamW(p, lr=0.1, weight_decay=0.5)
+        opt.step({"w": np.zeros(1, dtype=np.float32)})
+        np.testing.assert_allclose(p["w"], [0.95], rtol=1e-6)
+        # 对照：Adam 的 L2 把 wd*p 加进梯度，零梯度时 wd*p 会被 v 归一化成
+        # 近似 lr*sign(p)，这是两条口径的实质差异。
+        q = {"w": np.array([1.0], dtype=np.float32)}
+        Adam(q, lr=0.1, weight_decay=0.5).step(
+            {"w": np.zeros(1, dtype=np.float32)}
+        )
+        np.testing.assert_allclose(q["w"], [0.9], atol=1e-5)
+
+    def test_adamw_matches_manual_two_steps(self):
+        """与 PyTorch AdamW 的手算公式逐步对齐（含偏差修正）。"""
+        w0 = np.array([1.0, -2.0], dtype=np.float64)
+        g1 = np.array([0.5, -1.0], dtype=np.float64)
+        g2 = np.array([-0.25, 0.75], dtype=np.float64)
+        lr, wd, b1, b2, eps = 0.1, 0.2, 0.9, 0.999, 1e-8
+
+        p = {"w": w0.astype(np.float32).copy()}
+        opt = AdamW(p, lr=lr, betas=(b1, b2), eps=eps, weight_decay=wd)
+        m = np.zeros_like(w0)
+        v = np.zeros_like(w0)
+        want = w0.copy()
+        for t, g in enumerate((g1, g2), start=1):
+            want = want * (1.0 - lr * wd)
+            m = b1 * m + (1.0 - b1) * g
+            v = b2 * v + (1.0 - b2) * g * g
+            m_hat = m / (1.0 - b1**t)
+            v_hat = v / (1.0 - b2**t)
+            want = want - lr * m_hat / (np.sqrt(v_hat) + eps)
+            opt.step({"w": g.astype(np.float32)})
+        np.testing.assert_allclose(p["w"], want, rtol=1e-5)
+
+    def test_adamw_state_does_not_load_into_adam(self):
+        """两种衰减口径的超参不同，存档不能互相加载。"""
+        p = {"w": np.ones(1, dtype=np.float32)}
+        opt = AdamW(p, lr=0.1, weight_decay=0.1)
+        opt.step({"w": np.ones(1, dtype=np.float32)})
+        state = opt.state_dict()
+        self.assertIs(state["hyper"]["decoupled"], True)
+
+        plain = Adam({"w": np.ones(1, dtype=np.float32)}, lr=0.1, weight_decay=0.1)
+        with self.assertRaisesRegex(ValueError, "超参"):
+            plain.load_state_dict(state)
+        # 反向同理：Adam 的存档没有 decoupled 字段
+        with self.assertRaisesRegex(ValueError, "超参"):
+            AdamW({"w": np.ones(1, dtype=np.float32)}, lr=0.1, weight_decay=0.1).load_state_dict(
+                plain.state_dict()
+            )
 
 
 # --------------------------------------------------------------------------

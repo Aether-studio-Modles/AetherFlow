@@ -1171,6 +1171,61 @@ extern "C" __global__ void topk_mask_select(const %T%* __restrict__ x,
 )
 
 
+# Bitonic sort, one block per row. The row is staged into dynamic shared memory
+# as float; padding is filled with NaN (the largest value), so padding never
+# displaces a real element -- a NaN sentinel compares equal to a real NaN and
+# neither moves. NaN sorts last ascending, first descending, matching numpy.
+SORT_SRC = (
+    PRELUDE
+    + r"""
+__device__ __forceinline__ bool af_sort_gt(float a, float b) {
+    bool na = a != a, nb = b != b;
+    if (na || nb) { return na && !nb; }
+    return a > b;
+}
+
+__device__ __forceinline__ bool af_sort_lt(float a, float b) {
+    bool na = a != a, nb = b != b;
+    if (na || nb) { return nb && !na; }
+    return a < b;
+}
+
+extern "C" __global__ void sort_last(const %T%* __restrict__ x,
+                                     %T%* __restrict__ out,
+                                     long long rows, long long cols,
+                                     long long pad, int descending) {
+    long long row = blockIdx.x;
+    if (row >= rows) { return; }
+    extern __shared__ float buf[];
+    const float sentinel = __int_as_float(0x7fc00000);
+    for (long long i = threadIdx.x; i < pad; i += blockDim.x) {
+        buf[i] = (i < cols) ? %LD%(x[row * cols + i]) : sentinel;
+    }
+    __syncthreads();
+    for (long long k = 2; k <= pad; k <<= 1) {
+        for (long long j = k >> 1; j > 0; j >>= 1) {
+            for (long long i = threadIdx.x; i < pad; i += blockDim.x) {
+                long long ixj = i ^ j;
+                if (ixj > i) {
+                    bool up = ((i & k) == 0);
+                    float a = buf[i], b = buf[ixj];
+                    if (up ? af_sort_gt(a, b) : af_sort_lt(a, b)) {
+                        buf[i] = b;
+                        buf[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (long long i = threadIdx.x; i < cols; i += blockDim.x) {
+        out[row * cols + (descending ? (cols - 1 - i) : i)] = %ST%(buf[i]);
+    }
+}
+"""
+)
+
+
 IM2COL_SRC = (
     PRELUDE
     + r"""
@@ -2365,6 +2420,18 @@ def topk_source() -> str:
     （最大值、并列取小下标），NaN 按 +inf 参与比较。
     """
     return TOPK_SRC
+
+
+def sort_source() -> str:
+    """末维 sort 的手写内核：一 block 一行，共享内存里做 bitonic。
+
+    排序轴在 ``shared`` 里必须是定长且可随机访问，L2 的 ``Shared`` 只能声明
+    静态大小，所以走手写模板。行宽补齐到 2 的幂，补齐位必须是 **NaN** 而不是
+    ``+inf``：比较函数把 NaN 视为最大值，而 ``+inf`` 会被换进数据区。真实的
+    NaN 与哨兵比较不交换，所以前 ``cols`` 个结果不受补齐位影响；升序 NaN 排
+    末尾、降序翻转后排最前，与 ``np.sort`` 一致。
+    """
+    return SORT_SRC
 
 
 def broadcast_binary_source(kind: str) -> Kernel:

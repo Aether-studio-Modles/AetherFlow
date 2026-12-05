@@ -510,3 +510,60 @@ class _ReduceMixin:
                 "topk_mask", flat, out, rows, cols, k, "topk_mask_select"
             )
         return self._topk_result(out, perm, tuple(int(d) for d in x.shape))
+
+    # -- sort ---------------------------------------------------------
+    #
+    # 一 block 一行：把该行搬到共享内存，补齐到 2 的幂后做 bitonic。排序轴
+    # 超过 48 KiB 共享内存时显式拒绝——不退回 O(n²) 串行实现，也不悄悄
+    # 返回未排序结果（DESIGN 5.349 的口径）。非末轴先换到末维复用内核。
+
+    def _op_sort(self, node, args, attrs):
+        cp = self.cp
+        x = args[0]
+        if x.ndim == 0:
+            raise BackendCapabilityError(f"{self._LABEL}的 sort 需要至少一维")
+        axis = attrs.get("axis", -1)
+        if isinstance(axis, (tuple, list)):
+            if len(axis) != 1:
+                raise BackendCapabilityError(
+                    f"{self._LABEL}的 sort 一次只支持一个轴，收到 {axis}"
+                )
+            axis = axis[0]
+        axis = int(axis) % x.ndim
+        descending = bool(attrs.get("descending", False))
+        flat, perm, perm_shape = self._topk_flatten(x, axis)
+        rows, cols = self._last_dim_2d(flat, "sort")
+        out = cp.empty(perm_shape, dtype=flat.dtype)
+        if rows and cols:
+            self._sort_launch(flat, out, rows, cols, descending)
+        return self._topk_result(out, perm, tuple(int(d) for d in x.shape))
+
+    def _sort_launch(self, flat, out, rows: int, cols: int, descending: bool):
+        kernel = self._kernel(
+            ("sort", self._kind(flat)),
+            lambda: self.codegen.render(self.codegen.sort_source(), flat.dtype),
+            "sort_last",
+        )
+        pad = 1
+        while pad < cols:
+            pad <<= 1
+        smem = 4 * pad
+        if smem > 48 * 1024:
+            raise BackendCapabilityError(
+                f"{self._LABEL}的 sort 需要 {smem} 字节共享内存"
+                f"（轴长 {cols} 补齐到 {pad}），超过每块 48 KiB 的上限；"
+                "请先在主机侧切分该轴再排序"
+            )
+        kernel(
+            (rows,),
+            (self._reduce_block("sort", cols),),
+            (
+                flat,
+                out,
+                np.int64(rows),
+                np.int64(cols),
+                np.int64(pad),
+                np.int32(1 if descending else 0),
+            ),
+            shared_mem=smem,
+        )

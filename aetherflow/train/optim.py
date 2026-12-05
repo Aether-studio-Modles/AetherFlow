@@ -20,7 +20,7 @@ import numpy as np
 
 from ._arrays import array_module, to_host
 
-__all__ = ["Optimizer", "SGD", "Adam"]
+__all__ = ["Optimizer", "SGD", "Adam", "AdamW"]
 
 
 def _host_copy(arr) -> np.ndarray:
@@ -380,7 +380,15 @@ class Adam(Optimizer):
 
     偏差修正不是可选项：第一步 ``m`` 是 ``(1-beta1)*g``，不修正时更新量
     只有应有值的 1/10（默认 beta1=0.9），学习率实际上被悄悄缩小了一个量级。
+
+    ``weight_decay`` 默认是 L2 口径（加到梯度上）；``AdamW`` 把
+    ``decoupled_weight_decay`` 置 True，改成直接收缩参数。两者不能混用，
+    否则同一份存档加载到另一个优化器会得到不同的轨迹。
     """
+
+    #: 是否使用解耦权重衰减（AdamW）。子类覆写，不通过构造参数切换：
+    #: 两种口径的更新语义不同，用布尔开关会让存档里的超参看起来一样。
+    decoupled_weight_decay = False
 
     def __init__(
         self,
@@ -453,11 +461,21 @@ class Adam(Optimizer):
             self._m[name] = m
             self._v[name] = v
 
+        # 解耦衰减在更新前先收缩参数；L2 口径则把衰减项加进梯度（融合内核
+        # 自己算）。两者只差这一处，后面的偏差修正与自适应步长完全相同。
+        decay = 0.0
+        if self.weight_decay:
+            if self.decoupled_weight_decay:
+                param *= 1.0 - self.lr * self.weight_decay
+            else:
+                decay = float(self.weight_decay)
+
         # 设备容器可以提供 ``adam_update``：一次内核完成这一步的全部算术。
         # 逐元素走 ufunc 时，一个参数要发十几次小内核，launch 开销在小模型
         # 上能占到单步的百分之几；融合后每个参数只剩一次。内核自己算
         # weight decay，所以这里传**原始**梯度——先做 `g + wd*p` 等于让每个
-        # 参数白白多发两次内核，融合的收益当场少一大截。
+        # 参数白白多发两次内核，融合的收益当场少一大截。解耦口径下参数已经
+        # 收缩过，内核的 wd 传 0。
         fused = getattr(xp, "adam_update", None)
         if fused is not None:
             # 参数与两个矩都常驻，身份不变；梯度每步是新数组，布局必须
@@ -480,15 +498,15 @@ class Adam(Optimizer):
                 fused(
                     param, grad, m, v,
                     float(self.lr), float(self.beta1), float(self.beta2),
-                    float(self.eps), float(self.weight_decay),
+                    float(self.eps), decay,
                     float(1.0 - math.pow(self.beta1, t)),
                     float(1.0 - math.pow(self.beta2, t)),
                 )
                 return
 
         g = grad
-        if self.weight_decay:
-            g = g + self.weight_decay * param
+        if decay:
+            g = g + decay * param
 
         m *= self.beta1
         m += (1.0 - self.beta1) * g
@@ -499,3 +517,33 @@ class Adam(Optimizer):
         m_hat = m / (1.0 - math.pow(self.beta1, t))
         v_hat = v / (1.0 - math.pow(self.beta2, t))
         param -= self.lr * m_hat / (xp.sqrt(v_hat) + self.eps)
+
+
+class AdamW(Adam):
+    """AdamW：解耦权重衰减。
+
+    ``p ← p - lr * wd * p`` 与自适应步长分开做（PyTorch ``AdamW`` 的口径），
+    而 ``Adam`` 的 ``weight_decay`` 是加进梯度的 L2。``weight_decay`` 非零时
+    两条轨迹不同：L2 会被二阶矩缩放，解耦项不会。
+
+    默认 ``weight_decay=0.01``，与 PyTorch 一致；``Adam`` 默认 0，保持既有
+    行为不变。存档里多一个 ``decoupled`` 超参，Adam 与 AdamW 的状态不能互相
+    加载——否则同一份动量会按另一种衰减口径继续跑。
+    """
+
+    decoupled_weight_decay = True
+
+    def __init__(
+        self,
+        params: MutableMapping[str, np.ndarray],
+        lr: float = 0.001,
+        betas: tuple = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+    ) -> None:
+        super().__init__(
+            params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay
+        )
+
+    def hyperparams(self) -> dict:
+        return {**super().hyperparams(), "decoupled": True}

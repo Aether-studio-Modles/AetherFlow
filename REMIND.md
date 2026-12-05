@@ -3791,3 +3791,39 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
 **明确没做**：5D `bicubic` / `antialias`（PyTorch 同样不支持，构图期拒绝）；
 5D 真机执行验证（本机无 GPU，只有渲染与公式仿真，conformance 的设备路径
 需在 GPU 机器上跑）。
+
+## 5.54 AdamW 与设备端 sort（2026-12-05）
+
+**AdamW**（`train/optim.py`）：
+- `Adam` 的 `weight_decay` 保持 L2 语义（加进梯度）；新增 `AdamW(Adam)`，
+  类属性 `decoupled_weight_decay = True`，更新前先 `param *= 1 - lr * wd`，
+  再以 `decay=0` 走既有 Adam 路径。融合内核与逐元素路径共用同一分支。
+- `AdamW.__init__` 默认 `weight_decay=0.01`（与 PyTorch 一致）；
+  `hyperparams()` 多一个 `"decoupled": True`。一致性校验因此会拒绝
+  Adam / AdamW 存档互载（抛 `ValueError`，匹配"超参"）。
+- 从 `aetherflow.train` 导出。三条单测：零梯度时 AdamW 一步 1.0→0.95、
+  Adam L2 一步 1.0→0.9；两步手算对拍 `rtol=1e-5`；存档互载被拒。
+
+**设备端 sort**（`backends/device_reduce.py` + `cuda/codegen.py`）：
+- 新增手写模板 `SORT_SRC` / `sort_source()`：一 block 一行，行搬进动态
+  共享内存，补齐到 2 的幂后做 bitonic；`af_sort_gt` / `af_sort_lt` 把 NaN
+  视为最大值。升序 NaN 排末尾，`descending` 在写回时反向索引，与参考层
+  "升序结果整体反转"一致（并列顺序也保留）。
+- 新增 `_op_sort` / `_sort_launch`：复用 topk 的 `_topk_flatten` /
+  `_last_dim_2d` / `_topk_result`，非末轴先置换到末维再还原；空行 / 空轴
+  不发起 launch。`GPU_OPS` 加入 `"sort"`，HIP 经 `__getattr__` 自动复用。
+- **踩坑**：补齐哨兵首版用 `+inf`，而比较函数把 NaN 当最大值，`+inf`
+  会被换进数据区（仿真输出 `inf`）。改成 `__int_as_float(0x7fc00000)`
+  （NaN）后，真实 NaN 与哨兵不交换，前 `cols` 个结果不受污染。
+- **边界**：共享内存 `4 * pad`，上限 48 KiB。pad 必须是 2 的幂，所以
+  f32 轴长上限是 8192（`4*8192=32 KiB`）；8193 会补齐到 16384
+  （64 KiB）并显式抛 `BackendCapabilityError`，不退回串行排序。
+- **验证**：临时仿真复刻 bitonic 逻辑 vs `np.sort`，长度
+  `[0,1,2,3,5,8,13,17,33,64,100]` × 20 次 × 升/降序 + 并列值，共 442 例，
+  `bad 0`；脚本用完即删。正式单测 `TestDeviceSortKernel` 4 条：
+  f32/f16 渲染（`sort_last` / `af_sort_*` / `af_ld_h` / `af_st_h` / NaN
+  哨兵 / 无占位符残留）、HIP f16 方言、pad 与 descending 参数、8192 通过
+  / 8193 拒绝、0 维与多轴在触到 cupy 前拒绝。
+- **明确没做**：sort 真机执行（本机无 GPU，只有渲染与仿真）；bf16 sort
+  （不在 `BF16_OPS`）；轴长 >8192 的排序（显式拒绝）。
+- 全量回归 `4046 tests / OK / 499 skipped`，ruff 0.17.6 通过。
