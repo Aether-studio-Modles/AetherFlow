@@ -1226,6 +1226,79 @@ extern "C" __global__ void sort_last(const %T%* __restrict__ x,
 )
 
 
+# Argsort: the same bitonic network as SORT_SRC, but each lane carries its
+# original index alongside the value, and both are swapped together. Ties are
+# broken by index (ascending: ia > ib means "a goes after b"), which makes the
+# result the stable argsort; two NaNs also compare by index so padding (NaN,
+# index >= cols) always lands after real NaNs. Descending is the ascending
+# result written back reversed, matching the reference's np.flip.
+ARGSORT_SRC = (
+    PRELUDE
+    + r"""
+__device__ __forceinline__ bool af_argsort_gt(float a, int ia,
+                                              float b, int ib) {
+    bool na = a != a, nb = b != b;
+    if (na || nb) {
+        if (na != nb) { return na; }
+        return ia > ib;
+    }
+    return (a > b) || (a == b && ia > ib);
+}
+
+__device__ __forceinline__ bool af_argsort_lt(float a, int ia,
+                                              float b, int ib) {
+    bool na = a != a, nb = b != b;
+    if (na || nb) {
+        if (na != nb) { return nb; }
+        return ia < ib;
+    }
+    return (a < b) || (a == b && ia < ib);
+}
+
+extern "C" __global__ void argsort_last(const %T%* __restrict__ x,
+                                        int* __restrict__ out,
+                                        long long rows, long long cols,
+                                        long long pad, int descending) {
+    long long row = blockIdx.x;
+    if (row >= rows) { return; }
+    // Layout: pad floats for values, then pad ints for indices.
+    extern __shared__ float dyn[];
+    float* buf = dyn;
+    int* ibuf = (int*)(dyn + pad);
+    const float sentinel = __int_as_float(0x7fc00000);
+    for (long long i = threadIdx.x; i < pad; i += blockDim.x) {
+        buf[i] = (i < cols) ? %LD%(x[row * cols + i]) : sentinel;
+        ibuf[i] = (int)i;
+    }
+    __syncthreads();
+    for (long long k = 2; k <= pad; k <<= 1) {
+        for (long long j = k >> 1; j > 0; j >>= 1) {
+            for (long long i = threadIdx.x; i < pad; i += blockDim.x) {
+                long long ixj = i ^ j;
+                if (ixj > i) {
+                    bool up = ((i & k) == 0);
+                    float a = buf[i], b = buf[ixj];
+                    int ia = ibuf[i], ib = ibuf[ixj];
+                    if (up ? af_argsort_gt(a, ia, b, ib)
+                           : af_argsort_lt(a, ia, b, ib)) {
+                        buf[i] = b;
+                        buf[ixj] = a;
+                        ibuf[i] = ib;
+                        ibuf[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (long long i = threadIdx.x; i < cols; i += blockDim.x) {
+        out[row * cols + (descending ? (cols - 1 - i) : i)] = ibuf[i];
+    }
+}
+"""
+)
+
+
 IM2COL_SRC = (
     PRELUDE
     + r"""
@@ -2432,6 +2505,16 @@ def sort_source() -> str:
     末尾、降序翻转后排最前，与 ``np.sort`` 一致。
     """
     return SORT_SRC
+
+
+def argsort_source() -> str:
+    """末维 argsort 的手写内核：与 ``sort_source`` 同一 bitonic 网络。
+
+    每个元素额外携带原下标，比较交换时值与下标一起换；并列值按下标定序，
+    因此结果就是**稳定** argsort。值与索引各占 ``4 * pad`` 字节共享内存，
+    预算是 sort 的两倍（轴长上限 4096，见 ``GPU_OPS`` 的说明）。
+    """
+    return ARGSORT_SRC
 
 
 def broadcast_binary_source(kind: str) -> Kernel:

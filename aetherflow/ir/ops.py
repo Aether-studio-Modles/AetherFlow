@@ -5773,6 +5773,54 @@ register(
 )
 
 
+def _infer_argsort(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    """``argsort`` 输出置换下标，形状与输入相同，dtype 固定 I32。
+
+    形状不随 axis 变化（与 sort / cumsum 不同）：输出与原张量同形，只是每个
+    位置上的值换成了"该位置应排第几（或来自哪个下标）"。固定 I32 是项目里
+    下标的统一承载类型，避免不同后端各用 int32 / int64。
+    """
+    if len(inputs) != 1:
+        raise ValueError(f"argsort 需要 1 个输入，得到 {len(inputs)}")
+    t = inputs[0]
+    axes = _norm_axes(attrs.get("axis", -1), t.rank)
+    if len(axes) != 1:
+        raise ValueError(f"argsort 只接受一个轴，得到 {axes}")
+    desc = attrs.get("descending", False)
+    if not isinstance(desc, bool):
+        raise TypeError(f"argsort 的 descending 必须是 bool，得到 {desc!r}")
+    return TensorType(DType.I32, t.shape)
+
+
+def _ref_argsort(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """沿单个轴返回**稳定**排序的置换下标：按 ``(是否 NaN, 值, 原下标)`` 升序。
+
+    稳定是刻意的：并列值必须按原下标升序，否则同一份输入在不同后端上会给出
+    不同的置换（两者都"正确"，但无法对拍）。``descending`` 与 ``sort`` 同一
+    口径——升序结果整体反转，于是值降序、并列值的下标也降序。
+
+    NaN 的位置由 ``np.argsort`` 的稳定排序决定（升序在末尾），与 ``np.sort``
+    一致；``kind="stable"`` 不能省，默认的 introsort 对并列值不保证顺序。
+    """
+    axis = _norm_axes(attrs.get("axis", -1), args[0].ndim)[0]
+    out = np.argsort(args[0], axis=axis, kind="stable")
+    if attrs.get("descending", False):
+        out = np.flip(out, axis=axis)
+    return out.astype(np.int32)
+
+
+register(
+    Op(
+        name="argsort",
+        infer=_infer_argsort,
+        reference=_ref_argsort,
+        attrs_schema=("axis", "descending"),
+        doc="沿单个轴返回稳定排序的置换下标（i32，与输入同形）；NaN 升序排末尾、"
+        "降序排最前，并列值按下标保持/反转。不可导：下标不是连续量",
+    )
+)
+
+
 # --------------------------------------------------------------------------
 # 前缀和 / 三角掩码
 # --------------------------------------------------------------------------

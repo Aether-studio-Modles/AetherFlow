@@ -1485,6 +1485,21 @@ def _sort(shape: tuple = (4, 7), axis: int = -1, descending: bool = False):
     return build
 
 
+def _argsort(shape: tuple = (4, 7), axis: int = -1, descending: bool = False):
+    def build(rng):
+        g = Graph("argsort")
+        x = g.input("x", f32[shape])
+        g.output(
+            g.add_node("argsort", [x], {"axis": axis, "descending": descending}), "y"
+        )
+        # 并列值：稳定 argsort 必须按下标升序，降序时整体反转成下标降序
+        feed = _f32(rng, shape)
+        feed[..., 0] = feed[..., 1]
+        return g, {"x": feed}
+
+    return build
+
+
 def _logsumexp(shape: tuple = (3, 4, 5), axis: int = -1, keepdims: bool = False):
     def build(rng):
         g = Graph("logsumexp")
@@ -2593,6 +2608,11 @@ def default_cases() -> List[Case]:
               note="只输出值、不输出下标：因此排序不可导，反向必须报规则缺失"),
         _case("sort_descending_axis0", _sort(shape=(5, 3), axis=0, descending=True),
               note="降序 + 非末轴：反转必须只发生在目标轴上"),
+        _case("argsort_ascending", _argsort(), rtol=0.0, atol=0.0,
+              note="输出 i32 置换下标：必须精确相等，并列值按下标升序（稳定）"),
+        _case("argsort_descending_axis0",
+              _argsort(shape=(5, 3), axis=0, descending=True), rtol=0.0, atol=0.0,
+              note="降序 + 非末轴：升序结果整体反转，并列值的下标也随之降序"),
         _case("logsumexp_last", _logsumexp(),
               note="幅度 8：不减最大值的朴素 exp 会溢出，稳定化必须生效"),
         _case("logsumexp_axis1_keepdims", _logsumexp(shape=(3, 4, 5), axis=1, keepdims=True),

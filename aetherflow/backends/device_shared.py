@@ -147,6 +147,10 @@ GPU_OPS: FrozenSet[str] = frozenset(
         # 不退回 O(n²) 串行实现。
         "argmin",
         "sort",
+        # 5.55：argsort 与 sort 共用 bitonic 网络，额外携带原下标（值与索引
+        # 一起交换，并列按下标定序 = 稳定排序）。共享内存是 8*pad，48 KiB
+        # 上限下轴长 ≤ 4096（sort 是 4*pad，≤8192）；超限显式拒绝。
+        "argsort",
         "topk_values",
         "topk_indices",
         "topk_mask",

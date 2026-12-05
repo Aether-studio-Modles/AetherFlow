@@ -1446,6 +1446,81 @@ class TestSort(unittest.TestCase):
             g.sort(x, axis=(0, 1))
 
 
+class TestArgSort(unittest.TestCase):
+    """``argsort``：输出 i32 置换下标，稳定排序，不可导。"""
+
+    def test_forward_matches_numpy_stable(self):
+        rng = np.random.default_rng(11)
+        xs = rng.standard_normal((3, 4, 5))
+        g = Graph("argsort_last")
+        x = g.input("x", f64[3, 4, 5])
+        g.output(g.argsort(x), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_array_equal(
+            out, np.argsort(xs, axis=-1, kind="stable")
+        )
+        self.assertEqual(out.dtype, np.int32)
+
+    def test_middle_axis_matches_numpy(self):
+        rng = np.random.default_rng(12)
+        xs = rng.standard_normal((4, 6, 2))
+        g = Graph("argsort_mid")
+        x = g.input("x", f64[4, 6, 2])
+        g.output(g.argsort(x, axis=1), "y")
+        np.testing.assert_array_equal(
+            _run(g, {"x": xs})["y"], np.argsort(xs, axis=1, kind="stable")
+        )
+
+    def test_ties_are_broken_by_index(self):
+        """并列值不是"随便排"：稳定排序必须按原下标升序给出唯一答案。"""
+        xs = np.array([[2.0, 1.0, 2.0, 1.0], [5.0, 5.0, 5.0, 5.0]])
+        g = Graph("argsort_tie")
+        x = g.input("x", f64[2, 4])
+        g.output(g.argsort(x, axis=1), "y")
+        np.testing.assert_array_equal(
+            _run(g, {"x": xs})["y"], np.array([[1, 3, 0, 2], [0, 1, 2, 3]])
+        )
+
+    def test_descending_is_reversed_ascending(self):
+        rng = np.random.default_rng(13)
+        xs = rng.standard_normal((5, 4))
+        xs[0] = xs[1]  # 并列值：降序必须把升序结果整体反转（下标也反转）
+        g = Graph("argsort_desc")
+        x = g.input("x", f64[5, 4])
+        g.output(g.argsort(x, axis=0, descending=True), "y")
+        want = np.argsort(xs, axis=0, kind="stable")[::-1]
+        np.testing.assert_array_equal(_run(g, {"x": xs})["y"], want)
+
+    def test_nan_sorts_last_ascending_first_descending(self):
+        xs = np.array([[np.nan, 1.0, np.nan, 0.0]])
+        want = np.argsort(xs, axis=1, kind="stable")
+        g = Graph("argsort_nan")
+        x = g.input("x", f64[1, 4])
+        g.output(g.argsort(x, axis=1), "y")
+        np.testing.assert_array_equal(_run(g, {"x": xs})["y"], want)
+        g2 = Graph("argsort_nan_desc")
+        x2 = g2.input("x", f64[1, 4])
+        g2.output(g2.argsort(x2, axis=1, descending=True), "y")
+        np.testing.assert_array_equal(
+            _run(g2, {"x": xs})["y"], np.flip(want, axis=1)
+        )
+
+    def test_has_no_gradient_rule(self):
+        g = Graph("argsort_nograd")
+        x = g.input("x", f64[4])
+        g.output(g.argsort(x), "y")
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[g.find("x")])
+
+    def test_rejects_bad_attrs(self):
+        g = Graph("argsort_bad")
+        x = g.input("x", f64[4])
+        with self.assertRaises(TypeError):
+            g.argsort(x, descending="yes")
+        with self.assertRaises(ValueError):
+            g.argsort(x, axis=(0, 1))
+
+
 class TestArgMin(unittest.TestCase):
     """``argmin``：输出 i32，并列取第一次出现，不可导。"""
 

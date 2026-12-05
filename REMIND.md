@@ -3827,3 +3827,41 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
 - **明确没做**：sort 真机执行（本机无 GPU，只有渲染与仿真）；bf16 sort
   （不在 `BF16_OPS`）；轴长 >8192 的排序（显式拒绝）。
 - 全量回归 `4046 tests / OK / 499 skipped`，ruff 0.17.6 通过。
+
+## 5.55 argsort（参考层 + 设备端，2026-12-05）
+
+**语义**：
+- 沿单轴返回置换下标，输出 i32、与输入同形；不可导（下标不是连续量，
+  vjp 留 None，接进损失在 backward 时明确报错）。
+- 升序按 `(是否 NaN, 值, 原下标)` 字典序 = **稳定**：并列值按下标升序，
+  NaN 排末尾。`descending` 与 sort 同口径——升序结果整体反转（值降序、
+  并列下标降序）。
+- 参考实现 `np.argsort(kind="stable")` + `np.flip`；`kind` 不能省，
+  默认 introsort 对并列值不保序。
+
+**设备端**（`cuda/codegen.py` + `device_reduce.py`）：
+- 新增 `ARGSORT_SRC` / `argsort_source()`，bitonic 网络与 SORT_SRC 相同；
+  每个 lane 额外携带原下标，`af_argsort_gt/lt` 在值相等时比较下标
+  （升序 `ia > ib`、降序 `ia < ib`），交换时值与下标一起换。两个 NaN
+  也按下标比较，因此补齐区的哨兵 NaN（下标 ≥ cols）永远排在真实 NaN 后。
+- 新增 `_op_argsort` / `_argsort_launch`，复用 `_topk_flatten` /
+  `_last_dim_2d` / `_topk_result`；输出 `cp.int32`。`GPU_OPS` 加
+  `"argsort"`，HIP 自动复用。
+- **补漏**：5.54 的 sort 只落到 `GPU_OPS` 与 `_op_sort`，忘了在
+  `_register_kernels` 里 `r.register("sort", ...)`——有 GPU 的机器上
+  `CudaBackend()` 会因 `capabilities() != self._OPS` 直接抛错。本次一并
+  补上，与 argsort 的注册放在一起。
+- **边界**：共享内存 `8 * pad`（值 4*pad + 索引 4*pad），48 KiB 下 pad
+  最大 4096，即轴长上限 4096；4097 补齐到 8192（64 KiB）显式抛
+  `BackendCapabilityError`，不降级。
+- **验证**：临时 numpy 仿真严格复刻 bitonic（36 种长度 × 12 组随机 ×
+  升/降序，含 NaN 与大量并列值），共 864 例 `bad 0`，脚本用完即删。
+  正式单测：`TestArgSort` 7 条（末轴/中间轴对拍、并列按下标、降序反转、
+  NaN 位置、dtype i32、不可导、坏属性）；`TestDeviceArgsortKernel` 4 条
+  （f32/f16/HIP 渲染、pad 与 descending 转发、4096 通过 / 4097 拒绝、
+  0 维与多轴在触到 cupy 前拒绝）。conformance 加 2 条（升序含并列、
+  降序非末轴，`rtol=atol=0`）。
+- **明确没做**：真机执行（本机无 GPU）；bf16 argsort（不在 `BF16_OPS`）；
+  轴长 >4096（显式拒绝）。
+- 全量回归 `4057 tests / OK / 499 skipped`（新增 7 + 4 条），ruff 0.17.6
+  通过。

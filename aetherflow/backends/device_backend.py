@@ -534,6 +534,8 @@ class DeviceBackend(
         r.register("reduce_all", self._op_reduce_all)
         r.register("argmax", self._op_argmax)
         r.register("argmin", self._op_argmin)
+        r.register("sort", self._op_sort)
+        r.register("argsort", self._op_argsort)
         r.register("topk_values", self._op_topk_values)
         r.register("topk_indices", self._op_topk_indices)
         r.register("topk_mask", self._op_topk_mask)
