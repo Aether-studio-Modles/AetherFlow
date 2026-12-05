@@ -89,6 +89,10 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
     ``recompute_scale_factor=True`` 或 ``align_corners=True`` 时 PyTorch 改回
     size 口径，此时 ``RH/RW`` 返回 None，内核走 size 的整数坐标路径。
 
+    scale 口径下若某轴 ``floor(in*scale) == in``，4D nearest / bilinear 与
+    全部抗锯齿模式返回 ``RH=1``（原样拷贝），非抗锯齿 bicubic 仍为 ``1/scale``
+    ——这是 PyTorch 实测口径，与参考层 5.51 的 ``same_size_identity`` 对齐。
+
     ``antialias=True`` 时坐标一律走浮点 ``s`` 口径（核宽随 ``s`` 展宽），
     所以 ``RH/RW`` 始终给出：size 口径下是 ``in/out``，scale 口径下是
     ``1/scale``。``recompute_scale_factor=True`` 时输出按 scale 定、坐标按
@@ -146,7 +150,17 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
         if antialias:
             return mode, align, oh, ow, in_h / oh, in_w / ow, True
         return mode, align, oh, ow, None, None, False
-    return mode, align, oh, ow, 1.0 / scale[0], 1.0 / scale[1], antialias
+    rh = 1.0 / scale[0]
+    rw = 1.0 / scale[1]
+    # 实测 PyTorch：scale 口径下 ``floor(in*s) == in`` 的轴，4D nearest /
+    # bilinear 与全部抗锯齿模式走原样拷贝（坐标即原位，等价 ``RH=1``）；
+    # 只有非抗锯齿的 bicubic 仍按 ``1/scale`` 取坐标。参考层在 5.51 已按同一
+    # 口径处理，设备端必须跟上，否则同一条图在两端语义分叉。
+    if oh == in_h and (antialias or mode != "bicubic"):
+        rh = 1.0
+    if ow == in_w and (antialias or mode != "bicubic"):
+        rw = 1.0
+    return mode, align, oh, ow, rh, rw, antialias
 
 
 class _PoolMixin:

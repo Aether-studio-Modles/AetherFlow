@@ -3703,3 +3703,34 @@ align / recompute 前向与 2 组反向 scatter 上与 torch 逐位一致）**�
 显式拒绝）；设备端 5D 内核（`_op_interpolate` / `_op_interpolate_backward`
 的秩检查显式报 `BackendCapabilityError`，参考后端完整承接，conformance
 记为 refused 合规）。
+
+
+## 5.52 设备端 interpolate 的 out==in scale 口径对齐
+
+**问题**：5.51 修正参考层 `_interp_axis` 的 out==in 特例后，设备调度层
+`_interp_geometry` 仍无条件返回 `1/scale`。同一条 4D 图在参考后端与设备后端
+会在"scale 上采样且 floor(in*s)==in"的轴上分叉：参考输出原值，设备按
+`1/scale` 偏移。这属于跨层语义不一致，必须在设备侧同步。
+
+**实测（torch 2.13.0+cpu，4D，独立逐轴探针）**：
+- 非抗锯齿：`nearest` / `bilinear` 在 out==in 轴原样拷贝；`bicubic` 仍按
+  `1/scale`（in=4、sf=1.2 时首格 `-0.0525`）。
+- 抗锯齿：`bilinear` / `bicubic` 在 out==in 轴都原样拷贝（AA 内核的早退）。
+- `size` / `align_corners` / `recompute_scale_factor` 走 in/out 比例，
+  out==in 时天然恒等，不需要特例。
+
+**做法**：`_interp_geometry` 的 scale 分支在 `oh == in_h` / `ow == in_w` 时把
+对应 `RH` / `RW` 置 `1.0`，条件是 `antialias or mode != "bicubic"`；size 与
+align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in 时 s 从
+`1/1.2≈0.833` 变成 `1` 并不改变 tap 数（都是 4 / 6），只把坐标归位。
+
+**验证**：
+- 新增 `test_device_geometry_scale_identity_axis`：覆盖 nearest / bilinear /
+  非 AA bicubic / AA bilinear / AA bicubic 五种口径。
+- `tests.test_ops_extra.TestInterpolate` 37 条 OK。
+- 全量回归 `4037 tests / OK / 499 skipped`；ruff 0.17.6 通过。
+- 临时探针 `_tmp_aa_identity.py` 用完即删，结论并入本章。
+
+**仍缺**（明确没做）：设备端 5D 内核（nearest / trilinear 前向 + 反向）。
+当前 5D 在设备端按 `BackendCapabilityError` 显式拒绝，参考后端与 conformance
+完整承接；5D `bicubic` / `antialias` 与 PyTorch 一样不支持。

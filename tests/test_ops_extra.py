@@ -2239,6 +2239,33 @@ class TestInterpolate(unittest.TestCase):
                 {"size": (6, 6), "scale_factor": (1.7, 1.3)}, "t", 4, 5
             )
 
+    def test_device_geometry_scale_identity_axis(self):
+        # 设备端的 RH/RW 必须与参考层的 out==in 口径一致，否则同一条图在
+        # CPU（设备调度）与参考后端上会给出不同结果。
+        from aetherflow.backends.device_pool import _interp_geometry
+
+        # in=(4,5)、sf=(1.2,1.5) → out=(4,7)：H 轴 floor(4*1.2)==4 恒等。
+        for mode in ("nearest", "bilinear"):
+            got = _interp_geometry(
+                {"scale_factor": (1.2, 1.5), "mode": mode}, "t", 4, 5
+            )
+            self.assertEqual(got[2], 4)
+            self.assertEqual(got[4], 1.0)
+            self.assertAlmostEqual(got[5], 1.0 / 1.5)
+        # 非抗锯齿 bicubic 没有这条早退。
+        got = _interp_geometry(
+            {"scale_factor": (1.2, 1.5), "mode": "bicubic"}, "t", 4, 5
+        )
+        self.assertAlmostEqual(got[4], 1.0 / 1.2)
+        # 抗锯齿的 bilinear / bicubic 同样原样。
+        for mode in ("bilinear", "bicubic"):
+            got = _interp_geometry(
+                {"scale_factor": (1.2, 1.5), "mode": mode, "antialias": True},
+                "t", 4, 5,
+            )
+            self.assertEqual(got[4], 1.0)
+            self.assertAlmostEqual(got[5], 1.0 / 1.5)
+
     def test_antialias_forward_matches_independent_implementation(self):
         rng = np.random.default_rng(53)
         cases = (
