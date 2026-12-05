@@ -49,6 +49,7 @@ from aetherflow.tuning import (
     AllRejectedError,
     ConfigStore,
     TuningRecord,
+    matmul_signature,
     tune,
     tune_paired,
     tune_replicated,
@@ -183,6 +184,19 @@ def _sig(*shapes, dtype="f32") -> Dict[str, object]:
     return {"dtype": dtype, "inputs": [list(shape) for shape in shapes]}
 
 
+def _matmul(a_shape, b_shape):
+    """批量矩阵乘：三种展开方式（auto / strided / loop）结果逐位相同。"""
+
+    def build(rng):
+        g = Graph("matmul")
+        a = g.input("a", f32[a_shape])
+        b = g.input("b", f32[b_shape])
+        g.output(g.add_node("matmul", [a, b]), "y")
+        return g, {"a": _f32(rng, a_shape, 0.05), "b": _f32(rng, b_shape, 0.05)}
+
+    return build
+
+
 TUNE_CASES: Tuple[TuneCase, ...] = (
     TuneCase("add_same_1m", "add", _binary("add", (1024, 1024)), _sig((1024, 1024), (1024, 1024))),
     TuneCase(
@@ -217,6 +231,22 @@ TUNE_CASES: Tuple[TuneCase, ...] = (
         "layernorm",
         _layernorm((256, 2048)),
         _sig((256, 2048), (2048,), (2048,)),
+    ),
+    # 5.39：matmul 的旋钮是批量维展开方式，签名必须走 ``matmul_signature``，
+    # 执行期 ``_resolve_matmul_mode`` 查的就是这一份；用 ``_sig`` 拼出来的
+    # 键永远不命中。两条用例分别压住"两侧都有批量维"与"权重侧整批广播"：
+    # 前者 loop 是逐 batch 的 16 次 GEMM，后者 loop 还能省掉物化权重副本。
+    TuneCase(
+        "matmul_batched",
+        "matmul",
+        _matmul((4, 4, 256, 512), (4, 4, 512, 256)),
+        matmul_signature((4, 4, 256, 512), (4, 4, 512, 256), dtype="float32"),
+    ),
+    TuneCase(
+        "matmul_broadcast",
+        "matmul",
+        _matmul((4, 4, 256, 512), (1, 1, 512, 256)),
+        matmul_signature((4, 4, 256, 512), (1, 1, 512, 256), dtype="float32"),
     ),
 )
 

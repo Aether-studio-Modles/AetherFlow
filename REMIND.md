@@ -3123,5 +3123,63 @@ tiled 的三个旋钮）；不支持库指定 `cudnn`；执行计划的 `_winogr
 hipBLAS 调用的组织方式；不把 `mode` 放进 `tuning/cost.py` 的搜索空间；
 不改离线搜索脚本的默认空间（库里写什么由调用方决定）。
 
+## 5.39 matmul 的展开方式进离线调优空间
+
+**问题**：5.38 让配置库能在执行期覆盖 matmul 的 `mode`，但搜索侧还看不到
+它——`tunable_ops()` 里没有 matmul，`tuning_space("matmul")` 会当成坏算子
+报错，`benchmarks/tune.py` 也没有 matmul 用例。结果是 `mode` 只能靠手写
+配置库或构造参数落地，"测出来哪个快"与"写进库"之间没有闭环。
+
+另外核对签名时发现：tune.py 的 `_sig` 一直拼的是
+`{"dtype": "f32", "inputs": [...]}`，而执行期 5.333 起用的是
+`block_signature` 的 `{"dtype": "float32", "work": ..., "vec": ...}`，
+两边**不同源**；本轮新增的 matmul 用例因此走 `matmul_signature`，
+保证写进去的键执行期能命中。把全部旧用例统一到 `block_signature` 要复刻
+执行期的 `work` / `vec` 推导，不在本轮范围，已记在"明确没做"。
+
+**做法**：
+
+- `device_shared.py` 增加 `_MATMUL_OP = "matmul"`，`_ALL_TUNABLE_OPS`
+  并入它；`tunable_ops()` 因此自动包含 matmul，`_require_tunable` 不受影响
+  （matmul 拧的不是 block）。
+- `tuning_space("matmul")` 返回单参数 `mode`，候选是
+  `(当前生效值,) + 其余 MATMUL_MODES`。`auto` 也在候选里：它表示"按判据
+  自动"，不是像 `block=None` 那样"撤掉覆盖"。
+- `set_tuning("matmul", {"mode": ...})` 走新增的 `_set_matmul_tuning`：
+  未知参数、缺 `mode`、非法值（含 `None`）当场报错；合法值直接写
+  `self.matmul_mode`，与 `_resolve_matmul_mode` 的"显式优先"共用同一字段，
+  不新增一层查找。
+- 构造参数被记为基线 `_matmul_mode_base`：`clear_tuning("matmul")` 与
+  `clear_tuning()` 撤回到它，而不是硬编码回 `auto`；`tuning_config()`
+  只在当前值与基线不同时才报 `{"matmul": {"mode": ...}}`。
+- `benchmarks/tune.py` 新增两条用例：
+  `matmul_batched`（两侧都有 `(4,4)` 批量维）与 `matmul_broadcast`
+  （权重侧整批广播），签名都用 `matmul_signature(..., dtype="float32")`。
+  两者都是单算子图，`apply_and_verify` 的严格对拍成立——三种 mode 只是
+  展开方式不同，结果逐位一致。
+
+**验证**：
+
+- `tests/test_schedule_policy.py` 新增 6 条：matmul 在 `tunable_ops` 里、
+  空间含三种候选且首候选是当前值、`set_tuning` 生效并进快照、四类坏配置
+  （未知键 / 缺 mode / 未知值 / `None`）报错、`clear_tuning` 回到构造基线
+  （单算子与全局各一次）、以及**离线签名往返**：用 `matmul_signature`
+  写库 → `set_schedule` → `_resolve_matmul_mode` 命中 `loop` 且 `hit=1`。
+  单文件 `62 tests OK`。
+- 全量回归：`3955 tests / OK / 491 skipped`，0 失败。
+- WSL HIP（RX 7650 GRE / gfx1100）冒烟：`tuning_space("matmul")` 给出
+  `('auto', 'strided', 'loop')`；`set_tuning` 写 `loop` 后快照为
+  `{"matmul": {"mode": "loop"}}`，与默认路径输出 `array_equal`、
+  max diff 0.0；`clear_tuning` 后 `matmul_mode == "auto"`、快照为空。
+- `benchmarks/tune.py` 的两条 matmul 用例可独立构建（各 1 个节点），
+  签名与 `matmul_signature` 逐字段相同；ruff 通过。
+- `README.md` 调优段与差距段同步。
+
+**明确没做**：conv2d 的 `impl` 仍未进调优空间——不同实现（im2col /
+implicit / winograd）的累加顺序不同，`apply_and_verify` 的严格对拍会
+误报，需要先给"实现类旋钮"单独定义验收口径；旧用例的 `_sig` 尚未统一
+到 `block_signature`（要复刻执行期的 `work` / `vec` 推导）；`mode`
+仍不进 `tuning/cost.py` 的成本模型。
+
 
 

@@ -88,6 +88,7 @@ from .device_shared import (
     _GRAPH_MODES as _GRAPH_MODES,
     _INDEX_ARGS as _INDEX_ARGS,
     _INDEX_DTYPES as _INDEX_DTYPES,
+    _MATMUL_OP as _MATMUL_OP,
     _KernelHandle as _KernelHandle,
     _LAYOUT_OPS as _LAYOUT_OPS,
     _MEMORY_MODES as _MEMORY_MODES,
@@ -242,6 +243,9 @@ class DeviceBackend(
         # 批量维展开方式。``auto`` 与 5.38 之前逐位一致；另外两个值是显式
         # 对照实验用的，优先级见 ``_resolve_matmul_mode``。
         self.matmul_mode = matmul_mode
+        # 构造参数是基线，``set_tuning("matmul", ...)`` 只覆盖它；
+        # ``clear_tuning`` 撤回到基线而不是硬编码回 ``auto``。
+        self._matmul_mode_base = matmul_mode
         # 执行期内存策略：``container`` = 容器自己的池（默认，行为与之前一致）；
         # ``tiered`` = 子类提供的分层分配器（小对象池 / 中块 best-fit / 大块
         # 直调），并在执行结束后写入 ``memory_stats()``。
@@ -1012,10 +1016,10 @@ class DeviceBackend(
         """哪些算子有可调参数。
 
         两类旋钮：``block``（逐元素类与归约类共用同一个参数名），以及 conv2d
-        分块核的线程铺法。归约类的 shared 暂存区是固定大小（``REDUCE_SCRATCH``），
-        不随 block 变化，因此与逐元素类一起开放；两者的差别只在默认值怎么来——
-        逐元素按元素数自动选，归约按列数取 2 的幂。这个集合只回答"有没有旋钮"，
-        具体参数用 ``tuning_space``。
+        分块核的线程铺法、matmul 的批量维展开方式。归约类的 shared 暂存区是
+        固定大小（``REDUCE_SCRATCH``），不随 block 变化，因此与逐元素类一起
+        开放；两者的差别只在默认值怎么来——逐元素按元素数自动选，归约按列数
+        取 2 的幂。这个集合只回答"有没有旋钮"，具体参数用 ``tuning_space``。
         """
         return _ALL_TUNABLE_OPS
 
@@ -1038,6 +1042,10 @@ class DeviceBackend(
 
         构造参数 ``self.block`` 非空时，它才是首候选：那是调用方明确要求的
         固定值，``_launch_block`` / ``_reduce_block`` 在没有按算子覆盖时都用它。
+
+        matmul 的空间只有一个 ``mode``，首候选是当前生效的展开方式（构造参数
+        或上一轮 ``set_tuning`` 的结果）。``auto`` 也在候选里：它是"按判据自动"，
+        与另外两个显式方式并列，而不是像 ``block=None`` 那样表示"撤掉覆盖"。
         """
         if op == _CONV_TILE_OP:
             options: Dict[str, Tuple[Any, ...]] = {}
@@ -1045,6 +1053,10 @@ class DeviceBackend(
                 current = getattr(self, field)
                 options[name] = (current,) + tuple(v for v in candidates if v != current)
             return TuningSpace.build(options)
+        if op == _MATMUL_OP:
+            current = self.matmul_mode
+            modes = (current,) + tuple(v for v in self.MATMUL_MODES if v != current)
+            return TuningSpace.build({"mode": modes})
         self._require_tunable(op)
         current = self._blocks.get(op, self.block)
         options = (current,) + tuple(v for v in BLOCK_OPTIONS if v != current)
@@ -1054,10 +1066,14 @@ class DeviceBackend(
         """应用一条配置。非法参数明确拒绝，不静默取近似值。
 
         ``block=None`` 表示"回到自动"：它不是一个能存下来的覆盖，而是把该
-        算子的覆盖撤掉——因此 ``tuning_config()`` 里不会出现这一项。
+        算子的覆盖撤掉——因此 ``tuning_config()`` 里不会出现这一项。matmul 的
+        ``mode`` 没有这个歧义：``"auto"`` 本身就是自动，直接写回基线。
         """
         if op == _CONV_TILE_OP:
             self._set_conv_tuning(config)
+            return
+        if op == _MATMUL_OP:
+            self._set_matmul_tuning(config)
             return
         self._require_tunable(op)
         unknown = sorted(set(config) - {"block"})
@@ -1105,9 +1121,33 @@ class DeviceBackend(
         # 三个旋钮同样决定 launch 铺法：已捕获的计划不能留着
         self._invalidate_plans()
 
+    def _set_matmul_tuning(self, config: Mapping[str, Any]) -> None:
+        """matmul 的覆盖：只有一个 ``mode``（``auto`` / ``strided`` / ``loop``）。
+
+        它拧的不是 block，而是批量维怎么展开——执行期 ``_resolve_matmul_mode``
+        读的就是 ``self.matmul_mode``（构造参数与这里共用同一个字段）。写
+        ``"auto"`` 等于撤掉覆盖、回到构造时的基线，因此不进 ``tuning_config()``。
+        """
+        unknown = sorted(set(config) - {"mode"})
+        if unknown:
+            raise ValueError(
+                f"matmul 不认识调优参数 {unknown}；它只接受 mode（收到 {dict(config)}）"
+            )
+        if "mode" not in config:
+            raise ValueError(f"matmul 的配置缺少 mode（收到 {dict(config)}）")
+        mode = config["mode"]
+        if mode not in self.MATMUL_MODES:
+            raise ValueError(
+                f"matmul 的 mode 必须是 {self.MATMUL_MODES} 之一，收到 {mode!r}"
+            )
+        self.matmul_mode = mode
+        # mode 决定每次 matmul 的 launch 次数与参数：已捕获的计划不能留着。
+        self._invalidate_plans()
+
     def clear_tuning(self, op: Optional[str] = None) -> None:
         """清掉一条或全部覆盖；之后回到 ``self.block`` 或按规模的自动选择。
 
+        matmul 清的是 ``set_tuning`` 改过的 ``mode``，回到构造参数的基线；
         ``set_tuning`` 收到 ``block=None`` 时走的就是这里：自动不是一个能存下来的
         覆盖，撤掉覆盖才是它的准确表示。
         """
@@ -1115,11 +1155,16 @@ class DeviceBackend(
             self._blocks.clear()
             for field, _ in _CONV_KNOBS.values():
                 setattr(self, field, None)
+            self.matmul_mode = getattr(self, "_matmul_mode_base", "auto")
             self._invalidate_plans()
             return
         if op == _CONV_TILE_OP:
             for field, _ in _CONV_KNOBS.values():
                 setattr(self, field, None)
+            self._invalidate_plans()
+            return
+        if op == _MATMUL_OP:
+            self.matmul_mode = getattr(self, "_matmul_mode_base", "auto")
             self._invalidate_plans()
             return
         self._require_tunable(op)
@@ -1143,6 +1188,9 @@ class DeviceBackend(
                 conv[name] = value
         if conv:
             out[_CONV_TILE_OP] = conv
+        # matmul 的构造参数是基线，只有被 ``set_tuning`` 改过才算"当前覆盖"。
+        if self.matmul_mode != getattr(self, "_matmul_mode_base", "auto"):
+            out[_MATMUL_OP] = {"mode": self.matmul_mode}
         return out
 
     def set_schedule(self, store: ConfigStore, *, enabled: bool = True) -> SchedulePolicy:
@@ -1200,6 +1248,7 @@ class DeviceBackend(
         """``op`` 是否接受按算子的 block 覆盖。
 
         conv2d 不在这里：它拧的是分块核的线程铺法，走 ``_set_conv_tuning``。
+        matmul 也不在这里：它拧的是批量维展开方式，走 ``_set_matmul_tuning``。
         """
         if op not in _TUNABLE_OPS:
             raise ValueError(

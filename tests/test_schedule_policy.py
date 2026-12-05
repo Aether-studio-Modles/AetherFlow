@@ -75,6 +75,7 @@ def _bare_backend(store=None, *, block=None, name="cuda"):
     backend._graph_failures = {}
     backend._schedule_policy = None
     backend.matmul_mode = "auto"
+    backend._matmul_mode_base = "auto"
     backend.device_info = lambda: _FakeDevice("RTX 2080 Ti")
     if store is not None:
         backend.set_schedule(store)
@@ -528,6 +529,78 @@ class TestMatmulModeFromStore(unittest.TestCase):
         backend = self._backend(store=store)
         self.assertEqual(self._resolve(backend, dtype="float16"), "auto")
         self.assertEqual(self._resolve(backend), "strided")
+
+
+class TestMatmulTuningKnob(unittest.TestCase):
+    """matmul 的批量维展开方式进自动调优空间（5.39）。
+
+    与 ``TestMatmulModeFromStore`` 的分工：那里验证"库能覆盖执行方式"，
+    这里验证"搜索器能把 mode 当候选"——``tuning_space`` 给候选、
+    ``set_tuning`` 应用覆盖、``tuning_config`` 快照，以及离线用例的签名
+    走 ``matmul_signature`` 时执行期真的能命中。
+    """
+
+    A = (4, 4, 256, 512)
+    B = (4, 4, 512, 256)
+
+    def _backend(self, mode="auto"):
+        backend = _bare_backend()
+        backend.matmul_mode = mode
+        backend._matmul_mode_base = mode
+        return backend
+
+    def test_space_lists_all_modes_starting_with_current(self):
+        backend = self._backend()
+        self.assertIn("matmul", backend.tunable_ops())
+        space = backend.tuning_space("matmul")
+        self.assertEqual(space.names(), ("mode",))
+        self.assertEqual(space.default(), {"mode": "auto"})
+        self.assertEqual(set(space.values("mode")), set(backend.MATMUL_MODES))
+
+    def test_space_puts_constructor_mode_first(self):
+        backend = self._backend("strided")
+        self.assertEqual(backend.tuning_space("matmul").values("mode")[0], "strided")
+
+    def test_set_tuning_applies_and_snapshots(self):
+        backend = self._backend()
+        backend.set_tuning("matmul", {"mode": "loop"})
+        self.assertEqual(backend.matmul_mode, "loop")
+        self.assertEqual(backend.tuning_config(), {"matmul": {"mode": "loop"}})
+
+    def test_set_tuning_rejects_bad_values(self):
+        backend = self._backend()
+        for config in ({"block": 128}, {}, {"mode": "batched"}, {"mode": None}):
+            with self.assertRaises(ValueError):
+                backend.set_tuning("matmul", config)
+        self.assertEqual(backend.matmul_mode, "auto")
+
+    def test_clear_restores_constructor_baseline(self):
+        backend = self._backend("strided")
+        backend.set_tuning("matmul", {"mode": "loop"})
+        backend.clear_tuning("matmul")
+        self.assertEqual(backend.matmul_mode, "strided")
+        self.assertEqual(backend.tuning_config(), {})
+        backend.set_tuning("matmul", {"mode": "loop"})
+        backend.clear_tuning()
+        self.assertEqual(backend.matmul_mode, "strided")
+
+    def test_offline_case_signature_hits_at_runtime(self):
+        """离线用例写库的签名（``matmul_signature``）执行期必须命中。"""
+        store = ConfigStore()
+        store.put(
+            _record(
+                "matmul",
+                matmul_signature(self.A, self.B, dtype="float32"),
+                {"mode": "loop"},
+            )
+        )
+        backend = self._backend()
+        backend.set_schedule(store)
+        self.assertEqual(
+            backend._resolve_matmul_mode(self.A, self.B, dtype=np.dtype("float32")),
+            "loop",
+        )
+        self.assertEqual(backend.schedule_policy().stats()["hit"], 1)
 
 
 class _FakeBlas:

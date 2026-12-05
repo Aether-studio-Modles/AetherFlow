@@ -1060,6 +1060,10 @@ _TUNABLE_OPS: FrozenSet[str] = _ELEMENTWISE_TUNABLE_OPS | _REDUCE_TUNABLE_OPS
 # conv2d 的旋钮不是 block，而是分块核的线程铺法，见 ``_CONV_KNOBS``。
 _CONV_TILE_OP = "conv2d"
 
+# matmul 的旋钮是批量维展开方式（``mode``）：它不是按算子覆盖的 block，
+# 而是执行期 ``_resolve_matmul_mode`` 读的同一个字段。
+_MATMUL_OP = "matmul"
+
 # 分块核的另两个旋钮的候选值：2 的幂，到计划层的上限为止（5.16 把上限本身
 # 定成了最优值，所以候选没有理由越过它）。
 _CONV_ROC_OPTIONS = tuple(v for v in (1, 2, 4) if v <= CONV_ROC_MAX)
@@ -1074,8 +1078,10 @@ _CONV_KNOBS: Dict[str, Tuple[str, Tuple[int, ...]]] = {
 }
 
 # "有没有旋钮"的总集合。逐元素类拧 block，conv2d 拧分块核的线程铺法，
-# 具体有哪些参数由 ``tuning_space`` 回答。
-_ALL_TUNABLE_OPS: FrozenSet[str] = _TUNABLE_OPS | frozenset({_CONV_TILE_OP})
+# matmul 拧批量维展开方式，具体有哪些参数由 ``tuning_space`` 回答。
+_ALL_TUNABLE_OPS: FrozenSet[str] = _TUNABLE_OPS | frozenset(
+    {_CONV_TILE_OP, _MATMUL_OP}
+)
 
 # ``execute`` 的图执行方式：off = 逐节点下发（默认）；auto = 首次遇到一组
 # 形状时捕获成整图，之后只 replay。默认保持 off，因为捕获与 replay 的语义
