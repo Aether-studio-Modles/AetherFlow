@@ -7,8 +7,9 @@
    ``* H * W`` 换成"相邻"；
 2. 签名按布局分开，NCHW 的旧签名不带 ``layout`` 字段，库里既有记录不失效；
 3. 不支持实现（隐式 / Winograd）与 f32 分块核之外的 f16 请求在入口显式
-   失败；im2col 是 NHWC 的合法回退路径。5.42 起分组卷积有 f32 直算核，
-   f16 分组仍逐组走 im2col。
+   失败；im2col 是 NHWC 的合法回退路径。5.42 起分组卷积有 f32 直算核；
+   5.43 起直算核按存储宽度生成，f16 显式 ``grouped`` 也走它，auto 仍
+   逐组走 im2col。
 """
 
 import unittest
@@ -25,6 +26,10 @@ from aetherflow.tuning.signature import conv2d_signature
 
 def _src(kernel):
     return codegen.render(kernel, np.float32)
+
+
+def _src16(kernel):
+    return codegen.render(kernel, np.float16)
 
 
 class TestKernelDescriptions(unittest.TestCase):
@@ -75,6 +80,24 @@ class TestKernelDescriptions(unittest.TestCase):
         # 写回都是 ``out[idx]``：NHWC 的 idx 本身已是通道在末的展平顺序
         self.assertIn("out[idx] = af_st_f(acc);", nchw)
         self.assertIn("out[idx] = af_st_f(acc);", nhwc)
+
+    def test_grouped_kernel_follows_dtype(self):
+        """5.43：直算核的指针与存取随 dtype 走，f16 不再固定成 float*。"""
+        for layout in ("nchw", "nhwc"):
+            f32 = _src(conv2d_grouped(layout=layout))
+            f16 = _src16(conv2d_grouped(layout=layout))
+            self.assertIn("const float* __restrict__ x", f32)
+            self.assertIn("af_ld_f(", f32)
+            self.assertIn("af_st_f(acc)", f32)
+            self.assertNotIn("af_ld_h", f32)
+            self.assertIn("const unsigned short* __restrict__ x", f16)
+            self.assertIn("const unsigned short* __restrict__ w", f16)
+            self.assertIn("unsigned short* __restrict__ out", f16)
+            self.assertIn("af_ld_h(base[", f16)
+            self.assertIn("af_st_h(acc)", f16)
+            # 除指针与存取函数外，控制流逐字相同
+            self.assertIn("int o = (int)(", f16)
+            self.assertIn("for (int cg = 0; cg < CG; ++cg)", f16)
 
     def test_im2col_nhwc_makes_channel_contiguous(self):
         """列矩阵采样：NCHW 通道隔 ``H*W``，NHWC 通道相邻。"""
@@ -231,7 +254,7 @@ class TestEntryRefusals(unittest.TestCase):
         self.assertEqual([(c[2], c[3], c[4]) for c in calls], [(2, 3, 18), (2, 3, 18)])
 
     def test_float16_grouped_auto_splits_per_group(self):
-        """f16 没有分组直算核：仍逐组 im2col。"""
+        """f16 的 auto 仍逐组 im2col：直算不是默认（5.43 只放开显式指定）。"""
         backend = _bare(conv_impl="auto")
         calls = []
 
@@ -247,12 +270,28 @@ class TestEntryRefusals(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(c[0] == np.float16 for c in calls))
 
-    def test_float16_grouped_impl_is_refused(self):
+    def test_float16_grouped_impl_uses_grouped_kernel(self):
+        """5.43：f16 显式 grouped 走一次覆盖全组的直算核，不再被拒。"""
+        backend = _bare(conv_impl="grouped")
+        seen = {}
+
+        def fake_grouped(x, weight, bias, *, groups, layout="nchw", **dims):
+            seen.update(dims)
+            seen.update(groups=groups, layout=layout, dtype=x.dtype)
+            return np.zeros(
+                (dims["n"], dims["ho"], dims["wo"], dims["o"] * groups), np.float16
+            )
+
+        backend._conv2d_grouped = fake_grouped
         x = np.zeros((1, 8, 8, 4), np.float16)
         weight = np.zeros((6, 2, 3, 3), np.float16)
-        with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="grouped"), x, weight, groups=2, padding=1)
-        self.assertIn("float32", str(ctx.exception))
+        out = backend._conv2d_nhwc(x, weight, None, {"groups": 2, "padding": 1})
+        self.assertEqual(seen["layout"], "nhwc")
+        self.assertEqual(seen["groups"], 2)
+        self.assertEqual(seen["dtype"], np.float16)
+        self.assertEqual((seen["c"], seen["o"], seen["k"]), (2, 3, 18))
+        self.assertEqual(out.dtype, np.float16)
+        self.assertEqual(out.shape, (1, 8, 8, 6))
 
     def test_grouped_tiled_is_refused(self):
         x = np.zeros((1, 8, 8, 4), np.float32)
@@ -267,6 +306,53 @@ class TestEntryRefusals(unittest.TestCase):
         with self.assertRaises(BackendCapabilityError) as ctx:
             self._call(_bare(), x, weight, padding=1)
         self.assertIn("不一致", str(ctx.exception))
+
+
+class TestNchwFloat16Dispatch(unittest.TestCase):
+    """5.43：NCHW 的 f16 分组分派——显式 grouped 直算，auto 仍 im2col。"""
+
+    def _backend(self, **overrides):
+        backend = _bare(**overrides)
+        backend._LABEL = ""
+        backend._contig = lambda a: a
+        # 这些用例只关心自研路径的分派，不走 cuDNN
+        backend._pick_cudnn = lambda *args, **kwargs: False
+        return backend
+
+    def test_explicit_grouped_uses_direct_kernel(self):
+        backend = self._backend(conv_impl="grouped")
+        seen = {}
+
+        def fake_grouped(x, weight, bias, *, groups, **dims):
+            seen.update(dims)
+            seen.update(groups=groups, dtype=x.dtype)
+            return np.zeros((dims["n"], dims["o"] * groups, dims["ho"], dims["wo"]), np.float16)
+
+        backend._conv2d_grouped = fake_grouped
+        x = np.zeros((1, 4, 8, 8), np.float16)
+        weight = np.zeros((6, 2, 3, 3), np.float16)
+        out = backend._op_conv2d(None, [x, weight], {"groups": 2, "padding": 1})
+        self.assertEqual(seen["dtype"], np.float16)
+        self.assertEqual(seen["groups"], 2)
+        self.assertEqual((seen["c"], seen["o"], seen["k"]), (2, 3, 18))
+        self.assertEqual(out.shape, (1, 6, 8, 8))
+        self.assertEqual(out.dtype, np.float16)
+
+    def test_auto_still_runs_im2col_per_group(self):
+        backend = self._backend(conv_impl="auto")
+        calls = []
+
+        def fake_im2col(x, weight, **dims):
+            calls.append((x.dtype, x.shape, dims["o"]))
+            return np.zeros((dims["n"], dims["o"], dims["ho"], dims["wo"]), np.float16)
+
+        backend._conv2d_im2col = fake_im2col
+        x = np.zeros((1, 4, 8, 8), np.float16)
+        weight = np.zeros((6, 2, 3, 3), np.float16)
+        out = backend._op_conv2d(None, [x, weight], {"groups": 2, "padding": 1})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(c[0] == np.float16 for c in calls))
+        self.assertEqual(out.shape, (1, 6, 8, 8))
 
 
 if __name__ == "__main__":

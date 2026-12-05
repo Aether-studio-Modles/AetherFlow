@@ -202,14 +202,17 @@ class _ConvMixin:
                 return fast
         if x.dtype == cp.float16:
             # 分块核与隐式 GEMM 核的 shared memory 与累加器都是 float，只覆盖
-            # f32 路径。f16 走 im2col + hgemm：GEMM 内部同样是 f32 累加，
+            # f32 路径。f16 默认走 im2col + hgemm：GEMM 内部同样是 f32 累加，
             # 语义不变。
             if impl in ("tiled", "implicit", "winograd", "winograd_fused"):
                 raise BackendCapabilityError(
                     f"conv2d 的 {impl} 内核只支持 float32；"
-                    "f16 请用 conv_impl='auto' 或 'im2col'"
+                    "f16 请用 conv_impl='auto'、'im2col' 或 'grouped'"
                 )
-            kernel_kind = "im2col"
+            # 5.43：分组直算核改为按存储宽度生成，f16 也能走。auto 仍保持
+            # 既有的 im2col 默认（hgemm 在 f16 上更成熟），只有显式
+            # ``conv_impl="grouped"`` 才换成直算。
+            kernel_kind = "grouped" if impl == "grouped" and groups > 1 else "im2col"
         elif groups > 1:
             # 分组卷积的"每个输出通道看全部输入通道"不成立，分块核与隐式
             # 核的 shared staging 都不适用（显式要求时明确失败）。
@@ -315,10 +318,11 @@ class _ConvMixin:
         - ``im2col``：f16、K 超过 ``CONV_TILED_MAX_K`` 或输出太小时的回退，
           逐 batch 做 ``(HO*WO, K) @ (K, O)`` 的 GEMM，f16 走 GemmEx，
           内部仍是 f32 累加；
-        - ``grouped``（5.42）：groups>1 的 f32 直算核，一次覆盖全部组。
+        - ``grouped``（5.42）：groups>1 的直算核，一次覆盖全部组。
           auto 在 f32 分组时默认用它——NHWC 下同组通道相邻，直算核既省掉
           列矩阵，也避免逐组切片时物化 ``ascontiguousarray`` 的拷贝。f16
-          仍逐组走 im2col（直算核全程 float），显式 ``grouped`` 时明确失败。
+          默认逐组走 im2col（hgemm 更成熟），显式 ``grouped`` 时从 5.43 起
+          也走直算核（存储按 f16 宽度，累加仍是 float）。
 
         隐式 GEMM、Winograd 与 cuDNN 没有 NHWC 内核，显式指定时明确失败，
         不静默换布局或换实现。
@@ -402,13 +406,9 @@ class _ConvMixin:
                     "conv2d 的 NHWC 分块核只支持 groups=1；"
                     "分组卷积请用 conv_impl='auto'、'grouped' 或 'im2col'"
                 )
-            if x.dtype == cp.float16 and impl == "grouped":
-                raise BackendCapabilityError(
-                    "conv2d 的 NHWC 分组直算核只支持 float32；"
-                    "f16 请用 conv_impl='auto' 或 'im2col'"
-                )
-            if x.dtype != cp.float16 and impl != "im2col":
-                # f32 的 auto / grouped：一次内核覆盖全部组，写回融 bias
+            if impl == "grouped" or (x.dtype != cp.float16 and impl != "im2col"):
+                # f32 的 auto / grouped 与 f16 的显式 grouped：一次内核覆盖
+                # 全部组，写回融 bias（5.43 起直算核按存储宽度生成，f16 可用）
                 out = self._conv2d_grouped(
                     x, weight, bias, groups=groups, layout="nhwc", **dims
                 )
@@ -948,7 +948,7 @@ class _ConvMixin:
         不物化列矩阵、也不按组分次 launch：一次内核覆盖全部组，输出直接
         按 ``(n, o, ho, wo)`` 写回。``layout="nhwc"``（5.42）只换输出张量的
         形状（``(n, ho, wo, O)``）与内核的展平分解顺序，几何与参数不变。
-        f16 不走这里（内核全程 float），调用方已在派发处把它留给 im2col。
+        f16（5.43）走同一个内核：存储宽度由 dtype 决定，累加器仍是 float。
         """
         cp = self.cp
         nhwc = layout == "nhwc"

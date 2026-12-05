@@ -721,11 +721,13 @@ class TestConv2dIm2col(unittest.TestCase):
         self.assertIn("intcstart=g*CG;", src)
         self.assertIn("base=x+((longlong)n*GROUPS*CG+cstart+cg)", src)
         self.assertIn("wb=w+((longlong)o*CG+cg)", src)
-        # 与分块核一样不按 dtype 参数化：f16 下指针仍是 float
+        # 5.43 起跟随 dtype：f16 的指针是 unsigned short，存取换成 af_ld_h/af_st_h
         f16 = _squash(
             _kernel_part(emit(conv2d_grouped(), CUDA_DIALECT, DType.F16))
         )
-        self.assertIn("constfloat*__restrict__x", f16)
+        self.assertIn("constunsignedshort*__restrict__x", f16)
+        self.assertIn("floatv=af_ld_h(base[", f16)
+        self.assertIn("out[idx]=af_st_h(acc);", f16)
 
     def test_border_threads_still_reach_the_barrier(self):
         # 越界线程必须在屏障处走 continue，提前 return 会让 __syncthreads 死锁；

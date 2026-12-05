@@ -3320,5 +3320,40 @@ Winograd 的变换域）累加顺序不同，`apply_and_verify` 的逐位对拍�
 NCHW"是陈旧描述，本轮一并订正。
 
 
+## 5.43 f16 分组直算核：存储跟随 dtype
+
+**问题**：5.42 的 `conv2d_grouped` 把四个张量写死成 `type_name="float"`，
+f16 时参数仍是 `const float*`，而 `Load` / `Store` 会按 dtype 选 `af_ld_h` /
+`af_st_h`，源码无法编译。于是设备端只能让 f16 分组逐组走 im2col：
+NHWC 下显式 `conv_impl="grouped"` 被拒绝，NCHW 下则被**静默**改成 im2col
+（显式指定却没生效，属于要修的边界）。
+
+**做法**：
+- 内核：去掉 `conv2d_grouped` 四个 `Tensor` 的固定 `type_name`，让指针与
+  存取函数跟随方言的 dtype（f32 → `float*` + `af_ld_f` / `af_st_f`，
+  f16 → `unsigned short*` + `af_ld_h` / `af_st_h`）。累加器、偏置与乘加仍
+  是 `float`，只在写回时舍入一次，与 im2col + hgemm 的语义一致。f32 的
+  渲染结果除参数类型来源外逐字不变。
+- NCHW 入口：f16 下显式 `grouped`（groups>1）走直算核；`tiled` /
+  `implicit` / `winograd` / `winograd_fused` 仍明确拒绝。auto 保持 im2col
+  默认——hgemm 在 f16 上更成熟，不把默认性能押在缺同形状 A/B 的直算上。
+- NHWC 入口：去掉 f16 + grouped 的拒绝；f32 的 auto / grouped 与 f16 的
+  显式 grouped 都走一次覆盖全组的直算核，f16 auto 仍逐组 im2col。
+
+**验证**：
+- `tests/test_nhwc_native.py`：新增 f32/f16 渲染对照（指针、`af_ld_h` /
+  `af_st_h`、控制流）与 NCHW f16 分派两条（显式 grouped 直算、auto 逐组
+  im2col）；原「f16 grouped 被拒」改为「走直算核」。
+- `tests/test_lower_kernel.py`：分组核的 f16 断言从"指针仍是 float"改为
+  `unsigned short*` + `af_ld_h` / `af_st_h`。
+- `tests/test_cuda_backend.py`：新增
+  `TestCudaFloat16.test_conv2d_grouped_impl_for_f16`，真机上比较 f16 直算与
+  im2col 的输出；本地无 GPU 按既有口径跳过。
+- 全量回归 `3984 tests / OK / 495 skipped`；ruff 通过，未在 ROCm 真机上复跑。
+
+**明确没做**：f16 的 auto 不走直算（保持 im2col 默认，缺同形状 A/B）；
+NHWC 分块核仍不支持分组；隐式 / Winograd / cuDNN 的 NHWC 仍未补。
+
+
 
 

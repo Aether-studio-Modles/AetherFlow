@@ -231,7 +231,7 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3980 个用例**，本地 494 跳过（Python 3.14 + torch 2.13）全绿；
+当前基线：**3984 个用例**，本地 495 跳过（Python 3.14 + torch 2.13）全绿；
 V100 真机 3683 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
 OK。后两个数取自更早一轮，之后的数据管道、内核缓存与弹性容错用例未在真机上复跑
 （RoPE 缩放在 V100 + transformers 4.46.3 上做过专项对拍，worst rel 2.2e-7；
@@ -426,7 +426,8 @@ TVM 的主要差距：
   融合是规则表而非通用策略；
 - **布局**：有 NHWC 传播 pass（conv / pool 的 `layout` 属性 + 区域边界转置）与后端布局声明；
   设备端自 5.334 起有原生 NHWC 内核（conv2d 分块直算，5.42 起分组 / depthwise
-  也有 f32 直算核；池化前向与反向均走 5.29 的原生 NHWC；f16 统一走 im2col）。
+  也有直算核；池化前向与反向均走 5.29 的原生 NHWC；f16 的 auto 仍走 im2col，
+  5.43 起显式 `grouped` 可用直算核）。
   NHWC 的 im2col 是逐 batch GEMM，隐式 / Winograd / cuDNN 与 NHWC 分块核的分组
   形态仍只有 NCHW；池化反向的原子累加不保证顺序。越界请求在算子入口显式报错，
   也没有 GEMM epilogue；
@@ -545,7 +546,7 @@ aetherflow/           包本体
   models/             MLP / CNN / RNN / Transformer / Mamba / SNN / Llama 构件
   frontend/           torch.export 适配
 benchmarks/           固定用例、基线、趋势
-tests/                3980 个用例
+tests/                3984 个用例
 DESIGN.md             唯一规范与全部实验结论（含 250 余节实验记录）
 REMIND.md             发布说明、环境要求与已知限制
 QUICKSTART.md         十分钟上手：安装 → 预训练 → SFT/LoRA → 导出

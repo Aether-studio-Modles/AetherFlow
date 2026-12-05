@@ -3489,6 +3489,23 @@ class TestCudaFloat16(CudaTestCase):
             g2, {"x": self.f16rand(1, 4, 7, 7), "w": self.f16rand(4, 1, 3, 3)}
         )
 
+    def test_conv2d_grouped_impl_for_f16(self):
+        """5.43：f16 显式 grouped 走直算核，与 auto（im2col）数值一致。"""
+        g = Graph()
+        x = g.input("x", f16[2, 4, 8, 8])
+        w = g.input("w", f16[6, 2, 3, 3])
+        b = g.input("b", f16[6])
+        g.output(g.conv2d(x, w, b, padding=(1, 1), groups=2), "y")
+        feed = {
+            "x": self.f16rand(2, 4, 8, 8),
+            "w": self.f16rand(6, 2, 3, 3) * np.float16(0.3),
+            "b": self.f16rand(6) * np.float16(0.3),
+        }
+        expected = CudaBackend(conv_impl="im2col").execute(g, feed)["y"]
+        got = CudaBackend(conv_impl="grouped").execute(g, feed)["y"]
+        self.assertEqual(got.dtype, np.float16)
+        np.testing.assert_allclose(got, expected, rtol=self.rtol, atol=self.atol)
+
     def test_adaptive_avg_pool_forward_and_backward(self):
         g = Graph()
         x = g.input("x", f16[1, 3, 7, 5])

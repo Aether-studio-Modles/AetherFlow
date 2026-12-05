@@ -1343,7 +1343,10 @@ def conv2d_grouped(*, layout: str = "nchw") -> Kernel:
 
     bias 同样在写回时融合；没有 bias 时传任意有效指针并把 ``has_bias`` 置 0。
 
-    全程 ``float``：f16 仍走 im2col + hgemm（与分块核、隐式核的边界一致）。
+    存储类型跟随 dtype（5.43）：f32 是 ``float*``，f16 是 ``unsigned short*``
+    加 ``af_ld_h`` / ``af_st_h`` 的位转换；累加器、偏置与乘加仍在 ``float``
+    里完成，只在写回时舍入一次。所以 f16 与 im2col + hgemm 的语义一致，
+    只是不再物化列矩阵。
 
     ``layout="nhwc"``（5.42）只换三处：展平下标的分解顺序（``idx % C`` 先得
     输出通道，再拆 ``wo`` / ``ho`` / ``n``）、输入像素的步长（每组
@@ -1458,10 +1461,12 @@ def conv2d_grouped(*, layout: str = "nchw") -> Kernel:
     return Kernel(
         name="conv2d_grouped_nhwc" if nhwc else "conv2d_grouped",
         params=(
-            Tensor("x", type_name="float"),
-            Tensor("w", type_name="float"),
-            Tensor("out", read_only=False, type_name="float"),
-            Tensor("b", type_name="float"),
+            # 不写死 ``type_name``：指针类型由方言按 dtype 选（f32 → float，
+            # f16 → unsigned short），Load/Store 也随之换成 af_ld_h/af_st_h。
+            Tensor("x"),
+            Tensor("w"),
+            Tensor("out", read_only=False),
+            Tensor("b"),
             Scalar("int", "C"),
             Scalar("int", "H"),
             Scalar("int", "W"),
