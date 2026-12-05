@@ -4212,3 +4212,42 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 **验证**：定向 3 条通过；全量 `4103 tests / OK / 499 skipped`；ruff 通过。
 
 
+## 5.65 前端降解：threshold / celu / heaviside / xlogy / logaddexp2 / frac / fix / nanmean
+
+**背景**：继续实测导出目标。`hardswish` / `hardtanh` / `relu6` / `hardsigmoid`
+以及 `softsign` / `tanhshrink` / `normalize` / `adaptive_avg_pool2d` 在现有分支下
+已经能导入，无需改动。本轮补 8 个只能显式降解的目标，仍然不新增设备内核。
+
+**新增分支**（`frontend/torch_export.py`）：
+- `aten.threshold.default`：`x > threshold` 才保留，等于阈值时换成 `value`。
+- `aten.celu.default`：`where(x > 0, x, alpha·(exp(x/alpha)-1))`；IR 没有
+  `expm1`，负半轴接近 0 时有一次抵消（f32 下 ~1e-7，测试容差内）。
+- `aten.heaviside.default`：`x > 0 → 1`、`x < 0 → 0`、`x == 0 → values`
+  （`values` 是第二个输入，含 `-0` 也走这一支）。
+- `aten.xlogy.Tensor` / `aten.xlogy.Scalar_Other`：`x == 0` 时直接给 0，
+  其余走 `x·log(y)`；`nan·log(0)` 保留 NaN，与 torch 一致。
+- `aten.logaddexp2.default`：新增 `_logaddexp2`，`max + log2(1 + 2^(-|a-b|))`，
+  `2^(-d)` 与 `log2` 分别用 `exp(-d·ln2)`、`log(z)/ln2` 展开。
+- `aten.frac.default`：`x - trunc(x)`；`aten.fix.default` 与 `trunc` 同义。
+  新增模块级 `_trunc`，把原来内联在 `aten.trunc` 分支里的 floor/ceil 选择复用出来。
+- `aten.nanmean.default`：`NaN` 掩码用 `ne(x, x)`；NaN 位置换 0 求和，
+  再除以"非 NaN 个数"（bool 先 `cast` 到浮点再 `reduce_sum`）。`dim=None`
+  展开成所有轴；`dim=[]` 显式拒绝（IR 没有零轴归约）。全 NaN 时 `0/0 = NaN`。
+
+**过程记录**：
+- `copysign` / `erfinv` / `nanquantile` / `linalg_matrix_norm` / `diagonal` /
+  `diag_embed` / `renorm` 未补：`copysign` 需要区分 `±0` 的符号位，IR 的
+  `sign`（numpy 语义）做不到；其余要么需要新内核，要么需要数据依赖的输出。
+- 一次编辑把 `nanmean` 的错误信息写成 `f"... "零轴归约" ..."`（内层半角引号
+  截断了 f-string），已改成中文引号。
+
+**测试**（`tests/test_frontend.py`，3 条）：
+- `test_threshold_celu_heaviside_match_torch`：threshold（含等于边界的全 0
+  输入）、celu、heaviside（含 `x == 0`）。
+- `test_xlogy_logaddexp2_frac_fix_match_torch`：xlogy（含双 0）、
+  logaddexp2（含两输入相等）、frac、fix。
+- `test_nanmean_match_torch`：全轴 / 单维 / 两维 keepdim / 全 NaN。
+
+**验证**：定向 3 条通过；全量 `4106 tests / OK / 499 skipped`；ruff 通过。
+
+

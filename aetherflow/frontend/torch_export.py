@@ -1030,6 +1030,27 @@ def _logaddexp(g: Graph, a0: Value, a1: Value) -> Value:
     return g.add(bigger, g.log1p(g.exp(g.neg(safe_diff))))
 
 
+def _trunc(g: Graph, x: Value) -> Value:
+    """朝零截断：非负取 floor、负取 ceil（IR 没有独立的 trunc 算子）。"""
+    zero = _scalar(g, 0.0, x.type.dtype)
+    return g.where(g.ge(x, zero), g.floor(x), g.ceil(x))
+
+
+def _logaddexp2(g: Graph, a0: Value, a1: Value) -> Value:
+    """``max + log2(1 + 2^(-|a-b|))``；相等时（含同为 ±inf）差值折成 0。
+
+    ``log2(z) = log(z) / ln2``，``2^(-d) = exp(-d·ln2)``，都只用已有原语。
+    """
+    dtype = a0.type.dtype
+    diff = g.abs(g.sub(a0, a1))
+    zero = _scalar(g, 0.0, dtype)
+    safe_diff = g.where(g.eq(a0, a1), zero, diff)
+    bigger = g.where(g.gt(a0, a1), a0, a1)
+    ln2 = _scalar(g, math.log(2.0), dtype)
+    tail = g.div(g.log1p(g.exp(g.mul(g.neg(safe_diff), ln2))), ln2)
+    return g.add(bigger, tail)
+
+
 def _hypot(g: Graph, a0: Value, a1: Value) -> Value:
     """稳定形式 ``m·sqrt(1 + (n/m)²)``，m 为较大绝对值。
 
@@ -1667,9 +1688,16 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         return _hypot(g, a(0), a(1))
 
     if target == "aten.trunc.default":
+        return _trunc(g, a(0))
+
+    if target == "aten.fix.default":
+        # torch.fix 是 trunc 的别名（不是 round）。
+        return _trunc(g, a(0))
+
+    if target == "aten.frac.default":
+        # x - trunc(x)；inf - inf = NaN，与 torch 一致。
         x = a(0)
-        zero = _scalar(g, 0.0, x.type.dtype)
-        return g.where(g.ge(x, zero), g.floor(x), g.ceil(x))
+        return g.sub(x, _trunc(g, x))
 
     if target == "aten.exp2.default":
         x = a(0)
@@ -1685,6 +1713,81 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
     if target == "aten.floor_divide.default":
         x, y = a(0), a(1)
         return g.floor(g.div(x, y))
+
+    if target == "aten.threshold.default":
+        x = a(0)
+        thr = _aten_arg(args, kwargs, 1, "threshold", None)
+        value = _aten_arg(args, kwargs, 2, "value", None)
+        if thr is None or value is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 threshold 缺少 threshold / value 参数"
+            )
+        # torch 语义：x <= threshold 时换成 value（严格大于才保留 x）。
+        keep = g.gt(x, _scalar(g, float(thr), x.type.dtype))
+        return g.where(keep, x, _scalar(g, float(value), x.type.dtype))
+
+    if target == "aten.celu.default":
+        x = a(0)
+        alpha = float(_aten_arg(args, kwargs, 1, "alpha", 1.0))
+        dtype = x.type.dtype
+        a_scalar = _scalar(g, alpha, dtype)
+        zero = _scalar(g, 0.0, dtype)
+        # max(0,x) + min(0, alpha*(exp(x/alpha)-1))。IR 没有 expm1，接近 0 时
+        # exp(y)-1 有少量抵消误差（f32 下 ~1e-7，远小于测试容差）。
+        negative = g.mul(
+            a_scalar, g.sub(g.exp(g.div(x, a_scalar)), _scalar(g, 1.0, dtype))
+        )
+        return g.where(g.gt(x, zero), x, negative)
+
+    if target == "aten.heaviside.default":
+        x, values = a(0), a(1)
+        dtype = x.type.dtype
+        zero = _scalar(g, 0.0, dtype)
+        one = _scalar(g, 1.0, dtype)
+        # x > 0 → 1；x < 0 → 0；x == 0（含 -0）→ values。
+        return g.where(
+            g.gt(x, zero), one, g.where(g.lt(x, zero), zero, values)
+        )
+
+    if target in ("aten.xlogy.Tensor", "aten.xlogy.Scalar_Other"):
+        x, y = a(0), a(1)
+        zero = _scalar(g, 0.0, x.type.dtype)
+        # torch 定义：x == 0 时返回 0（与 y 的取值无关，含 y <= 0 与 NaN）。
+        return g.where(g.eq(x, zero), zero, g.mul(x, g.log(y)))
+
+    if target == "aten.logaddexp2.default":
+        return _logaddexp2(g, a(0), a(1))
+
+    if target == "aten.nanmean.default":
+        x = a(0)
+        dim = _aten_arg(args, kwargs, 1, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 2, "keepdim", False))
+        dtype_arg = _aten_arg(args, kwargs, 3, "dtype", None)
+        if dtype_arg is not None:
+            x = g.cast(x, dtype=_to_dtype(dtype_arg))
+        rank = x.type.rank
+        if dim is None:
+            axes = tuple(range(rank))
+        elif isinstance(dim, int):
+            axes = (_norm_dim(dim, rank),)
+        else:
+            axes = tuple(_norm_dim(int(d), rank) for d in dim)
+        if not axes:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 nanmean 传入了空 dim；IR 没有“零轴归约”语义"
+            )
+        dtype = x.type.dtype
+        nan_mask = g.ne(x, x)
+        zero = _scalar(g, 0.0, dtype)
+        # 忽略 NaN 求均值：NaN 位置先换 0 求和，再除以非 NaN 元素个数。
+        # 全 NaN 时 0/0 = NaN，与 torch 一致。
+        total = g.reduce_sum(
+            g.where(nan_mask, zero, x), axis=axes, keepdims=keepdim
+        )
+        count = g.reduce_sum(
+            g.cast(g.logical_not(nan_mask), dtype=dtype), axis=axes, keepdims=keepdim
+        )
+        return g.div(total, count)
 
     if target in ("aten.remainder.Tensor", "aten.remainder.Scalar"):
         x = a(0)

@@ -2066,6 +2066,89 @@ class TestTorchExport(unittest.TestCase):
                 np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
 
+    def test_threshold_celu_heaviside_match_torch(self):
+        """threshold 用 gt 保留严格大于；celu 的负半轴是 alpha*(exp(x/alpha)-1)。"""
+        x = torch.randn(2, 3, 4)
+        pos = x.abs() + 0.1
+        cases = (
+            ("threshold", lambda v: F.threshold(v, 0.2, 0.7), x),
+            # x == threshold 时要换成 value（保留条件是严格大于）。
+            ("threshold_boundary", lambda v: F.threshold(v, 0.0, -1.0), torch.zeros(3, 4)),
+            ("celu", lambda v: F.celu(v, 2.0), x),
+            ("heaviside", lambda a, b: torch.heaviside(a, b), x, pos),
+            (
+                "heaviside_zero",
+                lambda a, b: torch.heaviside(a, b),
+                torch.zeros(5),
+                pos.reshape(-1)[:5],
+            ),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_xlogy_logaddexp2_frac_fix_match_torch(self):
+        """xlogy 在 x==0 时直接给 0；logaddexp2 的相等分支不能产生 NaN。"""
+        x = torch.randn(2, 3, 4)
+        pos = x.abs() + 0.1
+        cases = (
+            ("xlogy", lambda a, b: torch.xlogy(a, b), pos, pos),
+            # x == 0 且 y == 0：log(0) 是 -inf，必须走 where 的 0 分支。
+            ("xlogy_zero", lambda a, b: torch.xlogy(a, b), torch.zeros(3, 4), torch.zeros(3, 4)),
+            ("logaddexp2", lambda a, b: torch.logaddexp2(a, b), x, x + 3.0),
+            # 两个输入相等时 |a-b| == 0，稳定式不能算出 log2(1+1)。
+            ("logaddexp2_equal", lambda a, b: torch.logaddexp2(a, b), x, x.clone()),
+            ("frac", torch.frac, x),
+            ("fix", torch.fix, x),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_nanmean_match_torch(self):
+        """NaN 先换 0 求和、再除以非 NaN 个数；全 NaN 时 0/0 得 NaN。"""
+        base = torch.randn(2, 3, 4).abs() + 0.1
+        base[0, 0, 0] = float("nan")
+        base[1, 2, 3] = float("nan")
+        cases = (
+            ("all_dims", lambda v: torch.nanmean(v), base),
+            ("one_dim", lambda v: torch.nanmean(v, dim=1), base),
+            (
+                "two_dims_keepdim",
+                lambda v: torch.nanmean(v, dim=(0, 2), keepdim=True),
+                base,
+            ),
+            ("all_nan", lambda v: torch.nanmean(v), torch.full((2, 3), float("nan"))),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):
     def test_block_matches_on_gpu(self):
