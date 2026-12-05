@@ -264,18 +264,29 @@ class _PoolMixin:
         输出先清零，且**不能用空内核**——atomicAdd 的初值就是 0。分母与前向
         逐格一致（内含 ``ceil_mode`` 越界与 ``count_include_pad``），padding
         那一侧只参与分母，不接收梯度。
+
+        ``layout="nhwc"``（REMIND 5.29）只换下标公式：``input_shape`` 是
+        ``(N,H,W,C)``、``dy`` 是 ``(N,HO,WO,C)``。
         """
         cp = self.cp
+        layout = attrs.get("layout", "nchw")
+        if layout not in ("nchw", "nhwc"):
+            raise BackendCapabilityError(
+                f"avgpool2d_backward 的 layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}"
+            )
         dy = self._contig(args[0])
         shape = tuple(int(d) for d in attrs["input_shape"])
         if len(shape) != 4:
             raise BackendCapabilityError(
-                f"{self._LABEL}的 avgpool2d_backward 的 input_shape 必须是 NCHW 四元组，"
-                f"收到 {shape}"
+                f"{self._LABEL}的 avgpool2d_backward 的 input_shape 必须是 "
+                f"NCHW/NHWC 四元组，收到 {shape}"
             )
         (kh, kw), (sh, sw), (ph, pw) = self._pool_geometry(attrs, "avgpool2d_backward")
         ceil_mode, count_include_pad = _pool_flags(attrs, "avgpool2d_backward")
-        n, c, h, w = shape
+        if layout == "nhwc":
+            n, h, w, c = shape
+        else:
+            n, c, h, w = shape
         ho = _pool_out_dim(h, kh, sh, ph, ceil_mode)
         wo = _pool_out_dim(w, kw, sw, pw, ceil_mode)
         if ho <= 0 or wo <= 0:
@@ -283,9 +294,10 @@ class _PoolMixin:
                 f"avgpool2d_backward 的窗口尺寸非法：输入 {h}x{w}、核 {kh}x{kw}、"
                 f"padding {(ph, pw)}、stride {(sh, sw)}、ceil_mode={ceil_mode}"
             )
-        if tuple(dy.shape) != (n, c, ho, wo):
+        want_dy = (n, ho, wo, c) if layout == "nhwc" else (n, c, ho, wo)
+        if tuple(dy.shape) != want_dy:
             raise BackendCapabilityError(
-                f"avgpool2d_backward 的 dy 形状应为 {(n, c, ho, wo)}，收到 {dy.shape}"
+                f"avgpool2d_backward 的 dy 形状应为 {want_dy}，收到 {dy.shape}"
             )
 
         dx = cp.zeros(shape, dtype=dy.dtype)
@@ -293,11 +305,14 @@ class _PoolMixin:
         if total == 0:
             return dx
 
+        suffix = "_nhwc" if layout == "nhwc" else ""
         dtype_key = self._kind(dy)
         kernel = self._kernel(
-            ("avgpool2d_backward", dtype_key),
-            lambda: self.codegen.render(self.codegen.avgpool2d_backward_source(), dy.dtype),
-            "avgpool2d_backward",
+            ("avgpool2d_backward" + suffix, dtype_key),
+            lambda: self.codegen.render(
+                self.codegen.avgpool2d_backward_source(layout), dy.dtype
+            ),
+            "avgpool2d_backward" + suffix,
         )
         block, grid = self._grid("avgpool2d_backward", total)
         kernel(
@@ -533,17 +548,28 @@ class _PoolMixin:
 
         并列最大值必须取**第一个**（行优先），与参考实现严格一致；
         重叠窗口可能命中同一个输入格，所以累加要走 atomicAdd。
+
+        ``layout="nhwc"``（REMIND 5.29）只换下标公式：输入与 ``dx`` 是
+        ``(N,H,W,C)``、``dy`` 是 ``(N,HO,WO,C)``。
         """
         cp = self.cp
+        layout = attrs.get("layout", "nchw")
+        if layout not in ("nchw", "nhwc"):
+            raise BackendCapabilityError(
+                f"maxpool2d_backward 的 layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}"
+            )
         x = self._contig(args[0])
         dy = cp.ascontiguousarray(args[1])
         if x.ndim != 4:
             raise BackendCapabilityError(
-                f"{self._LABEL}的 maxpool2d_backward 要求 NCHW 秩 4，收到 {x.shape}"
+                f"{self._LABEL}的 maxpool2d_backward 要求 NCHW/NHWC 秩 4，收到 {x.shape}"
             )
         (kh, kw), (sh, sw), (ph, pw) = self._pool_geometry(attrs, "maxpool2d_backward")
         ceil_mode, _ = _pool_flags(attrs, "maxpool2d_backward")
-        n, c, h, w = (int(v) for v in x.shape)
+        if layout == "nhwc":
+            n, h, w, c = (int(v) for v in x.shape)
+        else:
+            n, c, h, w = (int(v) for v in x.shape)
         ho = _pool_out_dim(h, kh, sh, ph, ceil_mode)
         wo = _pool_out_dim(w, kw, sw, pw, ceil_mode)
         if ho <= 0 or wo <= 0:
@@ -551,9 +577,10 @@ class _PoolMixin:
                 f"maxpool2d_backward 的窗口尺寸非法：输入 {h}x{w}、核 {kh}x{kw}、"
                 f"padding {(ph, pw)}、stride {(sh, sw)}、ceil_mode={ceil_mode}"
             )
-        if tuple(dy.shape) != (n, c, ho, wo):
+        want_dy = (n, ho, wo, c) if layout == "nhwc" else (n, c, ho, wo)
+        if tuple(dy.shape) != want_dy:
             raise BackendCapabilityError(
-                f"maxpool2d_backward 的 dy 形状应为 {(n, c, ho, wo)}，收到 {dy.shape}"
+                f"maxpool2d_backward 的 dy 形状应为 {want_dy}，收到 {dy.shape}"
             )
 
         dx = cp.zeros(x.shape, dtype=x.dtype)
@@ -561,11 +588,14 @@ class _PoolMixin:
         if total == 0:
             return dx
 
+        suffix = "_nhwc" if layout == "nhwc" else ""
         dtype_key = self._kind(x)
         kernel = self._kernel(
-            ("maxpool2d_backward", dtype_key),
-            lambda: self.codegen.render(self.codegen.maxpool2d_backward_source(), x.dtype),
-            "maxpool2d_backward",
+            ("maxpool2d_backward" + suffix, dtype_key),
+            lambda: self.codegen.render(
+                self.codegen.maxpool2d_backward_source(layout), x.dtype
+            ),
+            "maxpool2d_backward" + suffix,
         )
         block, grid = self._grid("maxpool2d_backward", total)
         kernel(

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from ..kernel import Bin, Cast, Expr, Index, Ptr, Var
+from ..kernel import Bin, Cast, Expr, Index, Paren, Ptr, Var
 from ..indexing import Layout
 
 
@@ -95,3 +95,19 @@ def _tap_at(ih: Expr, iw: Expr, buf: str = "base") -> Expr:
     角需要同时取 ``(hi0, wi0)``、``(hi0, wi1)`` …，变量名不同，因此单独给出。
     """
     return Index(buf, Bin("+", Bin("*", Cast("long long", ih), Var("W")), iw))
+
+
+def _tap_at_nhwc(ih: Expr, iw: Expr, buf: str = "base") -> Expr:
+    """``buf[((long long)ih * W + iw) * C]``，下标由表达式给出。
+
+    最大池化反向的原子加在 NHWC 下要扇出到"像素偏移 × 通道"，而 ``best_ih`` /
+    ``best_iw`` 不是约定变量名，不能复用 :func:`_tap_nhwc`。
+    """
+    return Index(
+        buf,
+        Bin(
+            "*",
+            Paren(Bin("+", Bin("*", Cast("long long", ih), Var("W")), iw)),
+            Var("C"),
+        ),
+    )

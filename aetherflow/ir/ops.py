@@ -4224,7 +4224,7 @@ def _infer_avgpool2d_backward(inputs: Tuple[TensorType, ...], attrs: dict) -> Te
     dy = inputs[0]
     shape = _as_shape(attrs["input_shape"])
     if len(shape) != 4:
-        raise ValueError(f"input_shape 必须是 NCHW 四元组，得到 {shape}")
+        raise ValueError(f"input_shape 必须是 NCHW/NHWC 四元组，得到 {shape}")
     return TensorType(dy.dtype, shape)
 
 
@@ -4234,7 +4234,21 @@ def _ref_avgpool2d_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     分母与 ``avgpool2d`` 前向逐格对应（``_pool_count_window``）：padding 计不
     计入、``ceil_mode`` 的越界格都不进分母，所以不同输出格的分母可能不同，
     梯度不再是"乘一个常数"。
+
+    ``layout="nhwc"`` 只是排列不同：``input_shape`` 与 ``dy`` 都按
+    ``(N,H,W,C)`` 解释，转成 NCHW 复用同一份计算再转回。
     """
+    if _layout_of(attrs, "avgpool2d_backward") == "nhwc":
+        n, h, w, c = (int(d) for d in attrs["input_shape"])
+        inner = dict(attrs, input_shape=(n, c, h, w))
+        g = _ref_avgpool2d_backward_nchw(
+            [np.transpose(args[0], (0, 3, 1, 2))], inner
+        )
+        return np.transpose(g, (0, 2, 3, 1))
+    return _ref_avgpool2d_backward_nchw(args, attrs)
+
+
+def _ref_avgpool2d_backward_nchw(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     dy = args[0]
     n, c, h, w = (int(d) for d in attrs["input_shape"])
     (kh, kw), (sh, sw), (ph, pw) = _pool_geometry(attrs)
@@ -4272,10 +4286,12 @@ register(
             "padding",
             "ceil_mode",
             "count_include_pad",
+            "layout",
         ),
         doc="平均池化对输入的梯度：dy(N,C,HO,WO) -> dx(N,C,H,W)，"
         "input_shape 为原输入形状；除数与前向的 ceil_mode / count_include_pad 一致，"
-        "与 maxpool2d_backward 一样只定义一阶",
+        "与 maxpool2d_backward 一样只定义一阶；layout 默认 nchw，"
+        "nhwc 时 input_shape / dy 为 (N,H,W,C) / (N,HO,WO,C)",
     )
 )
 
@@ -6371,7 +6387,20 @@ def _ref_maxpool2d_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray:
 
     并列最大值取**第一个**（行优先），因此结果确定、可对拍。
     padding 区域不参与竞争，与 ``maxpool2d`` 的前向语义严格对应。
+
+    ``layout="nhwc"`` 只是排列不同：``x`` / ``dy`` 都按 ``(N,H,W,C)`` /
+    ``(N,HO,WO,C)`` 解释，转成 NCHW 复用同一份计算再转回。
     """
+    if _layout_of(attrs, "maxpool2d_backward") == "nhwc":
+        x, dy = args
+        g = _ref_maxpool2d_backward_nchw(
+            [np.transpose(x, (0, 3, 1, 2)), np.transpose(dy, (0, 3, 1, 2))], attrs
+        )
+        return np.transpose(g, (0, 2, 3, 1))
+    return _ref_maxpool2d_backward_nchw(args, attrs)
+
+
+def _ref_maxpool2d_backward_nchw(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     x, dy = args[0], args[1]
     kh, kw = _pair(attrs["kernel"], "kernel")
     raw_stride = attrs.get("stride")
@@ -6409,9 +6438,10 @@ register(
         name="maxpool2d_backward",
         infer=_infer_maxpool2d_backward,
         reference=_ref_maxpool2d_backward,
-        attrs_schema=("kernel", "stride", "padding", "ceil_mode"),
+        attrs_schema=("kernel", "stride", "padding", "ceil_mode", "layout"),
         doc="最大池化对输入的梯度：x(N,C,H,W) 与 dy(N,C,HO,WO) -> dx(N,C,H,W)；"
-        "并列最大值取第一个；ceil_mode 只改变前向的输出长度，梯度沿同一组窗口散射",
+        "并列最大值取第一个；ceil_mode 只改变前向的输出长度，梯度沿同一组窗口散射；"
+        "layout 默认 nchw，nhwc 时 x / dy 为 (N,H,W,C) / (N,HO,WO,C)",
     )
 )
 

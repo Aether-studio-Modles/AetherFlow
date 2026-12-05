@@ -32,6 +32,8 @@ from .image import (
     _split_output_index,
     _split_output_index_nhwc,
     _tap,
+    _tap_at,
+    _tap_at_nhwc,
     _tap_nhwc,
 )
 
@@ -39,9 +41,9 @@ from .image import (
 def _layout_fragments(layout: str) -> tuple:
     """按布局选"拆下标 / 取指针 / 取样"三个片段。
 
-    前向池化里只有这三处与布局有关：输出是展平的连续缓冲，直接用 ``idx``
-    写回，不需要额外的写回公式。反向与取值位置目前只有 NCHW 版（训练路径
-    不按 NHWC 跑），因此不在本表里。
+    池化内核里只有这三处与布局有关：输出是展平的连续缓冲，直接用 ``idx``
+    读写，不需要额外的下标公式。前向与反向共用这张表；``maxpool2d_indices``
+    输出的是一张与输入同布局的 i32 平面，但存储位置仍是输入元素，因此不走表。
     """
     if layout == "nchw":
         return _split_output_index, _image_slice, _tap
@@ -185,15 +187,20 @@ def maxpool2d(*, layout: str = "nchw") -> Kernel:
     )
 
 
-def maxpool2d_backward() -> Kernel:
+def maxpool2d_backward(*, layout: str = "nchw") -> Kernel:
     """最大池化反向：把 dy 路由到每个窗口的第一个最大值位置。
 
     平局取行优先扫描里的**第一个**最大值——与 IR 参考实现一致；把比较改成
     ``>=`` 会在高原上悄悄改变语义。重叠窗口可能落到同一个输入单元，所以
     必须原子加。
+
+    ``layout="nhwc"`` 只换下标公式（通道在末维），窗口与平局语义不变。
     """
+    split, slice_, tap = _layout_fragments(layout)
+    tap_at = _tap_at_nhwc if layout == "nhwc" else _tap_at
+    suffix = "" if layout == "nchw" else "_nhwc"
     return Kernel(
-        name="maxpool2d_backward",
+        name=f"maxpool2d_backward{suffix}",
         params=(
             Tensor("x"),
             Tensor("dy"),
@@ -201,14 +208,14 @@ def maxpool2d_backward() -> Kernel:
         )
         + _pool_params(adaptive=False),
         body=_flat_loop(
-            _split_output_index("wo", "ho", "WO", "HO")
+            split("wo", "ho", "WO", "HO")
             + (
-                _image_slice("x"),
+                slice_("x"),
                 Let("float", "best", Num("-3.4e38f")),
                 LetMulti("int", (("best_ih", Num("-1")), ("best_iw", Num("-1")))),
                 _window_scan(
                     (
-                        Let("float", "v", Load("base", _tap().index)),
+                        Let("float", "v", Load("base", tap().index)),
                         If(
                             Bin(
                                 "||",
@@ -226,18 +233,10 @@ def maxpool2d_backward() -> Kernel:
                 If(
                     Bin(">=", Var("best_ih"), Num("0")),
                     (
-                        _image_slice("dx", "dst", const=False),
+                        slice_("dx", "dst", const=False),
                         AtomicAdd(
                             "dst",
-                            Bin(
-                                "+",
-                                Bin(
-                                    "*",
-                                    Cast("long long", Var("best_ih")),
-                                    Var("W"),
-                                ),
-                                Var("best_iw"),
-                            ),
+                            tap_at(Var("best_ih"), Var("best_iw")).index,
                             Load("dy", Var("idx")),
                         ),
                     ),
@@ -388,16 +387,20 @@ def avgpool2d(*, layout: str = "nchw") -> Kernel:
     )
 
 
-def avgpool2d_backward() -> Kernel:
+def avgpool2d_backward(*, layout: str = "nchw") -> Kernel:
     """平均池化反向：把 ``dy * 分母倒数`` 散射回窗口内的真实输入位置。
 
     重叠窗口会碰到同一个输入单元，所以累加必须原子——普通写入只会留下
     最后一个窗口的贡献。分母与 ``avgpool2d`` 前向逐格对应：先按同一套边界
     （含 ``ceil_mode`` 越界与 ``count_include_pad``）数一遍格数，再只把梯度
     加到真实输入上；padding 那一侧只参与分母，不接收梯度。
+
+    ``layout="nhwc"`` 只换下标公式（通道在末维），窗口与分母语义不变。
     """
+    split, slice_, tap = _layout_fragments(layout)
+    suffix = "" if layout == "nchw" else "_nhwc"
     return Kernel(
-        name="avgpool2d_backward",
+        name=f"avgpool2d_backward{suffix}",
         params=(
             Tensor("dy"),
             Tensor("dx", read_only=False),
@@ -407,7 +410,7 @@ def avgpool2d_backward() -> Kernel:
             extra=(Scalar("int", "count_include_pad"),),
         ),
         body=_flat_loop(
-            _split_output_index("wo", "ho", "WO", "HO")
+            split("wo", "ho", "WO", "HO")
             + _avgpool_pad_bounds()
             + (
                 Let("int", "cnt", Num("0")),
@@ -428,12 +431,12 @@ def avgpool2d_backward() -> Kernel:
                     ),
                 ),
                 Let("float", "g", Bin("*", Load("dy", Var("idx")), Var("den"))),
-                _image_slice("dx", const=False),
+                slice_("dx", const=False),
                 _window_scan(
                     (
                         If(
                             _in_image(),
-                            (AtomicAdd("base", _tap().index, Var("g")),),
+                            (AtomicAdd("base", tap().index, Var("g")),),
                         ),
                     ),
                     lo_h=Var("lo_h"),

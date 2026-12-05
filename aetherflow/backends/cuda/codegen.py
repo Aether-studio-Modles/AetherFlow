@@ -2830,9 +2830,9 @@ def maxpool2d_template() -> str:
     return MAXPOOL2D_SRC
 
 
-def maxpool2d_backward_source() -> Kernel:
+def maxpool2d_backward_source(layout: str = "nchw") -> Kernel:
     """2D 最大池化反向的 L2 描述（生产路径）。"""
-    return maxpool2d_backward()
+    return maxpool2d_backward(layout=layout)
 
 
 def maxpool2d_indices_source() -> Kernel:
@@ -2860,9 +2860,9 @@ def avgpool2d_template() -> str:
     return AVGPOOL2D_SRC
 
 
-def avgpool2d_backward_source() -> Kernel:
+def avgpool2d_backward_source(layout: str = "nchw") -> Kernel:
     """2D 平均池化反向的 L2 描述（生产路径）。"""
-    return avgpool2d_backward()
+    return avgpool2d_backward(layout=layout)
 
 
 def avgpool2d_backward_template() -> str:

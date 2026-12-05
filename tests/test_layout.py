@@ -50,6 +50,32 @@ def _feeds(shape=(2, 3, 8, 8)):
     }
 
 
+def _pool_graph(kind, layout=None):
+    """``x(N,3,7,7) -> max/avgpool(3x3,s=2,p=1)``；NHWC 时输入为 ``(N,7,7,3)``。"""
+    g = Graph()
+    x = g.input("x", f32[(2, 7, 7, 3) if layout == "nhwc" else (2, 3, 7, 7)])
+    attrs = {"kernel": 3, "stride": 2, "padding": 1}
+    if layout is not None:
+        attrs["layout"] = layout
+    y = g.maxpool2d(x, **attrs) if kind == "max" else g.avgpool2d(x, **attrs)
+    g.output(y, "y")
+    return g, x
+
+
+def _pool_gradient(kind, backend, data, seed):
+    """同一份数据在两种布局下求梯度；返回 (NHWC 的 dx, NCHW 的 dx)。"""
+    g_nchw, x_nchw = _pool_graph(kind)
+    g_nhwc, x_nhwc = _pool_graph(kind, layout="nhwc")
+    b_nchw = backward(g_nchw, wrt=[x_nchw])
+    b_nhwc = backward(g_nhwc, wrt=[x_nhwc])
+    want = backend.execute(b_nchw, {"x": data, "dy": seed})["dx"]
+    got = backend.execute(
+        b_nhwc,
+        {"x": np.transpose(data, (0, 2, 3, 1)), "dy": np.transpose(seed, (0, 2, 3, 1))},
+    )["dx"]
+    return got, want
+
+
 class TestLayoutSemantics(unittest.TestCase):
     """IR 层：NHWC 与 NCHW 是同一份数学的两种排列。"""
 
@@ -97,6 +123,28 @@ class TestLayoutSemantics(unittest.TestCase):
         got = ref.execute(g_nhwc, {"x": np.transpose(data, (0, 2, 3, 1))})["y"]
         np.testing.assert_array_equal(np.transpose(got, (0, 3, 1, 2)), want)
 
+    def test_maxpool2d_nhwc_backward_matches_nchw(self):
+        """REMIND 5.29：NHWC 池化反向不再是"没有规则"，而是同一份梯度换个排列。"""
+        data = _RNG.standard_normal((2, 3, 7, 7)).astype(np.float32)
+        seed = _RNG.standard_normal((2, 3, 4, 4)).astype(np.float32)
+        got, want = _pool_gradient("max", ReferenceBackend(), data, seed)
+        self.assertEqual(got.shape, (2, 7, 7, 3))
+        np.testing.assert_array_equal(np.transpose(got, (0, 3, 1, 2)), want)
+
+    def test_avgpool2d_nhwc_backward_matches_nchw(self):
+        data = _RNG.standard_normal((2, 3, 7, 7)).astype(np.float32)
+        seed = _RNG.standard_normal((2, 3, 4, 4)).astype(np.float32)
+        got, want = _pool_gradient("avg", ReferenceBackend(), data, seed)
+        self.assertEqual(got.shape, (2, 7, 7, 3))
+        np.testing.assert_array_equal(np.transpose(got, (0, 3, 1, 2)), want)
+
+    def test_pool_backward_node_inherits_layout(self):
+        """反向节点必须带上前向的 layout，设备端才知道该用哪套下标。"""
+        g, x = _pool_graph("max", layout="nhwc")
+        bwd = backward(g, wrt=[x])
+        node = next(n for n in bwd.nodes if n.op.name == "maxpool2d_backward")
+        self.assertEqual(node.attrs["layout"], "nhwc")
+
     def test_nhwc_infer_keeps_weight_layout(self):
         """权重与 bias 不随布局翻转：只有激活的维度顺序变了。"""
         g = Graph()
@@ -114,8 +162,8 @@ class TestLayoutSemantics(unittest.TestCase):
             g.conv2d(x, w, layout="chw")
         self.assertIn("layout", str(ctx.exception))
 
-    def test_nhwc_forward_has_no_backward_rule(self):
-        """NHWC 是前向布局，反向规则定义在 NCHW 上，必须显式拒绝。"""
+    def test_nhwc_conv_has_no_backward_rule(self):
+        """卷积的 NHWC 前向仍然没有反向规则，必须显式拒绝（池化已支持）。"""
         g = Graph()
         x = g.input("x", f32[2, 8, 8, 3])
         w = g.input("w", f32[4, 3, 3, 3])
@@ -317,7 +365,11 @@ class TestLayoutPropagation(unittest.TestCase):
 
 @unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
 class TestHipNativeNHWC(unittest.TestCase):
-    """5.334 起设备端有原生 NHWC 内核：与 NCHW 转置后逐位一致。"""
+    """5.334 起设备端有原生 NHWC 内核：与 NCHW 转置后逐位一致。
+
+    5.29 起池化反向也走原生 NHWC：原子加的累加顺序不保证，因此反向用
+    ``allclose`` 而不是逐位比较。
+    """
 
     def test_nhwc_conv_matches_nchw(self):
         feed = _feeds()
@@ -344,6 +396,22 @@ class TestHipNativeNHWC(unittest.TestCase):
         want = backend.execute(g_nchw, {"x": data})["y"]
         got = backend.execute(g_nhwc, {"x": np.transpose(data, (0, 2, 3, 1))})["y"]
         np.testing.assert_array_equal(np.transpose(got, (0, 3, 1, 2)), want)
+
+    def test_nhwc_pool_backward_matches_nchw(self):
+        """NHWC 池化反向经设备内核跑通，梯度与 NCHW 版本一致。"""
+        data = _RNG.standard_normal((2, 3, 7, 7)).astype(np.float32)
+        seed = _RNG.standard_normal((2, 3, 4, 4)).astype(np.float32)
+        backend = HipBackend()
+        for kind in ("max", "avg"):
+            got, want = _pool_gradient(kind, backend, data, seed)
+            self.assertEqual(got.shape, (2, 7, 7, 3))
+            np.testing.assert_allclose(
+                np.transpose(got, (0, 3, 1, 2)),
+                want,
+                rtol=1e-6,
+                atol=1e-6,
+                err_msg=f"{kind}pool NHWC 反向与 NCHW 不一致",
+            )
 
 
 if __name__ == "__main__":

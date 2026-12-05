@@ -2665,3 +2665,52 @@ A/B → 本节追加子章节 → 只 add 真实改动文件提交 → 删除临
 新增的 8 个用例在全量跑里被 SKIPPED（单跑 `tests/test_hip_backend.py` 时
 PASSED），与 5.25 记录的既有环境问题同一个（`HIP_AVAILABLE` 在 import 时
 求值）；单跑该文件仍只有那 2 个既有失败。
+
+## 5.29 池化反向支持 NHWC：训练图不必先转回 NCHW
+
+**问题**：5.334 起设备端池化前向支持 NHWC，但反向仍是 NCHW-only：
+`maxpool2d_backward` / `avgpool2d_backward` 的 IR 参考实现、L2 内核与
+`device_pool` 的形状校验都按 `(N,C,H,W)` 写死，`grad_rules` 直接
+`_require_nchw_backward` 抛 `NoGradientError`（`adaptive_avg_pool2d` 前向
+本身没有 `layout` 属性，不在本次范围）。结果：NHWC 前向能跑，反传必须先整块
+转回 NCHW，再转回来。这是 5.27"内核性能"清单里池化反向那一项。
+
+**做法**：
+
+- IR：两个反向算子的 `attrs_schema` 增加 `layout`（默认 nchw）；参考实现按
+  layout 先把 `x` / `dy` 转成 NCHW、复用原计算、再转回，因此 NHWC 与 NCHW
+  是同一份数学。`avgpool2d_backward` 的 `input_shape` 在 NHWC 下解释为
+  `(N,H,W,C)`。
+- 反向规则：`maxpool2d` / `avgpool2d` 不再拒绝 NHWC，改为把前向的 `layout`
+  原样传给反向节点。顺带修了两个既有遗漏：`ceil_mode`（以及 avgpool 的
+  `count_include_pad`）此前没有透传，设备端会用默认值重算输出尺寸 / 分母，
+  与前向 `ceil_mode=True` 的 `dy` 对不上。
+- 内核：`maxpool2d_backward(layout=)` / `avgpool2d_backward(layout=)` 复用
+  `_layout_fragments` 的 `split / slice_ / tap`；最大池化反向的 atomicAdd
+  落点新增 `_tap_at_nhwc`（`(像素偏移) * C`）——`best_ih/best_iw` 不是约定
+  变量名，不能复用 `_tap_nhwc`。NCHW 生成的 C 源码逐字不变。
+- 设备端：`device_pool` 两个反向算子按 layout 解析形状、校验 `dy`、选择
+  `*_nhwc` 内核；kernel cache 键带后缀，NCHW / NHWC 各编译一份。
+
+**踩坑**：`Bin("*", Bin("+", ...), C)` 的打印器不会给加法补括号，生成的
+NHWC 落点变成 `ih*W + iw*C`（通道只乘到列偏移上），表现为"部分值对、部分
+位置错"。L2 表达式不自动加括号，必须显式 `Paren`。
+
+**单测**（`tests/test_layout.py`，3 个参考 + 1 个设备）：`maxpool2d` /
+`avgpool2d` 的 NHWC 反向与 NCHW 转置后逐位一致（参考后端）、反向节点继承
+`layout`、HIP 上两种池化反向 allclose 一致。全量跑里设备用例被既有
+`HIP_AVAILABLE` 问题跳过；单跑 `tests/test_layout.py` 28 passed。
+
+**收益**（本机 HIP / gfx1102，`N=8,C=64,H=W=112`、3x3 / s=2 / p=1，30 轮
+平均，`graph_mode=off`，端到端含反向图执行）：
+
+| 池化 | 原生 NHWC 反向 | 转 NCHW 再反传 | 差值 |
+| --- | --- | --- | --- |
+| maxpool2d | 18.82 ms | 22.80 ms | −17.4% |
+| avgpool2d | 19.01 ms | 20.70 ms | −8.2% |
+
+省下的是 `x` 与 `dx` 两次整块转置（各 25 MB）；池化反向本体在 NHWC 下窗口
+访存是跨步的，比 NCHW 略慢，但小于两次转置的成本。按通道向量化留待后续。
+
+**回归**：全量 `3303 passed / 484 skipped / 504 subtests`，0 失败（原 3300 +
+新增 3 个参考用例）。

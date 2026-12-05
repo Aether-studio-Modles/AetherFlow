@@ -985,11 +985,12 @@ def _conv_attrs(attrs: dict) -> dict:
 
 
 def _require_nchw_backward(op: str, attrs: dict) -> None:
-    """NHWC 前向没有反向规则，这里显式拒绝而不是静默按 NCHW 算。
+    """卷积的 NHWC 前向没有反向规则，这里显式拒绝而不是静默按 NCHW 算。
 
     反向算子（``conv2d_input_grad`` 等）的语义与内核都是 NCHW 的；若把 NHWC
     的形状原样喂进去，梯度会按错误的轴归约，结果看着有值但全错。因此宁可
     在这里失败：布局传播是**推理期**优化（DESIGN 5.246），训练图保持 NCHW。
+    池化已支持 NHWC 反向（REMIND 5.29），不再走这个检查。
     """
     layout = attrs.get("layout", "nchw")
     if layout != "nchw":
@@ -1020,16 +1021,34 @@ def _conv2d(ctx):
 
 @vjp("maxpool2d")
 def _maxpool2d(ctx):
-    _require_nchw_backward("maxpool2d", ctx.attrs)
-    attrs = {k: ctx.attrs[k] for k in ("kernel", "stride", "padding") if k in ctx.attrs}
+    """反向节点继承前向的 ``layout``：NHWC 只换排列，窗口与平局语义不变。
+
+    反向算子的参考实现与内核都按 ``layout`` 解释形状，因此这里只需把前向
+    的布局原样传下去；``ceil_mode`` 也一并传，否则设备端会用默认 False
+    重新算输出尺寸而与 ``dy`` 对不上。
+    """
+    attrs = {
+        k: ctx.attrs[k]
+        for k in ("kernel", "stride", "padding", "ceil_mode")
+        if k in ctx.attrs
+    }
+    if ctx.attrs.get("layout", "nchw") != "nchw":
+        attrs["layout"] = ctx.attrs["layout"]
     return (ctx.b.add_node("maxpool2d_backward", [ctx.input(0), ctx.g], attrs),)
 
 
 @vjp("avgpool2d")
 def _avgpool2d(ctx):
-    _require_nchw_backward("avgpool2d", ctx.attrs)
+    """反向节点继承前向的 ``layout`` 与分母口径（``ceil_mode`` /
+    ``count_include_pad``），否则设备端会按默认分母重新数格，与 ``dy`` 不匹配。"""
     x = ctx.input(0)
-    attrs = {k: ctx.attrs[k] for k in ("kernel", "stride", "padding") if k in ctx.attrs}
+    attrs = {
+        k: ctx.attrs[k]
+        for k in ("kernel", "stride", "padding", "ceil_mode", "count_include_pad")
+        if k in ctx.attrs
+    }
+    if ctx.attrs.get("layout", "nchw") != "nchw":
+        attrs["layout"] = ctx.attrs["layout"]
     return (
         ctx.b.add_node(
             "avgpool2d_backward", [ctx.g], {"input_shape": list(x.type.shape), **attrs}
