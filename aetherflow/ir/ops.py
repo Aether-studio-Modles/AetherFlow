@@ -4720,12 +4720,30 @@ def _infer_attention(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
         raise ValueError(
             f"attention 的 k/v 序列长度必须相等，得到 {k.shape[-2]} 与 {v.shape[-2]}"
         )
-    if q.shape[:-2] != k.shape[:-2] or q.shape[:-2] != v.shape[:-2]:
+    # GQA：只允许头数不同，且 q 的头数是 k/v 的整数倍；其余批维必须完全一致。
+    # 头以外的批维若允许广播，反向就要做运行期归约（与 conv 的符号维拒绝同一条理由）。
+    qb, kb, vb = q.shape[:-2], k.shape[:-2], v.shape[:-2]
+    if len(qb) != len(kb) or len(qb) != len(vb):
         raise ValueError(
-            f"attention 要求 q/k/v 的批维完全一致，得到 "
-            f"{q.shape[:-2]} / {k.shape[:-2]} / {v.shape[:-2]}；"
-            "批维广播会让反向必须做运行期归约（与 conv 的符号维拒绝同一条理由）"
+            f"attention 要求 q/k/v 的批维数量一致，得到 "
+            f"{q.shape[:-2]} / {k.shape[:-2]} / {v.shape[:-2]}"
         )
+    if qb[:-1] != kb[:-1] or kb[:-1] != vb[:-1]:
+        raise ValueError(
+            f"attention 要求 q/k/v 除头维外的批维完全一致，得到 "
+            f"{q.shape[:-2]} / {k.shape[:-2]} / {v.shape[:-2]}"
+        )
+    if len(qb):
+        if kb[-1] != vb[-1]:
+            raise ValueError(
+                f"attention 的 k/v 头数必须相等，得到 {kb[-1]} 与 {vb[-1]}"
+            )
+        h, kv = qb[-1], kb[-1]
+        if isinstance(h, int) and isinstance(kv, int):
+            if kv <= 0 or h % kv:
+                raise ValueError(
+                    f"attention 的 q 头数 {h} 必须是 k/v 头数 {kv} 的整数倍（GQA）"
+                )
     if len(inputs) == 4:
         mask = inputs[3]
         if mask.dtype != q.dtype:
@@ -4742,6 +4760,9 @@ def _infer_attention(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     p = float(attrs.get("dropout", 0.0))
     if not 0.0 <= p < 1.0:
         raise ValueError(f"attention 的 dropout 必须在 [0, 1) 内，得到 {p}")
+    causal = attrs.get("causal", False)
+    if not isinstance(causal, bool):
+        raise TypeError(f"attention 的 causal 必须是 bool，得到 {causal!r}")
     return TensorType(q.dtype, q.shape[:-2] + (q.shape[-2], v.shape[-1]))
 
 
@@ -4754,6 +4775,12 @@ def _ref_attention(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     """
     q, k, v = args[0], args[1], args[2]
     scale = float(attrs.get("scale", 1.0))
+    # GQA：把 k/v 的头按组重复到 q 的头数，再走统一的计算。这一步只改参考
+    # 实现的内存布局，不改变语义；[..., KV, T, D] -> [..., KV*G, T, D]。
+    if k.ndim >= 3 and k.shape[:-2] != q.shape[:-2]:
+        group = q.shape[-3] // k.shape[-3]
+        k = np.repeat(k, group, axis=-3)
+        v = np.repeat(v, group, axis=-3)
     scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
     if len(args) > 3:
         mask = args[3]
@@ -4767,6 +4794,16 @@ def _ref_attention(args: List[np.ndarray], attrs: dict) -> np.ndarray:
                 )
             mask = mask[0]
         scores = scores + mask
+    if attrs.get("causal", False):
+        s_len, t_len = scores.shape[-2], scores.shape[-1]
+        # 右下对齐：位置 s 只能看到 0..s+(T-S)。S==T 时即标准的下三角因果。
+        # 用有限大负数而不是 -inf：T<S 时前 S-T 行整行被禁，softmax 退化成
+        # 均匀分布而不是 NaN；f16 表示不了 -1e9，取该 dtype 的有限最小值。
+        blocked = np.arange(t_len)[None, :] > (
+            np.arange(s_len)[:, None] + (t_len - s_len)
+        )
+        neg = np.asarray(np.finfo(scores.dtype).min / 4.0, dtype=scores.dtype)
+        scores = np.where(blocked, neg, scores)
     m = np.max(scores, axis=-1, keepdims=True)
     e = np.exp(scores - m)
     probs = e / np.sum(e, axis=-1, keepdims=True)
@@ -4783,10 +4820,12 @@ register(
         name="attention",
         infer=_infer_attention,
         reference=_ref_attention,
-        attrs_schema=("scale", "dropout", "seed"),
+        attrs_schema=("scale", "dropout", "seed", "causal"),
         doc="融合注意力：softmax(q @ k^T * scale [+ mask]) @ v，对 (..., S, D) x "
         "(..., T, D) x (..., T, E) 求值，输出 (..., S, E)。mask 是可选的加性偏置"
         "（禁止位取大负数，见 causal_mask_bias），dropout 作用在 softmax 概率上。"
+        "``causal=True`` 在 mask 之后按右下对齐再禁止 t > s+(T-S)；也允许 k/v 的"
+        "头数是 q 的整数倍（GQA），参考实现按组重复 k/v。"
         "IR 里只留一个节点：中间分数矩阵不进入图，反向图也因此只有一份；"
         "是否分块、是否跳过上三角由后端决定，不改变这里的语义",
     )

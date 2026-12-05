@@ -2803,3 +2803,66 @@ tiled 与 im2col 的交集形状最大绝对误差 3.3e-5（0.025% 元素，累�
 **回归**：全量 `3307 passed / 487 skipped / 504 subtests`，0 失败（新增 3 个
 用例）。刻意没做：批量 GEMM 的转置绑定（batch 很小时几次下发可忽略）、
 NHWC 的 col2im / 分组 / Winograd（前向仍按 5.27 的边界显式失败）。
+
+## 5.32 attention 原生 causal 与 GQA：不再物化 (S,S) mask 与重复的 kv 头
+
+**问题**：Llama 的因果掩码在构图期被折成 `(1,1,S,S)` 常量，作为 attention 的
+第 4 个输入；GQA 则用 `reshape + broadcast_to + reshape` 把 k/v 从
+`num_kv_heads` 扩成 `num_heads` 份再送进算子。两处都不算错，但代价与真实
+模型规模成正比：S=2048、32 层的 f32 mask 常量合计 512 MiB，且每层还要多出
+约 50 MiB 的 kv 展开值；设备端也只接受"所有批维一致"的 attention，真正的
+GQA/MQA 模型必须先展开，等于要求后端在显存里复制 kv。同时算子语义里没有
+causal，后端连"这是因果注意力"都无从得知。
+
+**做法**：
+
+- **IR**：attrs 从 `(scale, dropout, seed)` 扩到
+  `(scale, dropout, seed, causal)`。infer 只要求头以外的批维一致，新增两条
+  约束：k/v 头数必须相等、q 头数须是 k/v 头数的整数倍（`kv <= 0` 或除不尽
+  即拒绝）；`causal` 必须是 bool。参考实现在 matmul 前按
+  `np.repeat(kv, H // KV, axis=-3)` 展开，之后若 `causal` 则按右下对齐把
+  `t > s + (T - S)` 置成 `finfo(dtype).min / 4`。
+- **语义定死**：禁止位用有限大负数而不是 `-inf`。一是 f16 表示不了 -1e9，
+  二是 `T < S` 时前 `S-T` 行整行被禁，`-inf` 会让 softmax 得到 NaN，有限
+  大负数则退化成均匀分布，与"这些位置没有可见的 key"一致。`S == T` 时
+  右下对齐就是标准下三角。causal 作用在 mask **之后**，即两者同时存在时
+  causal 覆盖 mask。
+- **前向内核**：`attention_fwd` 末尾新增 `group`（long long）与 `causal`
+  （int）两个标量；`kvh = bh / group` 决定 k/v 基址（k 行偏移改为
+  `(kvh*T + t)*D`，v 基址改为 `kvh*T*E`）；mask 之后加
+  `if (causal && t > s + T - S) sc = -1e9f;`。kernel cache key 仍是
+  `("attention", kind)`——group/causal 是运行期标量，不影响源码。
+- **设备端**：解析 k/v 批维、校验整除、用 `kv_bh = bh // group` 做 reshape；
+  causal 转 `int32` 随调用下发。形状非法时抛 `BackendCapabilityError`。
+- **反向**：全部仍用已有 PORTABLE 算子，不新增 IR 节点。`_repeat_kv_like`
+  用 `reshape/broadcast_to` 把 k/v 视图级重复到 q 头数（只在头数不同且都是
+  静态整数时进入，cross attention 不会误触发）；`_reduce_kv_group` 在组维上
+  `reduce_sum` 归约 dk/dv，两个函数互为伴随。causal 由
+  `_attention_causal_gate` 造一张常量 bool 掩码再用 `where` 置负——不用加性
+  偏置，因为 `T < S` 的整行全禁需要"所有位置同值"才能与前向一致。反向按行
+  分块时传块起始行 `row_offset` 与全局 `total_s`，避免右下对齐被块边界切错；
+  序列维非静态时明确抛 `NoGradientError`。
+- **llama**：删掉 `(S,S)` mask 常量与 `_repeat_kv`，直接
+  `attention(q, k, v, causal=spec.causal)`；k/v 保持 `num_kv_heads`。
+
+**验证**：
+
+- `tests/test_attention.py` 新增 15 条（GQA 前向/交叉长度/反向/符号批；
+  causal 方阵/右下对齐/覆盖 mask/GQA+causal/反向/分块一致；内核源码中的
+  `kvh` 偏移与 causal 条件；以及头数整除、causal 必须 bool 两条构图期拒绝）。
+  全文件 `50 passed`。
+- `tests/test_lower_kernel.py` 的手写对照物 `ATTENTION_SRC` 同步了新增参数与
+  偏移（它不参与生产，只被逐 token 对照读取），`-k Attention` 4 passed。
+- `tests/test_hip_backend.py` 新增 `TestHipAttentionGqaCausal` 4 条：GQA、
+  causal、两者组合、f16 组合，与参考实现对齐（f32 1e-5，f16 5e-2）。
+  单跑 `-k Attention` 7 passed。
+- 全量 `3322 passed / 491 skipped / 504 subtests`，0 失败（新增 19 条，
+  其中 4 条设备用例在全量批次里因既有的 HIP 探测问题被跳过，单跑通过）。
+
+**收益**：以 S=2048、32 层、H=32 / KV=8、D=128 的 f32 训练图估算，图里少掉
+512 MiB 的 mask 常量，以及每层约 50 MiB 的 kv 展开值（峰值实际减少量取决于
+内存计划的复用）；设备端不再要求主机侧复制 kv，MQA（`KV=1`）同样可用。
+
+**明确没做**：不按 causal 跳过上三角块——前向仍逐块算完再用 -1e9 禁止，
+跳过块需要分块内核知道全局行列位置，收益留到有实测需求时再谈；CUDA 侧
+`cuda/codegen.py` 的 `ATTENTION_SRC` 只做同步，不在生产路径。

@@ -826,6 +826,62 @@ class TestHipAttentionFloat16(unittest.TestCase):
 
 
 @unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
+class TestHipAttentionGqaCausal(unittest.TestCase):
+    """GQA 按 ``bh / group`` 取 kv 头；causal 在内核里直接置 -1e9。
+
+    这两条路径都不经过 host 侧的 k/v 复制或 ``(BH,S,T)`` 掩码：前者把 kv 头
+    保持在 ``num_kv_heads``，后者只多传一个标量。单独与组合都要对得上参考。
+    """
+
+    S = 32
+    D = 8
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(23)
+        cls.q = rng.standard_normal((2, 4, cls.S, cls.D)).astype(np.float32)
+        cls.k = rng.standard_normal((2, 2, cls.S, cls.D)).astype(np.float32)
+        cls.v = rng.standard_normal((2, 2, cls.S, cls.D)).astype(np.float32)
+
+    def _graph(self, heads, causal, dtype=f32):
+        g = Graph("attn_gqa_causal")
+        q = g.input("q", dtype[(2, heads, self.S, self.D)])
+        k = g.input("k", dtype[(2, 2, self.S, self.D)])
+        v = g.input("v", dtype[(2, 2, self.S, self.D)])
+        g.output(g.attention(q, k, v, scale=0.125, causal=causal), "y")
+        return g
+
+    def _check(self, heads, causal):
+        g = self._graph(heads, causal)
+        q = self.q if heads == 4 else self.q[:, :2]
+        feed = {"q": q, "k": self.k, "v": self.v}
+        want = ReferenceBackend().execute(g, feed)["y"]
+        got = HipBackend().execute(g, feed)["y"]
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+    def test_gqa(self):
+        self._check(4, False)
+
+    def test_causal(self):
+        self._check(2, True)
+
+    def test_gqa_causal(self):
+        self._check(4, True)
+
+    def test_float16_gqa_causal(self):
+        g = self._graph(4, True, f16)
+        feed = {
+            "q": self.q.astype(np.float16),
+            "k": self.k.astype(np.float16),
+            "v": self.v.astype(np.float16),
+        }
+        want = ReferenceBackend().execute(g, feed)["y"]
+        got = HipBackend().execute(g, feed)["y"]
+        self.assertEqual(got.dtype, np.float16)
+        np.testing.assert_allclose(got, want, rtol=5e-2, atol=5e-2)
+
+
+@unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
 class TestTieredAllocator(unittest.TestCase):
     """执行期分层分配器：小对象进池、大对象直调、统计可读。
 

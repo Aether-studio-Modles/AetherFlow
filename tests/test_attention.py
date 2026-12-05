@@ -47,11 +47,23 @@ def _run(graph, feed):
     return BACKEND.execute(graph, feed)
 
 
-def _numpy_attention(q, k, v, scale=1.0, mask=None):
+def _numpy_attention(q, k, v, scale=1.0, mask=None, causal=False):
     """独立写的语义定义：逐行实现，不借用被测代码的任何中间量。"""
+    if q.shape[:-2] != k.shape[:-2]:
+        # GQA：kv 头按组重复到 q 的头数，再走统一计算。
+        group = q.shape[-3] // k.shape[-3]
+        k = np.repeat(k, group, axis=-3)
+        v = np.repeat(v, group, axis=-3)
     scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
     if mask is not None:
         scores = scores + mask
+    if causal:
+        s_len, t_len = scores.shape[-2], scores.shape[-1]
+        # 右下对齐，与 ir/ops.py 的参考实现同一条定义。
+        blocked = np.arange(t_len)[None, :] > (
+            np.arange(s_len)[:, None] + (t_len - s_len)
+        )
+        scores = np.where(blocked, np.finfo(scores.dtype).min / 4.0, scores)
     m = np.max(scores, axis=-1, keepdims=True)
     e = np.exp(scores - m)
     p = e / np.sum(e, axis=-1, keepdims=True)
@@ -359,6 +371,19 @@ class TestAttentionValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             g.attention(q, k)
 
+    def test_head_count_must_be_multiple_of_kv(self):
+        """GQA 只允许整数倍：3 个 q 头配 2 个 kv 头必须拒绝。"""
+        g, q, k, v = self._inputs(
+            q_shape=(2, 3, 3, 2), k_shape=(2, 2, 3, 2), v_shape=(2, 2, 3, 2)
+        )
+        with self.assertRaises(ValueError):
+            g.attention(q, k, v)
+
+    def test_causal_must_be_bool(self):
+        g, q, k, v = self._inputs()
+        with self.assertRaises(TypeError):
+            g.attention(q, k, v, causal=1)
+
 
 # --------------------------------------------------------------------------
 # 构件层：融合必须与手工拼的图逐位一致
@@ -586,6 +611,177 @@ class TestAttentionChunkedBackward(unittest.TestCase):
             bwd = backward(g, wrt=[q, k, v])
         self.assertEqual(verify(bwd), [])
         self.assertNotIn("concat", [n.op for n in bwd.nodes])
+
+
+# --------------------------------------------------------------------------
+# GQA 与原生 causal
+# --------------------------------------------------------------------------
+
+
+class TestAttentionGqa(unittest.TestCase):
+    """q 的头数是 k/v 的整数倍：语义等价于先把 kv 按组重复到 q 的头数。"""
+
+    def _build(self, q_shape, k_shape, v_shape, **attrs):
+        g = Graph("gqa")
+        q = g.input("q", f64[q_shape])
+        k = g.input("k", f64[k_shape])
+        v = g.input("v", f64[v_shape])
+        g.output(g.attention(q, k, v, scale=0.5, **attrs), "y")
+        return g
+
+    @staticmethod
+    def _feed(shapes, seed=7):
+        rng = np.random.default_rng(seed)
+        return {
+            name: rng.standard_normal(shape) for name, shape in zip("qkv", shapes)
+        }
+
+    def test_forward_matches_repeat(self):
+        shapes = (2, 4, 3, 2), (2, 2, 3, 2), (2, 2, 3, 2)
+        feed = self._feed(shapes)
+        want = _numpy_attention(feed["q"], feed["k"], feed["v"], scale=0.5)
+        np.testing.assert_allclose(
+            _run(self._build(*shapes), feed)["y"], want, rtol=1e-12
+        )
+
+    def test_cross_length_forward(self):
+        """S ≠ T 且 E ≠ D：分组重复不能把长度或特征维搞混。"""
+        shapes = (1, 4, 2, 3), (1, 2, 5, 3), (1, 2, 5, 2)
+        feed = self._feed(shapes, seed=9)
+        want = _numpy_attention(feed["q"], feed["k"], feed["v"], scale=0.5)
+        np.testing.assert_allclose(
+            _run(self._build(*shapes), feed)["y"], want, rtol=1e-12
+        )
+
+    def test_backward_matches_numeric(self):
+        shapes = (1, 4, 3, 2), (1, 2, 3, 2), (1, 2, 3, 2)
+        g = self._build(*shapes)
+        feed = self._feed(shapes)
+        grads = _analytic_grad(g, feed, ["q", "k", "v"])
+        for name, got in zip(("q", "k", "v"), grads):
+            self.assertEqual(got.shape, feed[name].shape)
+            np.testing.assert_allclose(got, _numeric_grad(g, feed, name), atol=1e-7)
+
+    def test_symbolic_batch_builds(self):
+        g = Graph("gqa_sym")
+        q = g.input("q", f32["B", 4, 3, 2])
+        k = g.input("k", f32["B", 2, 3, 2])
+        v = g.input("v", f32["B", 2, 3, 2])
+        g.output(g.attention(q, k, v, scale=0.5), "y")
+        self.assertEqual(verify(g), [])
+        bwd = backward(g, wrt=[q, k, v])
+        self.assertEqual(verify(bwd), [])
+
+
+class TestAttentionCausal(unittest.TestCase):
+    """``causal=True``：右下对齐，且与加性 mask 的语义等价。"""
+
+    def _build(self, shapes, mask_shape=None):
+        if isinstance(shapes[0], int):
+            shapes = (shapes,) * 3
+        q_shape, k_shape, v_shape = shapes
+        g = Graph("causal")
+        q = g.input("q", f64[q_shape])
+        k = g.input("k", f64[k_shape])
+        v = g.input("v", f64[v_shape])
+        args = [q, k, v]
+        if mask_shape is not None:
+            args.append(g.input("mask", f64[mask_shape]))
+        g.output(g.attention(*args, scale=0.5, causal=True), "y")
+        return g
+
+    @staticmethod
+    def _feed(shapes, seed=3, mask_shape=None):
+        rng = np.random.default_rng(seed)
+        if isinstance(shapes[0], int):
+            shapes = (shapes,) * 3
+        feed = {
+            name: rng.standard_normal(shape) for name, shape in zip("qkv", shapes)
+        }
+        if mask_shape is not None:
+            feed["mask"] = np.zeros(mask_shape)
+        return feed
+
+    def test_square_matches_causal_mask(self):
+        """S=T：原生 causal 与叠加 causal_mask_bias 的加性 mask 一致。"""
+        shapes = (1, 2, 4, 2)
+        feed = self._feed(shapes)
+        mask = causal_mask_bias(4)
+        want = _numpy_attention(*[feed[n] for n in "qkv"], scale=0.5, mask=mask)
+        np.testing.assert_allclose(
+            _run(self._build(shapes), feed)["y"], want, rtol=1e-12, atol=1e-12
+        )
+
+    def test_cross_length_is_bottom_right_aligned(self):
+        """S=2, T=4：第 s 行只能看到 0..s+2。"""
+        shapes = (1, 1, 2, 2), (1, 1, 4, 2), (1, 1, 4, 2)
+        feed = self._feed(shapes, seed=11)
+        want = _numpy_attention(*[feed[n] for n in "qkv"], scale=0.5, causal=True)
+        np.testing.assert_allclose(
+            _run(self._build(shapes), feed)["y"], want, rtol=1e-12
+        )
+
+    def test_causal_overrides_mask(self):
+        """因果禁止位即使 mask 给 0 也必须被禁掉。"""
+        shapes = (1, 1, 3, 2)
+        feed = self._feed(shapes, seed=13, mask_shape=(1, 1, 3, 3))
+        want = _numpy_attention(*[feed[n] for n in "qkv"], scale=0.5, causal=True)
+        g = self._build(shapes, mask_shape=(1, 1, 3, 3))
+        np.testing.assert_allclose(_run(g, feed)["y"], want, rtol=1e-12, atol=1e-12)
+
+    def test_gqa_causal_forward(self):
+        shapes = (1, 4, 3, 2), (1, 2, 4, 2), (1, 2, 4, 2)
+        feed = self._feed(shapes, seed=15)
+        want = _numpy_attention(*[feed[n] for n in "qkv"], scale=0.5, causal=True)
+        np.testing.assert_allclose(
+            _run(self._build(shapes), feed)["y"], want, rtol=1e-12
+        )
+
+    def test_backward_matches_numeric(self):
+        shapes = (1, 2, 3, 2)
+        g = self._build(shapes)
+        feed = self._feed(shapes, seed=17)
+        grads = _analytic_grad(g, feed, ["q", "k", "v"])
+        for name, got in zip(("q", "k", "v"), grads):
+            np.testing.assert_allclose(got, _numeric_grad(g, feed, name), atol=1e-7)
+
+    def test_chunked_backward_matches_whole(self):
+        shapes = (1, 2, 5, 2)
+        g = self._build(shapes)
+        feed = self._feed(shapes, seed=19)
+        whole = _analytic_grad(g, feed, ["q", "k", "v"])
+        with _chunk_rows(2):
+            chunked = _analytic_grad(g, feed, ["q", "k", "v"])
+        for a, b in zip(whole, chunked):
+            np.testing.assert_allclose(b, a, rtol=1e-12, atol=1e-12)
+
+    def test_gqa_causal_backward_matches_numeric(self):
+        shapes = (1, 4, 3, 2), (1, 2, 3, 2), (1, 2, 3, 2)
+        g = self._build(shapes)
+        feed = self._feed(shapes, seed=21)
+        grads = _analytic_grad(g, feed, ["q", "k", "v"])
+        for name, got in zip(("q", "k", "v"), grads):
+            self.assertEqual(got.shape, feed[name].shape)
+            np.testing.assert_allclose(got, _numeric_grad(g, feed, name), atol=1e-7)
+
+
+class TestAttentionKernel(unittest.TestCase):
+    """内核源码里的寻址：GQA 用 bh/group，因果按右下对齐置 -1e9。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from aetherflow.backends.cuda import codegen
+        from aetherflow.lower.kernels.attention import attention_fwd
+
+        cls.src = codegen.render(attention_fwd(), np.float32)
+
+    def test_kv_offsets_use_group(self):
+        self.assertIn("kvh = bh / group", self.src)
+        self.assertIn("k + (kvh * T + t) * D", self.src)
+        self.assertIn("v + kvh * T * E", self.src)
+
+    def test_causal_gate(self):
+        self.assertIn("causal && t > s + T - S", self.src)
 
     def test_chunked_peak_memory_is_lower(self):
         """真实规模（S=T=512, D=64）：分块把二次缓冲的峰值压下去。

@@ -20,6 +20,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+import numpy as np
+
 from .ops import OPS, NoGradientError
 from .types import DType
 
@@ -1175,17 +1177,100 @@ def _slice_rows(b, value, start: int, stop: int):
     return b.add_node("slice", [value], {"dim": -2, "start": start, "stop": stop})
 
 
-def _attention_block(b, q, k, v, g, mask, scale, p, seed, dtype, kt, vt):
+def _repeat_kv_like(b, x, q):
+    """GQA：把 ``(..., KV, T, D)`` 的 k/v 按组重复成 q 的头数。
+
+    用 ``reshape`` + ``broadcast_to`` 表达，和参考实现的 ``np.repeat`` 完全
+    等价：先在头后面插一个长度为 1 的组维，再广播到 ``group``，最后合成
+    ``(..., KV*group, T, D)``。反向时对应的归约见 :func:`_reduce_kv_group`。
+    """
+    xs, qs = tuple(x.type.shape), tuple(q.type.shape)
+    if xs[-3] == qs[-3]:
+        # 头数相同（含普通 MHA / cross attention 的 S≠T）：不需要重复。
+        return x
+    kv, h = xs[-3], qs[-3]
+    if not isinstance(kv, int) or not isinstance(h, int) or kv <= 0 or h % kv:
+        raise NoGradientError(
+            f"attention 的 GQA 反向需要静态头数，得到 {xs} 与 {qs}；"
+            "请把 head 维写成具体数字"
+        )
+    group = h // kv
+    base = list(xs[:-3])
+    x = b.add_node("reshape", [x], {"shape": base + [kv, 1] + list(xs[-2:])})
+    x = b.add_node(
+        "broadcast_to", [x], {"shape": base + [kv, group] + list(xs[-2:])}
+    )
+    return b.add_node("reshape", [x], {"shape": list(qs)})
+
+
+def _reduce_kv_group(b, grad, kv_shape):
+    """把 ``(..., H, T, D)`` 的 dk/dv 按组归约回 ``(..., KV, T, D)``。
+
+    与 :func:`_repeat_kv_like` 互为伴随：组内每个 q head 都对同一个 kv head
+    有贡献，梯度沿组维求和。
+    """
+    gs, ks = tuple(grad.type.shape), tuple(kv_shape)
+    if gs[-3] == ks[-3]:
+        return grad
+    h, kv = gs[-3], ks[-3]
+    if not isinstance(h, int) or not isinstance(kv, int) or kv <= 0 or h % kv:
+        raise NoGradientError(
+            f"attention 的 GQA 反向需要静态头数，得到 {gs} 与 {ks}；"
+            "请把 head 维写成具体数字"
+        )
+    group = h // kv
+    shaped = b.add_node(
+        "reshape", [grad], {"shape": list(gs[:-3]) + [kv, group] + list(gs[-2:])}
+    )
+    return b.add_node("reduce_sum", [shaped], {"axis": -3, "keepdims": False})
+
+
+def _attention_causal_gate(b, scores, dtype, rows: int, row_offset: int, total_s: int, t_len: int):
+    """把被因果掩掉的分数置成有限大负数，返回新的 scores。
+
+    用 ``where`` 而不是加性偏置：``T < S`` 时前 ``S-T`` 行整行被禁，加性偏置
+    会保留原分数、让 softmax 变成非均匀分布；置成同一个大负数才和参考实现
+    与前向内核的语义一致。负数取该 dtype 的最小有限值：f16 表示不了 -1e9。
+    """
+    s_idx = np.arange(row_offset, row_offset + rows)
+    blocked = np.arange(t_len)[None, :] > (s_idx[:, None] + (t_len - total_s))
+    cond = b.constant(
+        False, dtype=DType.BOOL, shape=(rows, t_len), data=blocked.tolist()
+    )
+    neg = b.constant(np.finfo(dtype.np_dtype).min / 4.0, dtype=dtype)
+    return b.add_node("where", [cond, neg, scores])
+
+
+def _attention_block(
+    b, q, k, v, g, mask, scale, p, seed, dtype, kt, vt,
+    causal=False, row_offset=0, total_s=0,
+):
     """一个 query 行块上的反向重算。
 
     返回 ``(dq, dk, dv, dmask)``；``dmask`` 在 mask 不需要梯度时为 None。
     ``kt`` / ``vt`` 是 k、v 的转置，由调用方建一次共用——切块后若每块都
-    再转置一次，同一份转置会被算 N 遍。
+    再转置一次，同一份转置会被算 N 遍。``row_offset`` / ``total_s`` 只在
+    ``causal`` 时用到：前者是这一块在整个序列里的起始行，后者是全局 S。
     """
     scores = b.add_node("matmul", [q, kt])
     scores = b.add_node("mul", [scores, _const(b, scale, dtype)])
     if mask is not None:
         scores = b.add_node("add", [scores, mask])
+    if causal:
+        if not isinstance(q.type.shape[-2], int) or not isinstance(k.type.shape[-2], int):
+            raise NoGradientError(
+                "attention 的 causal 反向需要静态序列长度；"
+                f"得到 q={q.type.shape}、k={k.type.shape}"
+            )
+        scores = _attention_causal_gate(
+            b,
+            scores,
+            dtype,
+            int(q.type.shape[-2]),
+            row_offset,
+            total_s,
+            int(k.type.shape[-2]),
+        )
     probs = b.add_node("softmax", [scores], {"axis": -1})
 
     applied, keep = probs, None
@@ -1256,9 +1341,15 @@ def _attention(ctx):
     mask = ctx.input(3) if len(ctx.node.inputs) > 3 else None
     p = float(ctx.attrs.get("dropout", 0.0))
     seed = int(ctx.attrs.get("seed", 0))
+    causal = bool(ctx.attrs.get("causal", False))
 
-    kt = _transpose_last_two(b, k)
-    vt = _transpose_last_two(b, v)
+    # GQA：块内的 matmul 需要 k/v 与 q 头数一致，这里先做视图级重复；
+    # dk/dv 在最后按组归约回原来的 kv 头数（重复的伴随）。
+    k_rep = _repeat_kv_like(b, k, q)
+    v_rep = _repeat_kv_like(b, v, q)
+    kt = _transpose_last_two(b, k_rep)
+    vt = _transpose_last_two(b, v_rep)
+    total_s = int(q.type.shape[-2]) if isinstance(q.type.shape[-2], int) else -1
 
     size = _attention_chunk_rows(q)
     if p > 0.0:
@@ -1279,7 +1370,8 @@ def _attention(ctx):
 
     if size is None:
         dq, dk, dv, dmask = _attention_block(
-            b, q, k, v, g, mask, scale, p, seed, dtype, kt, vt
+            b, q, k_rep, v_rep, g, mask, scale, p, seed, dtype, kt, vt,
+            causal=causal, row_offset=0, total_s=total_s,
         )
     else:
         dq_parts, dmask_parts = [], []
@@ -1292,8 +1384,8 @@ def _attention(ctx):
             dq_c, dk_c, dv_c, dm_c = _attention_block(
                 b,
                 _slice_rows(b, q, start, stop),
-                k,
-                v,
+                k_rep,
+                v_rep,
                 _slice_rows(b, g, start, stop),
                 m_c,
                 scale,
@@ -1302,6 +1394,9 @@ def _attention(ctx):
                 dtype,
                 kt,
                 vt,
+                causal=causal,
+                row_offset=start,
+                total_s=total_s,
             )
             dq_parts.append(dq_c)
             dk = dk_c if dk is None else b.add_node("add", [dk, dk_c])
@@ -1324,9 +1419,13 @@ def _attention(ctx):
             for part in dmask_parts[1:]:
                 dmask = b.add_node("add", [dmask, part])
 
-    # q / k / v 的批维在 attention 里不允许广播（见 _infer_attention），
-    # 三个梯度的形状因此天然等于输入形状，不需要再归约。
-    grads = [dq, dk, dv]
+    # 头以外的批维在 attention 里不允许广播（见 _infer_attention），只有 GQA
+    # 的 kv 头数可能比 q 少，梯度在组维上求和归约回去。
+    grads = [
+        dq,
+        _reduce_kv_group(b, dk, k.type.shape),
+        _reduce_kv_group(b, dv, v.type.shape),
+    ]
     if mask is not None:
         grads.append(dmask)
     return tuple(grads)

@@ -82,6 +82,8 @@ def attention_fwd() -> Kernel:
             Scalar("unsigned long long", "seed"),
             Scalar("int", "has_mask"),
             Scalar("int", "mask_shared"),
+            Scalar("long long", "group"),
+            Scalar("int", "causal"),
         ),
         body=(
             Shared("float", "smem", extern=True),
@@ -94,6 +96,8 @@ def attention_fwd() -> Kernel:
             ),
             Let("const long long", "bh", Axis("bid", "y")),
             Let("const long long", "s", Axis("bid", "x")),
+            # GQA：q 的第 bh 个 (batch, head) 复用第 bh/group 个 kv head。
+            Let("const long long", "kvh", Bin("/", Var("bh"), Var("group"))),
             For(
                 "e",
                 Axis("tid"),
@@ -106,7 +110,7 @@ def attention_fwd() -> Kernel:
             Ptr(
                 "vbase",
                 "v",
-                Bin("*", Bin("*", Var("bh"), Var("T")), Var("E")),
+                Bin("*", Bin("*", Var("kvh"), Var("T")), Var("E")),
             ),
             Let(
                 "const %T%*",
@@ -151,7 +155,7 @@ def attention_fwd() -> Kernel:
                                         Paren(
                                             Bin(
                                                 "+",
-                                                Bin("*", Var("bh"), Var("T")),
+                                                Bin("*", Var("kvh"), Var("T")),
                                                 Var("t"),
                                             )
                                         ),
@@ -192,6 +196,25 @@ def attention_fwd() -> Kernel:
                                         Load("mrow", Var("t")),
                                     ),
                                 ),
+                            ),
+                            # causal 在 mask 之后覆盖：右下对齐，s 只能看到
+                            # 0..s+(T-S)。禁止位用 -1e9 而不是 -inf：整行全禁
+                            # （T<S 的前 S-T 行）时 softmax 退化为均匀分布。
+                            If(
+                                Bin(
+                                    "&&",
+                                    Var("causal"),
+                                    Bin(
+                                        ">",
+                                        Var("t"),
+                                        Bin(
+                                            "+",
+                                            Var("s"),
+                                            Bin("-", Var("T"), Var("S")),
+                                        ),
+                                    ),
+                                ),
+                                (Assign(Var("sc"), Num("-1e9f")),),
                             ),
                         ),
                     ),

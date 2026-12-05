@@ -158,6 +158,21 @@ class _AttentionMixin:
         e = int(v.shape[-1])
         batch = tuple(int(x) for x in q.shape[:-2])
         bh = int(np.prod(batch)) if batch else 1
+        kv_batch = tuple(int(x) for x in k.shape[:-2])
+        if len(kv_batch) != len(batch) or kv_batch[:-1] != batch[:-1]:
+            raise BackendCapabilityError(
+                f"attention 的 k/v 批维除头维外必须与 q 一致，得到 "
+                f"{tuple(q.shape)} 与 {tuple(k.shape)}（节点 %{node.output.name}）"
+            )
+        heads = batch[-1] if batch else 1
+        kv_heads = kv_batch[-1] if kv_batch else 1
+        if kv_heads <= 0 or heads % kv_heads:
+            raise BackendCapabilityError(
+                f"attention 的 q 头数 {heads} 必须是 k/v 头数 {kv_heads} 的整数倍"
+                f"（节点 %{node.output.name}）"
+            )
+        group = heads // kv_heads
+        kv_bh = bh // group
         out = cp.empty(batch + (s_len, e), dtype=q.dtype)
         if out.size == 0:
             return out
@@ -174,8 +189,8 @@ class _AttentionMixin:
                 f"{q.dtype}（节点 %{node.output.name}）"
             )
         q3 = cp.ascontiguousarray(q).reshape(bh, s_len, d)
-        k3 = cp.ascontiguousarray(k).reshape(bh, t_len, d)
-        v3 = cp.ascontiguousarray(v).reshape(bh, t_len, e)
+        k3 = cp.ascontiguousarray(k).reshape(kv_bh, t_len, d)
+        v3 = cp.ascontiguousarray(v).reshape(kv_bh, t_len, e)
         if len(args) > 3:
             raw_mask = args[3]
             # 与参考实现一致：先去掉长度 1 的多余前导维（如 (1,1,S,T)）。
@@ -219,6 +234,7 @@ class _AttentionMixin:
         # 缩放因子在主机侧算好：内核里每个元素都要用它，没必要每线程重算。
         drop_scale = np.float32(1.0 / (1.0 - p_drop)) if p_drop > 0.0 else np.float32(1.0)
         seed = np.uint64(int(attrs.get("seed", 0)) & 0xFFFFFFFFFFFFFFFF)
+        causal = np.int32(1 if attrs.get("causal", False) else 0)
 
         block = attention_block(t_len)
         smem = 2 * block * 4 + e * 4
@@ -251,6 +267,8 @@ class _AttentionMixin:
                 seed,
                 np.int32(has_mask),
                 np.int32(mask_shared),
+                np.int64(group),
+                causal,
             ),
             shared_mem=smem,
         )

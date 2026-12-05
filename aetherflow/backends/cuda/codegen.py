@@ -651,7 +651,9 @@ extern "C" __global__ void attention_fwd(const %T%* __restrict__ q,
                                          float p_drop, float drop_scale,
                                          unsigned long long seed,
                                          int has_mask,
-                                         int mask_shared) {
+                                         int mask_shared,
+                                         long long group,
+                                         int causal) {
     // Dynamic shared memory: [w | reduce scratch | accumulator].
     extern __shared__ float smem[];
     float* s_w = smem;
@@ -660,12 +662,14 @@ extern "C" __global__ void attention_fwd(const %T%* __restrict__ q,
 
     const long long bh = blockIdx.y;
     const long long s = blockIdx.x;
+    // GQA: query head bh reuses kv head bh / group.
+    const long long kvh = bh / group;
 
     for (long long e = threadIdx.x; e < E; e += blockDim.x) { s_acc[e] = 0.f; }
     __syncthreads();
 
     const %T%* qs = q + (bh * S + s) * D;
-    const %T%* vbase = v + bh * T * E;
+    const %T%* vbase = v + kvh * T * E;
     const %T%* mrow =
         has_mask ? (mask + ((mask_shared ? 0 : bh) * S + s) * T) : nullptr;
 
@@ -677,11 +681,15 @@ extern "C" __global__ void attention_fwd(const %T%* __restrict__ q,
         const long long t = t0 + threadIdx.x;
         float sc = -3.4e38f;
         if (t < T) {
-            const %T%* kt = k + (bh * T + t) * D;
+            const %T%* kt = k + (kvh * T + t) * D;
             float dot = 0.f;
             for (long long d = 0; d < D; ++d) { dot += %LD%(qs[d]) * %LD%(kt[d]); }
             sc = dot * scale;
             if (has_mask) { sc += %LD%(mrow[t]); }
+            // Causal overrides the mask, bottom-right aligned: position s only
+            // sees 0..s+(T-S). A finite -1e9 keeps a fully blocked row
+            // (T < S) from turning into NaN.
+            if (causal && t > s + T - S) { sc = -1e9f; }
         }
 
         const float blk_max = block_reduce_max(sc, s_red);

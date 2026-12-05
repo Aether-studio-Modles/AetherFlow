@@ -21,21 +21,21 @@ IR 图，而不是靠新增算子。当前覆盖的结构（Qwen2.5-0.5B 与 Lla
   ``emb = cat(freqs, freqs)``。配 ``rope_scaling`` 时只换 ``inv_freq`` 这张表
   （``linear`` / ``dynamic`` / ``yarn`` / ``llama3``），图结构与后端不变；
   ``longrope`` 需要逐维的短/长因子表，显式拒绝。
-- attention：``softmax(q·k^T * scale + mask) · v``，``scale`` 默认 ``head_dim**-0.5``；
-  mask 是加性偏置（见 ``causal_mask_bias``）。
+- attention：``softmax(q·k^T * scale) · v``，``scale`` 默认 ``head_dim**-0.5``；
+  因果由算子属性 ``causal=True`` 承担（右下对齐），不再物化 ``(S, S)`` 的加性
+  mask；GQA 也由算子原生支持，``k``/``v`` 只保留 ``num_kv_heads``。
 - SwiGLU：``down(silu(gate(x)) * up(x))``。
 - Qwen2 的 q/k/v 投影带 bias，Llama 不带 → ``qkv_bias``。
 
 ### 两个刻意的取舍
 
-1. **``seq`` 必须静态**。RoPE 的频率表与因果掩码的内容都随序列长度变化，IR 里
-   没有 ``arange`` 这类"按长度生成"的算子（前端会把 ``arange`` 折成常量），
-   符号化的 ``seq`` 无法表达这两张表。代价是每换一个长度要重建图；收益是
-   decode 之外的全部训练/预填场景都能一张图跑完。
-2. **GQA 用 ``reshape + broadcast_to + reshape`` 扩头**，不引入 repeat 算子。
-   语义上等价于 HF 的 ``repeat_kv``：``(B, KV, 1, S, D) → (B, KV, G, S, D)``
-   再摊平。它比先物化一份 ``(B, H, S, D)`` 的副本更诚实——"复制"这件事发生在
-   广播里，后端可以自由决定要不要真的复制。
+1. **``seq`` 必须静态**。RoPE 的频率表随序列长度变化，IR 里没有 ``arange``
+   这类"按长度生成"的算子（前端会把 ``arange`` 折成常量），符号化的 ``seq``
+   无法表达这张表。代价是每换一个长度要重建图；收益是 decode 之外的全部
+   训练/预填场景都能一张图跑完。
+2. **GQA 交给 attention 原生完成**，不物化 ``(B, H, S, D)`` 的 kv 副本。
+   语义上等价于 HF 的 ``repeat_kv``，但"复制"由后端决定：内核按
+   ``kvh = bh / group`` 直接寻址，重复的头共享同一份内存。
 
 ### 参数布局
 
@@ -61,7 +61,6 @@ import numpy as np
 
 from ..ir.graph import Graph, Value
 from ..ir.types import Dim, f32, i32
-from .transformer import causal_mask_bias
 
 if TYPE_CHECKING:  # 只为类型注解：weights 会反过来导入本包的运行期模块
     from ..train.params import ParameterStore
@@ -245,8 +244,8 @@ class LlamaSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.seq, int):
             raise ValueError(
-                f"seq 必须是静态整数，得到 {self.seq!r}：RoPE 频率表与因果掩码"
-                "的内容随长度变化，IR 里没有按符号长度生成它们的算子"
+                f"seq 必须是静态整数，得到 {self.seq!r}：RoPE 频率表的内容"
+                "随长度变化，IR 里没有按符号长度生成它的算子"
             )
         if self.seq <= 0:
             raise ValueError(f"seq 必须为正，得到 {self.seq}")
@@ -665,14 +664,7 @@ def build_llama(
     x = g.embedding(params["model.embed_tokens.weight"], tokens)
 
     cos, sin = _rope_tables(g, spec)
-    mask = (
-        g.constant(
-            data=causal_mask_bias(spec.seq),
-            shape=(1, 1, spec.seq, spec.seq),
-        )
-        if spec.causal
-        else None
-    )
+    mask = None  # 因果由 attention 的 causal 属性承担，见 _block
 
     for i in range(spec.num_layers):
         x = _block(g, x, params, spec, i, cos, sin, mask, lora)
@@ -780,22 +772,6 @@ def _rope(g: Graph, x: Value, cos: Value, sin: Value, spec: LlamaSpec) -> Value:
     return g.rope(x, cos, sin)
 
 
-def _repeat_kv(g: Graph, x: Value, spec: LlamaSpec) -> Value:
-    """把 KV 头广播到 query 头数；``group_size == 1`` 时原样返回。"""
-    group = spec.group_size
-    if group == 1:
-        return x
-    expanded = g.reshape(
-        x, shape=(spec.batch, spec.num_kv_heads, 1, spec.seq, spec.head_dim)
-    )
-    expanded = g.broadcast_to(
-        expanded, shape=(spec.batch, spec.num_kv_heads, group, spec.seq, spec.head_dim)
-    )
-    return g.reshape(
-        expanded, shape=(spec.batch, spec.num_heads, spec.seq, spec.head_dim)
-    )
-
-
 def _linear(
     g: Graph,
     x: Value,
@@ -851,11 +827,11 @@ def _block(
 
     q = _rope(g, q, cos, sin, spec)
     k = _rope(g, k, cos, sin, spec)
-    k = _repeat_kv(g, k, spec)
-    v = _repeat_kv(g, v, spec)
 
+    # GQA 与因果都交给 attention 原生完成：k/v 保持 num_kv_heads 不物化成
+    # num_heads 份，上三角也不再靠 (S,S) 的加性 mask 占一份常量内存。
     args = [q, k, v] if mask is None else [q, k, v, mask]
-    ctx = g.attention(*args, scale=spec.attn_scale)
+    ctx = g.attention(*args, scale=spec.attn_scale, causal=spec.causal)
     merged = g.reshape(
         g.transpose(ctx, perm=(0, 2, 1, 3)), shape=(batch, seq, q_dim)
     )
