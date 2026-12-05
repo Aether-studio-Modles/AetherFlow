@@ -319,6 +319,7 @@ class Graph:
           复合后恰好是恒等置换；
         - ``slice(x, 整条轴)``（``start=0`` 且 ``stop`` 取到该维长度）；
         - ``broadcast_to(x, x.shape)`` 与只有一个输入的 ``concat([x], axis)``；
+        - ``reshape(reshape(x, s), x.shape)`` 成对回到原形状（见下）；
         - 与标量常量组成的单位元算术：``x * 1`` / ``x / 1`` / ``x - 0``，
           乘法左右两侧都认（见 ``_cancel_unit``）。
 
@@ -330,9 +331,11 @@ class Graph:
         "有消费者"而无法被执行计划剪掉。构图期消掉它们之后，真正省下的是那条
         已经没人读的生产链。
 
-        ``reshape`` 不在其中：即使目标形状与源相同，它也是布局传播认定的
-        区域边界（见 ``passes/layout.py``）；保留它才能让两侧的卷积各自翻成
-        NHWC，而不是被一个"看不见的"视图节点连成一整段。
+        **单层** ``reshape`` 不在其中：即使目标形状与源相同，它也是布局传播
+        认定的区域边界（见 ``passes/layout.py``）；保留它才能让两侧的卷积各自
+        翻成 NHWC，而不是被一个"看不见的"视图节点连成一整段。但"重塑再塑回
+        原形状"这一对是另一回事：外层输出与最初输入的元素扁平序、形状都相同，
+        外层可以直接返回输入；内层若无其它消费者，由执行计划剪掉（5.20）。
         """
         if op_name == "concat":
             # 只拼一个输入，输出就是那个输入本身（拼接维求和后不变）。
@@ -372,6 +375,14 @@ class Graph:
             composed = tuple(inner[p] for p in perm)
             if composed != tuple(range(len(composed))):
                 return None
+            base = producer.inputs[0]
+            return base if out_type == base.type else None
+
+        if op_name == "reshape":
+            producer = src.producer
+            if producer is None or producer.op.name != "reshape" or len(producer.inputs) != 1:
+                return None
+            # 重塑回最初输入的形状：扁平序与形状都与原输入一致。
             base = producer.inputs[0]
             return base if out_type == base.type else None
 

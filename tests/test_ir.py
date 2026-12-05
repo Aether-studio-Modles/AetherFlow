@@ -478,6 +478,41 @@ class TestShapeAlgebraCancellation(unittest.TestCase):
         self.assertIs(y, x)
         self.assertEqual(g.nodes, ())
 
+    def test_reshape_pair_back_to_source_shape_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.reshape(g.reshape(x, shape=(6, 2)), shape=(3, 4))
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        # 内层 reshape 仍在图里，但已没有消费者（执行计划会剪掉）。
+        self.assertEqual([n.op.name for n in g.nodes], ["reshape"])
+
+    def test_reshape_pair_to_a_different_shape_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        y = g.reshape(g.reshape(x, shape=(6, 2)), shape=(2, 6))
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["reshape", "reshape"])
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, xv.reshape(2, 6))
+
+    def test_reshape_after_compute_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        scaled = g.mul(g.reshape(x, shape=(6, 2)), g.constant(2.0))
+        y = g.reshape(scaled, shape=(3, 4))
+        g.output(y, "y")
+
+        self.assertEqual(
+            [n.op.name for n in g.nodes], ["reshape", "constant", "mul", "reshape"]
+        )
+        xv = np.arange(12, dtype=np.float32).reshape(3, 4)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, xv * 2.0)
+
     def test_multi_input_concat_is_kept(self):
         g = Graph()
         a = g.input("a", f32[2, 3])
