@@ -2236,6 +2236,314 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             "binary_cross_entropy",
         )
 
+    if target == "aten.binary_cross_entropy_with_logits.default":
+        _reject_unknown_kwargs(node, kwargs, {"weight", "pos_weight", "reduction"})
+        x, tgt = a(0), a(1)
+        weight = t(2, "weight")
+        pos_weight = t(3, "pos_weight")
+        dtype = x.type.dtype
+        one = _scalar(g, 1.0, dtype)
+        # (1-t)·x + log_w·softplus(-x)，softplus 用 log1p(exp(-|x|)) + relu(-x)
+        # 稳定展开；pos_weight 只改正类系数 log_w = 1 + (pos_weight-1)·t。
+        soft = g.add(g.log1p(g.exp(g.neg(g.abs(x)))), g.relu(g.neg(x)))
+        if pos_weight is None:
+            log_w = one
+        else:
+            log_w = g.add(one, g.mul(g.sub(pos_weight, one), tgt))
+        loss = g.add(g.mul(g.sub(one, tgt), x), g.mul(log_w, soft))
+        if weight is not None:
+            loss = g.mul(loss, weight)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 4, "reduction", 1),
+            node,
+            "binary_cross_entropy_with_logits",
+        )
+
+    if target == "aten.div.Tensor_mode":
+        _reject_unknown_kwargs(node, kwargs, {"rounding_mode"})
+        x, y = a(0), a(1)
+        mode = _aten_arg(args, kwargs, 2, "rounding_mode", None)
+        quotient = g.div(x, y)
+        if mode is None or mode == "none":
+            return quotient
+        if mode == "floor":
+            return g.floor(quotient)
+        if mode == "trunc":
+            # trunc 向零取整：正数 floor、负数 ceil；NaN 两边都原样透传。
+            zero = _scalar(g, 0.0, quotient.type.dtype)
+            return g.where(g.ge(quotient, zero), g.floor(quotient), g.ceil(quotient))
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 div rounding_mode={mode!r}；只支持 none/floor/trunc"
+        )
+
+    if target == "aten.prelu.default":
+        x, weight = a(0), a(1)
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 prelu 需要浮点输入，得到 {x.type.dtype.value}"
+            )
+        if weight.type.rank != 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 prelu 权重必须是 1 维，得到秩 {weight.type.rank}"
+            )
+        width = weight.type.shape[0]
+        if not isinstance(width, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 prelu 权重长度是符号维 {width!r}"
+            )
+        if width == 1:
+            scale = weight
+        elif x.type.rank >= 2 and x.type.shape[1] == width:
+            # 按通道：权重形状 (1, C, 1, ...) 与 x 的后置维广播。
+            scale = g.reshape(weight, shape=(1, width) + (1,) * (x.type.rank - 2))
+        else:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 prelu 权重长度 {width} 既不是 1，"
+                f"也不等于输入的通道维 {x.type.shape[1] if x.type.rank >= 2 else '无'}"
+            )
+        return g.where(
+            g.lt(x, _scalar(g, 0.0, x.type.dtype)), g.mul(x, scale), x
+        )
+
+    if target == "aten.rrelu.default":
+        _reject_unknown_kwargs(node, kwargs, {"lower", "upper", "training"})
+        x = a(0)
+        lower = float(_aten_arg(args, kwargs, 1, "lower", 0.125))
+        upper = float(_aten_arg(args, kwargs, 2, "upper", 1.0 / 3.0))
+        if bool(_aten_arg(args, kwargs, 3, "training", False)):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rrelu training=True 需要随机斜率；"
+                "IR 没有可重放的 RNG 语义，请先在建模侧固定为 eval 模式"
+            )
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 rrelu 需要浮点输入，得到 {x.type.dtype.value}"
+            )
+        slope = (lower + upper) / 2.0
+        return g.where(
+            g.lt(x, _scalar(g, 0.0, x.type.dtype)),
+            g.mul(x, _scalar(g, slope, x.type.dtype)),
+            x,
+        )
+
+    if target == "aten.hardshrink.default":
+        _reject_unknown_kwargs(node, kwargs, {"lambd"})
+        x = a(0)
+        lambd = float(_aten_arg(args, kwargs, 1, "lambd", 0.5))
+        dtype = x.type.dtype
+        return g.where(
+            g.gt(g.abs(x), _scalar(g, lambd, dtype)), x, _scalar(g, 0.0, dtype)
+        )
+
+    if target == "aten.softshrink.default":
+        _reject_unknown_kwargs(node, kwargs, {"lambd"})
+        x = a(0)
+        lambd = float(_aten_arg(args, kwargs, 1, "lambd", 0.5))
+        dtype = x.type.dtype
+        lam = _scalar(g, lambd, dtype)
+        zero = _scalar(g, 0.0, dtype)
+        return g.where(
+            g.gt(x, lam),
+            g.sub(x, lam),
+            g.where(g.lt(x, g.neg(lam)), g.add(x, lam), zero),
+        )
+
+    if target == "aten.special_xlog1py.default":
+        x, y = a(0), a(1)
+        zero = _scalar(g, 0.0, x.type.dtype)
+        # torch 定义 x=0 时恒为 0（即使 y=-1 让 log1p 出 -inf）。
+        return g.where(g.eq(x, zero), zero, g.mul(x, g.log1p(y)))
+
+    if target == "aten.hinge_embedding_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"reduction", "margin"})
+        x, tgt = a(0), a(1)
+        # schema 是 (self, target, margin, reduction)：margin 在位置 2。
+        margin = float(_aten_arg(args, kwargs, 2, "margin", 1.0))
+        dtype = x.type.dtype
+        # torch 定义：target == 1 时 loss = x；其余（含 -1）loss = relu(margin - x)。
+        loss = g.where(
+            g.eq(tgt, _scalar(g, 1.0, dtype)),
+            x,
+            g.relu(g.sub(_scalar(g, margin, dtype), x)),
+        )
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 3, "reduction", 1),
+            node,
+            "hinge_embedding_loss",
+        )
+
+    if target == "aten.cosine_embedding_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"margin", "reduction"})
+        x1, x2, tgt = a(0), a(1), a(2)
+        if x1.type.rank != 2 or x2.type.rank != 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cosine_embedding_loss 要求两个二维输入，"
+                f"得到秩 {x1.type.rank} 与 {x2.type.rank}"
+            )
+        if tuple(x1.type.shape) != tuple(x2.type.shape):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的两个输入形状不同："
+                f"{tuple(x1.type.shape)} 与 {tuple(x2.type.shape)}"
+            )
+        margin = float(_aten_arg(args, kwargs, 3, "margin", 0.0))
+        dtype = x1.type.dtype
+        dot = g.reduce_sum(g.mul(x1, x2), axis=(1,), keepdims=False)
+        n1 = g.sqrt(g.reduce_sum(g.mul(x1, x1), axis=(1,), keepdims=False))
+        n2 = g.sqrt(g.reduce_sum(g.mul(x2, x2), axis=(1,), keepdims=False))
+        # 与 torch 一致：分母各分量 clamp_min(1e-8)。
+        cos = g.div(dot, g.mul(_clamp(g, n1, 1e-8, None), _clamp(g, n2, 1e-8, None)))
+        positive = g.sub(_scalar(g, 1.0, dtype), cos)
+        negative = g.relu(g.sub(cos, _scalar(g, margin, dtype)))
+        loss = g.where(g.eq(tgt, _scalar(g, 1.0, dtype)), positive, negative)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 4, "reduction", 1),
+            node,
+            "cosine_embedding_loss",
+        )
+
+    if target == "aten.margin_ranking_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"margin", "reduction"})
+        x1, x2, tgt = a(0), a(1), a(2)
+        margin = float(_aten_arg(args, kwargs, 3, "margin", 0.0))
+        dtype = x1.type.dtype
+        z = g.add(g.neg(g.mul(tgt, g.sub(x1, x2))), _scalar(g, margin, dtype))
+        return _loss_reduction(
+            g,
+            g.relu(z),
+            _aten_arg(args, kwargs, 4, "reduction", 1),
+            node,
+            "margin_ranking_loss",
+        )
+
+    if target == "aten.multi_margin_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"p", "margin", "weight", "reduction"})
+        x, tgt = a(0), a(1)
+        if x.type.rank != 2 or tgt.type.rank != 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 multi_margin_loss 要求 (N,C) 输入与 1 维目标，"
+                f"得到秩 {x.type.rank} 与 {tgt.type.rank}"
+            )
+        rows, classes = x.type.shape
+        if not isinstance(rows, int) or not isinstance(classes, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 multi_margin_loss 含符号维，掩码需要静态量"
+            )
+        if tgt.type.shape[0] != rows:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 multi_margin_loss 目标长度 "
+                f"{tgt.type.shape[0]} 与样本数 {rows} 不一致"
+            )
+        p = int(_aten_arg(args, kwargs, 2, "p", 1))
+        margin = float(_aten_arg(args, kwargs, 3, "margin", 1.0))
+        weight = t(4, "weight")
+        dtype = x.type.dtype
+        picked = g.gather(x, g.reshape(tgt, shape=(rows, 1)), dim=1)
+        z = g.add(g.sub(x, picked), _scalar(g, margin, dtype))
+        if p == 1:
+            lifted = g.relu(z)
+        elif p == 2:
+            lifted = g.mul(g.relu(z), g.relu(z))
+        else:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 multi_margin_loss p={p}；只支持 1 与 2"
+            )
+        class_ids = g.add_node(
+            "constant",
+            [],
+            {
+                "dtype": DType.I32,
+                "shape": (classes,),
+                "data": list(range(classes)),
+            },
+        )
+        keep = g.logical_not(g.eq(g.reshape(tgt, shape=(rows, 1)), class_ids))
+        masked = g.where(keep, lifted, _scalar(g, 0.0, dtype))
+        per_sample = g.reduce_sum(masked, axis=(1,), keepdims=False)
+        if weight is not None:
+            if weight.type.rank != 1 or weight.type.shape[0] != classes:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 multi_margin_loss weight 形状 "
+                    f"{tuple(weight.type.shape)} 与类别数 {classes} 不匹配"
+                )
+            per_sample = g.mul(per_sample, g.gather(weight, tgt, dim=0))
+        per_sample = g.div(per_sample, _scalar(g, float(classes), dtype))
+        return _loss_reduction(
+            g,
+            per_sample,
+            _aten_arg(args, kwargs, 5, "reduction", 1),
+            node,
+            "multi_margin_loss",
+        )
+
+    if target == "aten.huber_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"reduction", "delta"})
+        x, tgt = a(0), a(1)
+        delta = float(_aten_arg(args, kwargs, 3, "delta", 1.0))
+        dtype = x.type.dtype
+        diff = g.sub(x, tgt)
+        adiff = g.abs(diff)
+        quad = g.mul(_scalar(g, 0.5, dtype), g.mul(diff, diff))
+        linear = g.mul(
+            _scalar(g, delta, dtype), g.sub(adiff, _scalar(g, 0.5 * delta, dtype))
+        )
+        loss = g.where(g.le(adiff, _scalar(g, delta, dtype)), quad, linear)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 2, "reduction", 1),
+            node,
+            "huber_loss",
+        )
+
+    if target == "aten.poisson_nll_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"log_input", "full", "eps", "reduction"})
+        x, tgt = a(0), a(1)
+        log_input = bool(_aten_arg(args, kwargs, 2, "log_input", True))
+        full = bool(_aten_arg(args, kwargs, 3, "full", False))
+        eps = float(_aten_arg(args, kwargs, 4, "eps", 1e-8))
+        dtype = x.type.dtype
+        if log_input:
+            if full:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 poisson_nll_loss full=True 只支持 "
+                    "log_input=False（torch 本身也拒绝这一组合）"
+                )
+            loss = g.sub(g.exp(x), g.mul(tgt, x))
+        else:
+            loss = g.sub(x, g.mul(tgt, g.log(g.add(x, _scalar(g, eps, dtype)))))
+            if full:
+                one = _scalar(g, 1.0, dtype)
+                # target·(log(target)-1) + 0.5·log(2π·target)；target=0 处与
+                # torch 一样会出 -inf（full 要求 target > 0）。torch 的参考
+                # 实现还会把 target <= 1 的 Stirling 项整体置 0，必须照做，
+                # 否则小 target 上会多出 0.1~0.4 的偏差。
+                xlogy = g.where(
+                    g.eq(tgt, _scalar(g, 0.0, dtype)),
+                    _scalar(g, 0.0, dtype),
+                    g.mul(tgt, g.log(tgt)),
+                )
+                stirling = g.add(g.sub(xlogy, tgt), g.mul(
+                    _scalar(g, 0.5, dtype),
+                    g.log(g.mul(tgt, _scalar(g, 2.0 * math.pi, dtype))),
+                ))
+                stirling = g.where(
+                    g.gt(tgt, one), stirling, _scalar(g, 0.0, dtype)
+                )
+                loss = g.add(loss, stirling)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 5, "reduction", 1),
+            node,
+            "poisson_nll_loss",
+        )
+
     if target == "aten.addcdiv.default":
         base, t1, t2 = a(0), a(1), a(2)
         value = float(_aten_arg(args, kwargs, 3, "value", 1.0))

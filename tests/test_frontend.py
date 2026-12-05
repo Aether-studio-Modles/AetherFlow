@@ -2445,7 +2445,7 @@ class TestTorchExport(unittest.TestCase):
                 )
 
     def test_meshgrid_take_along_dim_match_torch(self):
-        """meshgrid 是广播视图；take_along_dim 在非 dim 维上先裁剪再 gather。"""
+        """meshgrid 是广播视图；take_along_dim 要求非 dim 维与输入等长。"""
 
         class MeshIJ(nn.Module):
             def forward(self, a, b):
@@ -2489,6 +2489,144 @@ class TestTorchExport(unittest.TestCase):
 
                     model = M().eval()
                 _, expected, got = self._import_and_run(model, inputs)
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_div_mode_prelu_shrink_match_torch(self):
+        """div 的截断/地板取整、prelu、rrelu(eval) 与两种 shrink。"""
+
+        x = torch.randn(2, 3, 4)
+        pos = torch.rand(2, 3, 4) + 0.5
+        signed = torch.randn(2, 3, 4)
+        cases = (
+            (
+                "div_trunc",
+                lambda a, b: torch.div(a, b, rounding_mode="trunc"),
+                (signed, pos),
+            ),
+            (
+                "div_floor",
+                lambda a, b: torch.div(a, b, rounding_mode="floor"),
+                (signed, pos),
+            ),
+            ("prelu_channel", lambda a, w: F.prelu(a, w), (x, torch.rand(3))),
+            ("prelu_scalar", lambda a, w: F.prelu(a, w), (x, torch.rand(1))),
+            ("rrelu_default", lambda a: F.rrelu(a, training=False), (x,)),
+            (
+                "rrelu_custom",
+                lambda a: F.rrelu(a, lower=0.1, upper=0.3, training=False),
+                (x,),
+            ),
+            ("hardshrink", lambda a: F.hardshrink(a, lambd=0.3), (x,)),
+            ("softshrink", lambda a: F.softshrink(a, lambd=0.3), (x,)),
+            (
+                "xlog1py",
+                lambda a, b: torch.special.xlog1py(a, b),
+                (
+                    torch.tensor([0.0, 1.0, -2.0, 3.0]),
+                    torch.tensor([-1.0, 0.5, 0.25, -0.5]),
+                ),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), inputs)
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_embedding_and_nll_losses_match_torch(self):
+        """带 logits 的 BCE 与 embedding / ranking / nll 类损失。"""
+
+        logits = torch.randn(4, 3)
+        target = torch.rand(4, 3)
+        a = torch.randn(4, 3)
+        b = torch.randn(4, 3)
+        sign = torch.tensor([1.0, -1.0, 1.0, -1.0])
+        pos_counts = torch.rand(4, 3) + 0.5
+        # weight 必须建在 lambda 外：lambda 内的 torch.rand 会留下 aten.rand.default，
+        # 随机算子没法在导出期折叠成常量。
+        bce_weight = torch.rand(4, 3)
+        margin_weight = torch.rand(5)
+        cases = (
+            (
+                "bce_logits_mean",
+                lambda x, t: F.binary_cross_entropy_with_logits(x, t),
+                (logits, target),
+            ),
+            (
+                "bce_logits_pos_weight",
+                lambda x, t: F.binary_cross_entropy_with_logits(
+                    x, t, pos_weight=torch.tensor([1.5, 0.5, 2.0])
+                ),
+                (logits, target),
+            ),
+            (
+                "bce_logits_weight_sum",
+                lambda x, t: F.binary_cross_entropy_with_logits(
+                    x, t, weight=bce_weight, reduction="sum"
+                ),
+                (logits, target),
+            ),
+            (
+                "hinge",
+                lambda x, t: F.hinge_embedding_loss(x, t, margin=0.7),
+                (torch.randn(4), sign),
+            ),
+            (
+                "cosine_embedding",
+                lambda x, y, t: F.cosine_embedding_loss(x, y, t, margin=0.3),
+                (a, b, sign),
+            ),
+            (
+                "margin_ranking",
+                lambda x, y, t: F.margin_ranking_loss(x, y, t, margin=0.4),
+                (torch.randn(4), torch.randn(4), sign),
+            ),
+            (
+                "multi_margin_p1",
+                lambda x, t: F.multi_margin_loss(x, t, p=1, margin=1.0),
+                (torch.randn(4, 5), torch.tensor([0, 2, 1, 4])),
+            ),
+            (
+                "multi_margin_p2_weight",
+                lambda x, t: F.multi_margin_loss(
+                    x, t, p=2, margin=0.5, weight=margin_weight
+                ),
+                (torch.randn(4, 5), torch.tensor([0, 2, 1, 4])),
+            ),
+            (
+                "huber",
+                lambda x, y: F.huber_loss(x, y, delta=0.5),
+                (a, b),
+            ),
+            (
+                "poisson_log_input",
+                lambda x, t: F.poisson_nll_loss(x, t, log_input=True),
+                (torch.randn(4, 3), pos_counts),
+            ),
+            (
+                "poisson_linear_full",
+                lambda x, t: F.poisson_nll_loss(
+                    x, t, log_input=False, full=True, reduction="sum"
+                ),
+                (pos_counts, torch.rand(4, 3) + 0.5),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), inputs)
                 np.testing.assert_allclose(
                     got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
                 )

@@ -4382,4 +4382,56 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 
 **验证**：定向 3 条通过；全量 `4113 tests / OK / 499 skipped`；ruff 通过。
 
+## 5.69 前端降解：div 取整模式 / prelu / rrelu / shrink / BCE-logits / 各类损失
+
+**背景**：损失类与带参激活在前端长期缺失，torch.export 图里只能落成 `aten.*`。
+本批全部由已有 IR 原语组合，不新增内核。
+
+**新增分支**（`frontend/torch_export.py`，插在 `aten.binary_cross_entropy.default` 之后）：
+- `aten.div.Tensor_mode`：mode 为 None / "none" 走 `g.div`；"floor" 取 `g.floor`；
+  "trunc" 用 `where(q >= 0, floor(q), ceil(q))`。
+- `aten.prelu`：权重长度 1 直接广播；长度等于通道数时 reshape 成
+  `(1, C) + (1,)*(rank-2)`；`where(x < 0, x*scale, x)`。
+- `aten.rrelu`：只承接 `training=False`（eval 态斜率是 `(lower+upper)/2` 的定值）；
+  `training=True` 显式拒绝。
+- `aten.hardshrink` / `aten.softshrink`：`lambd` 在位置 1，用 `where` 分段。
+- `aten.special_xlog1py`：x=0 时恒为 0（即使 `log1p(y)` 出 -inf）。
+- `aten.binary_cross_entropy_with_logits`：`(1-t)·x + log_w·softplus(-x)`，
+  `log_w = 1 + (pos_weight-1)·t`；有 `weight` 时逐元素乘，再按 reduction 归约。
+- `aten.hinge_embedding_loss`：schema 是 `(self, target, margin, reduction)`。
+- `aten.cosine_embedding_loss`：余弦的每个范数分量 `clamp_min(1e-8)`（与 torch 一致）；
+  target==1 用 `1-cos`，其余用 `relu(cos-margin)`。
+- `aten.margin_ranking_loss`：`relu(margin - t·(x1-x2))`。
+- `aten.multi_margin_loss`：`gather` 取目标类得分，`margin + x - picked` 后按 p
+  取 `relu(z)` / `relu(z)²`；用 `eq(target, arange(C))` 掩码排除 j==y，求和除以 C，
+  可选 `weight[target]` 缩放。p 只展开 1 / 2。
+- `aten.huber_loss`：`|d| <= delta` 取 `0.5·d²`，否则 `delta·(|d| - 0.5·delta)`。
+- `aten.poisson_nll_loss`：`log_input` 时 `exp(x) - t·x`；否则 `x - t·log(x+eps)`；
+  `full` 追加 Stirling 项；`log_input=True && full=True` 显式拒绝（torch 同样拒绝）。
+
+**过程记录**：
+- `hinge_embedding_loss` 不是 `relu(margin - t·x)`：torch 的定义是 target==1 时
+  **直接取 x**，只有其余 target 才用 `relu(margin - x)`。首版按"hinge"直觉写，
+  数值差了近 1.0。
+- `poisson_nll_loss` 的 full 项在 `target <= 1` 时被 torch **整体置 0**
+  （`torch._refs` 里是 `stirling_term.masked_fill(target <= 1, 0)`）。只按文档公式
+  实现会让 target<1 的元素多出 0.1~0.4；探测时表现为"部分元素差、部分不差"。
+- 测试里 `torch.rand(...)` 不能写在 `forward`/lambda 内：随机算子无法在导出期折叠，
+  会留下 `aten.rand.default` 并报"未支持"。常量张量（如 `torch.tensor([...])`）
+  可以，因为 dynamo 会把它折叠成 `get_attr`。
+
+**测试**（`tests/test_frontend.py`，2 条）：
+- `test_div_mode_prelu_shrink_match_torch`：div trunc/floor、prelu 逐通道/单通道、
+  rrelu 默认/自定义、hardshrink、softshrink、xlog1py（含 x=0、y=-1 边界）。
+- `test_embedding_and_nll_losses_match_torch`：bce_logits 的 mean/pos_weight/
+  weight+sum、hinge、cosine_embedding、margin_ranking、multi_margin p1 与 p2+weight、
+  huber、poisson 的 log_input 与 linear+full+sum。
+
+**验证**：定向 2 条通过；全量 `4115 tests / OK / 499 skipped`；ruff 通过。
+
+**暂缓**：`fmod`（`fmod.Tensor` / `fmod.Scalar`）。组合式 `x - trunc(x/y)·y` 在
+`y=inf` 时与 torch 不等价（torch 返回 x，组合式返回 nan），需要新增 IR 原子算子
+（ops / vjp / device 内核 / conformance 一整套），留到后续批次。
+
+
 
