@@ -272,5 +272,60 @@ class ReleasePlanTest(unittest.TestCase):
             self.assertEqual(executor.released, [a.id])
 
 
+class DeadNodePruningTest(unittest.TestCase):
+    """执行计划只保留可达节点：死纯函数被跳过，副作用节点必须保留。"""
+
+    class _Counting(ReferenceExecutor):
+        def __init__(self):
+            self.calls = []
+            self.released = []
+            self.produced = {}
+
+        def invoke(self, node, args, attrs):
+            self.calls.append(node.op.name)
+            out = super().invoke(node, args, attrs)
+            self.produced[id(out)] = node.output.id
+            return out
+
+        def dispose(self, value):
+            self.released.append(self.produced[id(value)])
+
+    def test_unused_pure_node_is_skipped(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        g.pad(x, dim=0, before=1, after=1)  # 没有任何读者
+        g.output(g.add(x, x), "y")
+
+        executor = self._Counting()
+        out = executor.run(g, {"x": np.ones((3, 4), np.float32)})
+
+        self.assertEqual(executor.calls, ["add"])
+        self.assertEqual(len(executor._plan(g)), 1)
+        np.testing.assert_array_equal(out["y"], np.full((3, 4), 2.0, np.float32))
+
+    def test_unused_effect_node_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[8])
+        g.dropout_mask(x, p=0.5, seed=7, offset=0)  # 无读者，但有 RNG 效果
+        g.output(g.add(x, x), "y")
+
+        executor = self._Counting()
+        executor.run(g, {"x": np.ones(8, np.float32)})
+
+        self.assertEqual(executor.calls, ["dropout_mask", "add"])
+
+    def test_release_counts_ignore_skipped_nodes(self):
+        g = Graph()
+        x = g.input("x", f32[3, 4])
+        a = g.relu(x)
+        g.pad(a, dim=0, before=1, after=1)  # 若仍计入引用计数，a 永远不释放
+        g.output(g.add(a, a), "y")
+
+        executor = self._Counting()
+        executor.run_device(g, {"x": np.ones((3, 4), np.float32)}, release=True)
+
+        self.assertEqual(executor.released, [a.id])
+
+
 if __name__ == "__main__":
     unittest.main()

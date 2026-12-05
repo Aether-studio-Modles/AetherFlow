@@ -521,9 +521,14 @@ class Executor:
         if hit is not None and hit[0] == graph.revision:
             return hit[1]
         static = all(v.type.is_static for v in graph.inputs)
+        # 剪掉不可达的纯函数节点：它们的输出没有任何读者（例如
+        # ``slice(pad(x))`` 抵消后留下的 ``pad``），算出来只会多花一次内核
+        # 与一块中间物化。副作用节点是可达性的根，不受影响。
+        live = self._live_nodes(graph)
         plan = [
             _GroupPlan(group, static, self.device_dtype)
             for group in self.group_nodes(graph)
+            if any(node in live for node in group)
         ]
         self._prepare_plan(plan)
         keep = {v.id for v in graph.inputs} | {v.id for v in graph.outputs}
@@ -536,9 +541,10 @@ class Executor:
                     group.cached = (cid, group.constants[cid])
             group.fast = self._fast_step(group) or _NO_FAST
         remaining: Dict[int, int] = {}
-        for node in graph.nodes:
-            for a in node.inputs:
-                remaining[a.id] = remaining.get(a.id, 0) + 1
+        for group in plan:
+            for node in group.nodes:
+                for a in node.inputs:
+                    remaining[a.id] = remaining.get(a.id, 0) + 1
         for group in plan:
             dead = []
             for node in group.nodes:
@@ -549,6 +555,27 @@ class Executor:
             group.release = tuple(dead)
         cache[graph] = (graph.revision, plan)
         return plan
+
+    @staticmethod
+    def _live_nodes(graph: Graph) -> set:
+        """活跃节点的集合：从图输出与有副作用的节点反向可达。
+
+        没有消费者的纯函数节点算出来也没人读，执行计划据此把它们剪掉。
+        ``RNG`` / ``STATE`` / ``IO`` 节点是可达性的根——即使没人读它们的
+        输出也必须执行，删掉会改变可观察行为（见 ``Effect``）。
+        """
+        live = set()
+        stack = [v.producer for v in graph.outputs if v.producer is not None]
+        stack.extend(node for node in graph.nodes if node.op.effects)
+        while stack:
+            node = stack.pop()
+            if node in live:
+                continue
+            live.add(node)
+            stack.extend(
+                value.producer for value in node.inputs if value.producer is not None
+            )
+        return live
 
     def _prepare_plan(self, plan: List[_GroupPlan]) -> None:
         """计划构建后的钩子：后端可以在这里把校验结果提前算好。
