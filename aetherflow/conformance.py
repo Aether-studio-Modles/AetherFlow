@@ -1555,6 +1555,7 @@ def _interpolate(
     align_corners: bool = False,
     scale_factor=None,
     recompute_scale_factor=None,
+    antialias: bool = False,
 ):
     def build(rng):
         g = Graph("interpolate")
@@ -1568,6 +1569,8 @@ def _interpolate(
             attrs["recompute_scale_factor"] = recompute_scale_factor
         if mode != "nearest":
             attrs["align_corners"] = align_corners
+        if antialias:
+            attrs["antialias"] = True
         g.output(g.add_node("interpolate", [x], attrs), "y")
         # 4x5 -> 7x6 是非整数倍放大：双线性的四个权重两两不同、双三次的
         # 4x4 支撑里有负权重，邻近拷贝或只取一角的实现在这里必然对不上。
@@ -1583,6 +1586,7 @@ def _interpolate_backward(
     align_corners: bool = False,
     scale_factor=None,
     recompute_scale_factor=None,
+    antialias: bool = False,
 ):
     def build(rng):
         g = Graph("interpolate_backward")
@@ -1603,6 +1607,8 @@ def _interpolate_backward(
             attrs["recompute_scale_factor"] = recompute_scale_factor
         if mode != "nearest":
             attrs["align_corners"] = align_corners
+        if antialias:
+            attrs["antialias"] = True
         g.output(g.add_node("interpolate_backward", [dy], attrs), "dx")
         # 缩小（7x6 -> 4x5）时多个输出格命中同一输入格：覆盖写会丢梯度，
         # 必须累加；梯度总和应等于 dy 元素数。
@@ -2657,6 +2663,48 @@ def default_cases() -> List[Case]:
               _interpolate_backward(input_shape=(2, 3, 4, 5),
                                     scale_factor=(1.7, 1.3), mode="nearest"),
               note="最近邻 scale 反向：重复采样同一源点，必须累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_aa_bilinear_down",
+              _interpolate(shape=(2, 3, 8, 9), size=(4, 5), antialias=True),
+              note="抗锯齿双线性缩小：核宽 k=in/out，tap 数随缩放比变化并除以权重和；"
+                   "与普通双线性的四角结果必须不同"),
+        _case("interpolate_aa_bicubic_down",
+              _interpolate(shape=(2, 3, 8, 9), size=(4, 5), mode="bicubic",
+                           antialias=True),
+              note="抗锯齿双三次缩小：Keys 核 a=-0.5（非抗锯齿是 -0.75），"
+                   "核宽 2k，含负权重"),
+        _case("interpolate_aa_bilinear_up",
+              _interpolate(shape=(2, 3, 4, 5), size=(7, 6), antialias=True),
+              note="抗锯齿双线性放大：k=max(s,1) 让核不展宽，结果与普通双线性一致"),
+        _case("interpolate_aa_bicubic_up",
+              _interpolate(shape=(2, 3, 4, 5), size=(7, 6), mode="bicubic",
+                           antialias=True),
+              note="抗锯齿双三次放大：核仍是 a=-0.5，与普通双三次的差异必须保留"),
+        _case("interpolate_aa_mixed_axes",
+              _interpolate(shape=(1, 2, 6, 6), size=(3, 9), antialias=True),
+              note="混合轴：H 缩小要展宽核、W 放大不展宽，两轴独立取 k"),
+        _case("interpolate_aa_scale_down",
+              _interpolate(shape=(2, 3, 9, 7), scale_factor=(0.5, 0.6),
+                           antialias=True),
+              note="抗锯齿 + scale_factor：s 直接取 1/scale，不从 in/out 反推"),
+        _case("interpolate_aa_scale_recompute",
+              _interpolate(shape=(2, 3, 9, 7), scale_factor=(0.5, 0.6),
+                           recompute_scale_factor=True, antialias=True),
+              note="recompute=True 时抗锯齿坐标回到 in/out 口径"),
+        _case("interpolate_backward_aa_bilinear",
+              _interpolate_backward(input_shape=(2, 3, 7, 6), size=(4, 5),
+                                    antialias=True),
+              note="抗锯齿双线性反向：展宽核重叠，必须 atomicAdd 累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_backward_aa_bicubic",
+              _interpolate_backward(input_shape=(2, 3, 7, 6), size=(4, 5),
+                                    mode="bicubic", antialias=True),
+              note="抗锯齿双三次反向：负权重与展宽支撑叠加，必须累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_backward_aa_scale",
+              _interpolate_backward(input_shape=(2, 3, 9, 7),
+                                    scale_factor=(0.5, 0.6), antialias=True),
+              note="抗锯齿 scale 缩小反向：s=1/scale，重复命中累加；顺序不固定",
               deterministic=False),
         _case("topk_mask_last", _topk_mask(), rtol=0.0, atol=0.0,
               note="路由掩码：输出 0/1，必须精确相等；同值按下标小者优先（稳定排序）"),

@@ -152,6 +152,8 @@ from .image import (
     _tap as _tap,
 )
 from .interpolate import (
+    interpolate_aa,
+    interpolate_aa_backward,
     interpolate_nearest,
     interpolate_bilinear,
     interpolate_bicubic,
@@ -269,6 +271,8 @@ __all__ = [
     "avgpool2d_backward",
     "adaptive_avg_pool2d",
     "adaptive_avg_pool2d_backward",
+    "interpolate_aa",
+    "interpolate_aa_backward",
     "interpolate_nearest",
     "interpolate_bilinear",
     "interpolate_bicubic",

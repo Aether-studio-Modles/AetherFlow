@@ -43,6 +43,8 @@ from ...lower.kernels import (
     ew_broadcast,
     ew_cast,
     ew_clamp,
+    interpolate_aa,
+    interpolate_aa_backward,
     interpolate_bicubic,
     interpolate_bicubic_backward,
     interpolate_bilinear,
@@ -2924,6 +2926,16 @@ def interpolate_bicubic_source(
 ) -> Kernel:
     """双三次插值的 L2 描述（生产路径）；4x4 支撑、Keys 核 a=-0.75。"""
     return interpolate_bicubic(align_corners=align_corners, scale=scale)
+
+
+def interpolate_aa_source(mode: str, n_taps_h: int, n_taps_w: int) -> Kernel:
+    """抗锯齿插值的 L2 描述（生产路径）；tap 数是构图期常量。"""
+    return interpolate_aa(mode=mode, n_taps_h=n_taps_h, n_taps_w=n_taps_w)
+
+
+def interpolate_aa_backward_source(mode: str, n_taps_h: int, n_taps_w: int) -> Kernel:
+    """抗锯齿插值反向的 L2 描述（生产路径）。"""
+    return interpolate_aa_backward(mode=mode, n_taps_h=n_taps_h, n_taps_w=n_taps_w)
 
 
 def interpolate_nearest_backward_source(scale: bool = False) -> Kernel:

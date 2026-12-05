@@ -4522,9 +4522,36 @@ def _interp_mode(attrs: dict) -> str:
     if mode not in ("nearest", "bilinear", "bicubic"):
         raise ValueError(
             f"interpolate 只支持 mode='nearest' / 'bilinear' / 'bicubic'，"
-            f"得到 {mode!r}；三线性与 antialias 尚未实现"
+            f"得到 {mode!r}；三线性尚未实现"
         )
     return mode
+
+
+def _interp_antialias(attrs: dict, mode: str) -> bool:
+    """``antialias`` 属性：缩小图像时按缩放比例扩大滤波核以抑制走样。
+
+    PyTorch 只允许 ``bilinear`` / ``bicubic`` 与 ``antialias=True`` 组合，
+    且官方文档只定义 ``align_corners=False`` 下的语义（角对齐分支是未文档化
+    行为，实测也不符合下面的统一模型）。两种非法组合都在这里显式拒绝，而不是
+    算出一个"看起来能跑"的结果。
+    """
+    raw = attrs.get("antialias", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"interpolate 的 antialias 必须是 bool，得到 {raw!r}")
+    if not raw:
+        return False
+    if mode == "nearest":
+        raise ValueError(
+            "interpolate 的 nearest 模式不接受 antialias=True："
+            "最近邻没有可展宽的滤波核（PyTorch 同样拒绝这一组合）"
+        )
+    if attrs.get("align_corners", False):
+        raise ValueError(
+            "interpolate 的 antialias=True 只支持 align_corners=False："
+            "PyTorch 文档未定义角对齐 + 抗锯齿的语义，实测也不符合"
+            "按 1/scale 展宽滤波核的模型"
+        )
+    return True
 
 
 def _interp_align(attrs: dict, mode: str) -> bool:
@@ -4669,6 +4696,85 @@ def _cubic_axis(
     return taps, weights
 
 
+def _aa_kernel(d: np.ndarray, mode: str) -> np.ndarray:
+    """抗锯齿滤波核（``d`` 为已按 ``k`` 归一化的距离）。
+
+    bilinear 是三角核 ``max(0, 1-|d|)``；bicubic 用 Keys 核，但参数是
+    ``a=-0.5``——注意与非抗锯齿双三次的 ``-0.75`` 不同。这个差异是实测
+    PyTorch 2.13 得到的，不是笔误：抗锯齿分支里 PyTorch 用
+    ``cubic_interp1d`` 的通用实现，其默认 ``A=-0.5``。
+    """
+    ad = np.abs(d)
+    if mode == "bilinear":
+        return np.maximum(0.0, 1.0 - ad)
+    a = -0.5
+    out = np.zeros_like(ad)
+    m1 = ad <= 1.0
+    m2 = (ad > 1.0) & (ad < 2.0)
+    out[m1] = ((a + 2.0) * ad[m1] - (a + 3.0)) * ad[m1] * ad[m1] + 1.0
+    out[m2] = a * (
+        ad[m2] * ad[m2] * ad[m2]
+        - 5.0 * ad[m2] * ad[m2]
+        + 8.0 * ad[m2]
+        - 4.0
+    )
+    return out
+
+
+def _aa_tap_count(radius: float) -> int:
+    """定长 tap 数：一个输出格最多覆盖 ``floor(2*radius)+1`` 个源格。
+
+    取 ``ceil(2*radius)+2`` 留一格余量，把"支撑端点恰好压在半格上"这类
+    浮点边界也包住；多出来的 tap 权重为 0，不改变结果。定长是为了让设备
+    内核能用编译期已知次数的循环承接，而不必在运行期做动态分配。
+    """
+    return int(math.ceil(2.0 * radius)) + 2
+
+
+def _aa_axis(
+    in_size: int,
+    out_size: int,
+    mode: str,
+    scale: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """抗锯齿单轴的定长采样下标与已归一化权重：``(taps, weights)``。
+
+    与 :func:`_interp_axis` / :func:`_cubic_axis` 的区别在于核随缩放比例
+    展宽（这正是不产生走样的原因）：
+
+    - ``s = 1/scale``（给了 ``scale_factor``）或 ``in/out``（size 口径）；
+    - ``k = max(s, 1)``：放大时不展宽核（等价于标准插值），缩小时核宽
+      跟着 ``s`` 变大；
+    - ``radius = 1*k``（bilinear）/ ``2*k``（bicubic）；
+    - ``src = s*(o+0.5) - 0.5``，bilinear 截断下界到 0（bicubic 不截断，
+      与 :func:`_cubic_axis` 一致）；
+    - 只保留落在 ``[0, in)`` 的 tap，越界 tap 权重置 0（等价于丢弃）；
+    - 权重 ``kernel((i-src)/k)``，最后**除以该轴的权重和**。
+
+    二维权重是可分离的（``sum_h * sum_w`` 的整体归一化等于两轴分别
+    归一化），所以前向/反向都按一维权重乘积展开。
+    """
+    s = (1.0 / float(scale)) if scale is not None else float(in_size) / float(out_size)
+    k = max(s, 1.0)
+    radius = (2.0 if mode == "bicubic" else 1.0) * k
+    dst = np.arange(out_size, dtype=np.float64)
+    src = s * (dst + 0.5) - 0.5
+    if mode == "bilinear":
+        src = np.maximum(src, 0.0)
+    n_taps = _aa_tap_count(radius)
+    lo = np.ceil(src - radius).astype(np.int64)
+    taps = np.empty((n_taps, out_size), dtype=np.int64)
+    weights = np.empty((n_taps, out_size), dtype=np.float64)
+    for t in range(n_taps):
+        idx = lo + t
+        valid = (idx >= 0) & (idx < in_size)
+        w = _aa_kernel((idx.astype(np.float64) - src) / k, mode)
+        weights[t] = np.where(valid, w, 0.0)
+        taps[t] = np.clip(idx, 0, in_size - 1)
+    weights = weights / weights.sum(axis=0, keepdims=True)
+    return taps, weights
+
+
 def _infer_interpolate(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     x = inputs[0]
     if x.rank != 4:
@@ -4677,6 +4783,7 @@ def _infer_interpolate(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorTyp
         raise TypeError(f"interpolate 需要浮点输入，得到 {x.dtype.value}")
     mode = _interp_mode(attrs)
     _interp_align(attrs, mode)
+    _interp_antialias(attrs, mode)
     oh, ow, _ = _interp_target(
         attrs, dim_static(x.shape[2]), dim_static(x.shape[3])
     )
@@ -4688,11 +4795,25 @@ def _ref_interpolate(args: List[np.ndarray], attrs: dict) -> np.ndarray:
     x = args[0]
     mode = _interp_mode(attrs)
     align = _interp_align(attrs, mode)
+    antialias = _interp_antialias(attrs, mode)
     oh, ow, scale = _interp_target(attrs, int(x.shape[2]), int(x.shape[3]))
     # align_corners=True 时 PyTorch 的 area_pixel_compute_scale 不看
     # scale_factor，直接返回 (in-1)/(out-1)——与 size 口径完全相同。
     sh = None if scale is None or align else scale[0]
     sw = None if scale is None or align else scale[1]
+    if antialias:
+        htaps, hws = _aa_axis(x.shape[2], oh, mode, sh)
+        wtaps, wws = _aa_axis(x.shape[3], ow, mode, sw)
+        xf = x.astype(np.float64)
+        out = np.zeros((x.shape[0], x.shape[1], oh, ow), dtype=np.float64)
+        for a in range(htaps.shape[0]):
+            for b in range(wtaps.shape[0]):
+                out += (
+                    hws[a][:, None]
+                    * wws[b][None, :]
+                    * xf[:, :, htaps[a][:, None], wtaps[b][None, :]]
+                )
+        return out.astype(x.dtype)
     if mode == "bicubic":
         htaps, hws = _cubic_axis(x.shape[2], oh, align, sh)
         wtaps, wws = _cubic_axis(x.shape[3], ow, align, sw)
@@ -4737,6 +4858,7 @@ register(
             "recompute_scale_factor",
             "mode",
             "align_corners",
+            "antialias",
         ),
         doc="NCHW 二维空间插值（只缩空间维，不改 N/C）：size=(OH,OW) 或 "
         "scale_factor=(SH,SW) 二选一（同时给出会报错），"
@@ -4748,7 +4870,9 @@ register(
         "recompute_scale_factor=None 同口径，需要静态 H/W）；"
         "recompute_scale_factor=True 则换算成 size 口径（与显式 size 逐位相同），"
         "align_corners=True 时 PyTorch 忽略 scale、同样走 size 口径；"
-        "三线性 / antialias 未实现",
+        "antialias=True（仅 bilinear / bicubic，且 align_corners=False）把核按 "
+        "k=max(1/scale, 1) 展宽、只取落在 [0,in) 的 tap 并除以权重和，"
+        "bicubic 的抗锯齿核用 Keys a=-0.5；三线性未实现",
     )
 )
 
@@ -4764,6 +4888,7 @@ def _infer_interpolate_backward(
         raise ValueError(f"interpolate_backward 要求 dy 是秩 4，得到秩 {dy.rank}")
     mode = _interp_mode(attrs)
     _interp_align(attrs, mode)
+    _interp_antialias(attrs, mode)
     _interp_target(attrs, dim_static(shape[2]), dim_static(shape[3]))
     return TensorType(dy.dtype, shape)
 
@@ -4779,6 +4904,7 @@ def _ref_interpolate_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray
     n, c, h, w = (int(d) for d in attrs["input_shape"])
     mode = _interp_mode(attrs)
     align = _interp_align(attrs, mode)
+    antialias = _interp_antialias(attrs, mode)
     oh, ow, scale = _interp_target(attrs, h, w)
     sh = None if scale is None or align else scale[0]
     sw = None if scale is None or align else scale[1]
@@ -4787,6 +4913,19 @@ def _ref_interpolate_backward(args: List[np.ndarray], attrs: dict) -> np.ndarray
             f"interpolate_backward 的 dy 形状应为 {(n, c, oh, ow)}，得到 {dy.shape}"
         )
     dyf = dy.astype(np.float64)
+    if antialias:
+        htaps, hws = _aa_axis(h, oh, mode, sh)
+        wtaps, wws = _aa_axis(w, ow, mode, sw)
+        dx = np.zeros((n, c, h, w), dtype=np.float64)
+        for i in range(oh):
+            for j in range(ow):
+                part = dyf[:, :, i, j]
+                for a in range(htaps.shape[0]):
+                    for b in range(wtaps.shape[0]):
+                        dx[:, :, htaps[a][i], wtaps[b][j]] += (
+                            part * hws[a][i] * wws[b][j]
+                        )
+        return dx.astype(dy.dtype)
     if mode == "bicubic":
         htaps, hws = _cubic_axis(h, oh, align, sh)
         wtaps, wws = _cubic_axis(w, ow, align, sw)
@@ -4836,11 +4975,13 @@ register(
             "recompute_scale_factor",
             "mode",
             "align_corners",
+            "antialias",
         ),
         doc="插值对输入的梯度：dy(N,C,OH,OW) -> dx(N,C,H,W)，input_shape 为原输入形状；"
         "size / scale_factor / recompute_scale_factor 的解析与前向完全一致；"
         "重复命中的输入位置累加（nearest 的重复采样、bilinear 的四角、"
-        "bicubic 的四乘四支撑），只定义一阶",
+        "bicubic 的四乘四支撑、antialias 的展宽核），只定义一阶；"
+        "antialias 的解析与前向完全一致",
     )
 )
 

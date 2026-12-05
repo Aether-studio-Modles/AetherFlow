@@ -25,11 +25,13 @@ from typing import Optional
 from ..kernel import (
     Assign,
     AtomicAdd,
+    AugAssign,
     Bin,
     Call,
     Cast,
     Cond,
     Expr,
+    For,
     If,
     Kernel,
     Let,
@@ -57,8 +59,10 @@ def _params(scale: bool = False) -> tuple:
         Scalar("long long", "total"),
     )
     if scale:
-        # SH/SW 是 1/scale_factor，已在宿主侧按 double 算好再落成 float：
-        # 与参考实现的 float32 坐标逐位同路。
+        # SH/SW 是宿主侧算好的浮点缩放 s，落成 float：
+        # - 非抗锯齿 scale 口径：1/scale_factor，与参考实现的 float32 坐标同路；
+        # - 抗锯齿：1/scale_factor 或 size 口径的 in/out，参考用 float64 算，
+        #   这里的 float32 误差远小于 conformance 容差。
         return base + (Scalar("float", "SH"), Scalar("float", "SW"))
     return base
 
@@ -580,6 +584,352 @@ def _cubic_axis(
                 Bin("*", Bin("*", Num("-0.75f"), t), t),
                 u,
             ),
+        ),
+    )
+
+
+def _aa_weight(
+    prefix: str,
+    loop_var: str,
+    src_var: str,
+    k_var: str,
+    lo_var: str,
+    in_dim: str,
+    mode: str,
+) -> tuple:
+    """循环体内一个 tap 的权重（越界为 0），对应 ``_aa_kernel`` / ``_aa_axis``。
+
+    ``prefix`` 是循环体内的局部前缀，``src_var`` / ``k_var`` / ``lo_var`` 指向
+    轴头已经算好的 ``src / k / ceil(src-radius)``。tap 下标是 ``lo + i``，
+    距离 ``d = (idx - src) / k``；越界 tap 权重置 0，与参考实现"只保留落在
+    ``[0, in)`` 的 tap"等价。
+    """
+    raw = Let(
+        "int",
+        prefix + "raw",
+        Bin("+", Var(lo_var), Cast("int", Var(loop_var))),
+    )
+    # 越界 tap 的权重是 0，但下标仍会被用于读/原子加，必须夹到 [0, in-1]，
+    # 否则会读到分配区之外。距离仍用未夹取的下标算（与参考实现一致：
+    # 越界 tap 的权重反正会被置 0）。
+    idx = Let(
+        "int",
+        prefix + "idx",
+        Cond(
+            Bin(">", Var(prefix + "raw"), Num("-1")),
+            Cond(
+                Bin("<", Var(prefix + "raw"), Var(in_dim)),
+                Var(prefix + "raw"),
+                Bin("-", Var(in_dim), Num("1")),
+            ),
+            Num("0"),
+        ),
+    )
+    d = Let(
+        "float",
+        prefix + "d",
+        Bin(
+            "/",
+            Paren(Bin("-", Cast("float", Var(prefix + "raw")), Var(src_var))),
+            Var(k_var),
+        ),
+    )
+    ad = Let("float", prefix + "ad", Call("fabsf", (Var(prefix + "d"),)))
+    if mode == "bilinear":
+        core = Bin("-", Num("1.f"), Var(prefix + "ad"))
+        core = Cond(Bin(">", core, Num("0.f")), core, Num("0.f"))
+    else:
+        # Keys 核 a=-0.5：1<|d|<2 时为 a(|d|^3 - 5|d|^2 + 8|d| - 4)。
+        ad2 = Bin("*", Var(prefix + "ad"), Var(prefix + "ad"))
+        base = Bin(
+            "-",
+            Bin(
+                "+",
+                Bin(
+                    "-",
+                    Bin("*", ad2, Var(prefix + "ad")),
+                    Bin("*", Num("5.f"), ad2),
+                ),
+                Bin("*", Num("8.f"), Var(prefix + "ad")),
+            ),
+            Num("4.f"),
+        )
+        core = Cond(
+            Bin("<=", Var(prefix + "ad"), Num("1.f")),
+            Bin(
+                "+",
+                Bin(
+                    "*",
+                    Bin(
+                        "-",
+                        Bin("*", Num("1.5f"), Var(prefix + "ad")),
+                        Num("2.5f"),
+                    ),
+                    ad2,
+                ),
+                Num("1.f"),
+            ),
+            Cond(
+                Bin("<", Var(prefix + "ad"), Num("2.f")),
+                Bin("*", Num("-0.5f"), Paren(base)),
+                Num("0.f"),
+            ),
+        )
+    wc = Let("float", prefix + "wc", core)
+    w = Let(
+        "float",
+        prefix + "w",
+        Cond(
+            Bin(">", Var(prefix + "raw"), Num("-1")),
+            Cond(
+                Bin("<", Var(prefix + "raw"), Var(in_dim)),
+                Var(prefix + "wc"),
+                Num("0.f"),
+            ),
+            Num("0.f"),
+        ),
+    )
+    return raw, idx, d, ad, wc, w
+
+
+def _aa_axis_head(
+    prefix: str,
+    out_var: str,
+    in_dim: str,
+    s_var: str,
+    n_taps: int,
+    *,
+    mode: str,
+) -> tuple:
+    """一个轴的 ``k / radius / src / lo / 权重和``，循环变量名是 ``prefix+i``。
+
+    ``s`` 由宿主传入：``1/scale_factor``（scale 口径）或 ``in/out``（size
+    口径）。``k = max(s, 1)`` 让上采样不展宽核；``radius`` 对 bilinear 为
+    ``k``、bicubic 为 ``2k``。tap 下标从 ``ceil(src-radius)`` 起共 ``n_taps``
+    个（编译期常量），越界权重为 0。
+    """
+    bicubic = mode == "bicubic"
+    stmts = [
+        Let(
+            "float",
+            prefix + "k",
+            Cond(Bin(">", Var(s_var), Num("1.f")), Var(s_var), Num("1.f")),
+        ),
+        Let(
+            "float",
+            prefix + "rad",
+            Bin(
+                "*",
+                Num("2.f" if bicubic else "1.f"),
+                Var(prefix + "k"),
+            ),
+        ),
+        Let(
+            "float",
+            prefix + "src",
+            Bin(
+                "-",
+                Bin(
+                    "*",
+                    Var(s_var),
+                    Paren(Bin("+", Cast("float", Var(out_var)), Num("0.5f"))),
+                ),
+                Num("0.5f"),
+            ),
+        ),
+    ]
+    if not bicubic:
+        stmts.append(
+            If(
+                Bin("<", Var(prefix + "src"), Num("0.f")),
+                (Assign(Var(prefix + "src"), Num("0.f")),),
+            )
+        )
+    loop = prefix + "i"
+    stmts.extend(
+        (
+            Let(
+                "int",
+                prefix + "lo",
+                Cast(
+                    "int",
+                    Paren(
+                        Call(
+                            "ceilf",
+                            (
+                                Bin(
+                                    "-",
+                                    Var(prefix + "src"),
+                                    Var(prefix + "rad"),
+                                ),
+                            ),
+                        )
+                    ),
+                ),
+            ),
+            Let("float", prefix + "sum", Num("0.f")),
+            For(
+                loop,
+                Num("0"),
+                Num(str(n_taps)),
+                Num("1"),
+                _aa_weight(
+                    prefix + "a",
+                    loop,
+                    prefix + "src",
+                    prefix + "k",
+                    prefix + "lo",
+                    in_dim,
+                    mode,
+                )
+                + (AugAssign(Var(prefix + "sum"), "+", Var(prefix + "aw")),),
+            ),
+        )
+    )
+    return tuple(stmts)
+
+
+def _aa_inner(
+    prefix: str,
+    loop_var: str,
+    src: str,
+    k: str,
+    lo: str,
+    n_taps: int,
+    mode: str,
+    build,
+) -> For:
+    """内层 tap 循环：逐 tap 计算权重，把 ``build`` 的语句放进循环体。"""
+    return For(
+        loop_var,
+        Num("0"),
+        Num(str(n_taps)),
+        Num("1"),
+        _aa_weight(prefix, loop_var, src, k, lo, "W", mode) + build,
+    )
+
+
+def interpolate_aa(*, mode: str, n_taps_h: int, n_taps_w: int) -> Kernel:
+    """抗锯齿插值前向：一个线程一个输出格，按展宽核双循环累加。
+
+    与固定四角/4x4 的内核不同，tap 数是构图期常量（``n_taps_h/w``，由
+    ``_aa_tap_count`` 给出），核宽随 ``s = 1/scale`` 变化，因此权重必须在
+    运行期按 ``(i - src)/k`` 算，最后除以两轴的权重和。
+    """
+    return Kernel(
+        name="interpolate_aa",
+        params=_params(scale=True),
+        body=_flat_loop(
+            _split_output_index("ow", "oh", "OW", "OH")
+            + (_image_slice("x"),)
+            + _aa_axis_head("h", "oh", "H", "SH", n_taps_h, mode=mode)
+            + _aa_axis_head("w", "ow", "W", "SW", n_taps_w, mode=mode)
+            + (
+                Let("float", "acc", Num("0.f")),
+                For(
+                    "hi",
+                    Num("0"),
+                    Num(str(n_taps_h)),
+                    Num("1"),
+                    _aa_weight("hb", "hi", "hsrc", "hk", "hlo", "H", mode)
+                    + (
+                        _aa_inner(
+                            "wb",
+                            "wi",
+                            "wsrc",
+                            "wk",
+                            "wlo",
+                            n_taps_w,
+                            mode,
+                            (
+                                AugAssign(
+                                    Var("acc"),
+                                    "+",
+                                    Bin(
+                                        "*",
+                                        Bin("*", Var("hbw"), Var("wbw")),
+                                        Load(
+                                            "base",
+                                            _tap_at(
+                                                Var("hbidx"), Var("wbidx")
+                                            ).index,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                Store(
+                    "out",
+                    Var("idx"),
+                    Bin(
+                        "/",
+                        Var("acc"),
+                        Paren(Bin("*", Var("hsum"), Var("wsum"))),
+                    ),
+                ),
+            )
+        ),
+    )
+
+
+def interpolate_aa_backward(*, mode: str, n_taps_h: int, n_taps_w: int) -> Kernel:
+    """抗锯齿插值反向：dy 按展宽核的二维权重散射回源格。
+
+    每个 tap 的贡献是 ``dy / (sum_h * sum_w) * w_h * w_w``；多个输出格的
+    展宽核会重叠，必须 atomicAdd。
+    """
+    return Kernel(
+        name="interpolate_aa_backward",
+        params=_backward_params(scale=True),
+        body=_flat_loop(
+            _split_output_index("ow", "oh", "OW", "OH")
+            + (_image_slice("dx", const=False),)
+            + _aa_axis_head("h", "oh", "H", "SH", n_taps_h, mode=mode)
+            + _aa_axis_head("w", "ow", "W", "SW", n_taps_w, mode=mode)
+            + (
+                Let(
+                    "float",
+                    "g",
+                    Bin(
+                        "/",
+                        Load("dy", Var("idx")),
+                        Paren(Bin("*", Var("hsum"), Var("wsum"))),
+                    ),
+                ),
+                For(
+                    "hi",
+                    Num("0"),
+                    Num(str(n_taps_h)),
+                    Num("1"),
+                    _aa_weight("hb", "hi", "hsrc", "hk", "hlo", "H", mode)
+                    + (
+                        _aa_inner(
+                            "wb",
+                            "wi",
+                            "wsrc",
+                            "wk",
+                            "wlo",
+                            n_taps_w,
+                            mode,
+                            (
+                                AtomicAdd(
+                                    "base",
+                                    _index_expr(
+                                        Var("hbidx"), Var("wbidx")
+                                    ),
+                                    Bin(
+                                        "*",
+                                        Bin("*", Var("g"), Var("hbw")),
+                                        Var("wbw"),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
         ),
     )
 

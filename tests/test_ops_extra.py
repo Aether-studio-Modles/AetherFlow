@@ -1882,6 +1882,69 @@ def _interp_reference(x, size=None, mode="bilinear", align_corners=False,
     )
 
 
+def _aa_keys(d, a=-0.5):
+    """抗锯齿双三次用的 Keys 核（独立书写，不引用 IR 内部实现）。"""
+    d = abs(d)
+    if d <= 1.0:
+        return ((a + 2.0) * d - (a + 3.0)) * d * d + 1.0
+    if d < 2.0:
+        return a * (d * d * d - 5.0 * d * d + 8.0 * d - 4.0)
+    return 0.0
+
+
+def _aa_reference(x, size=None, mode="bilinear", scale_factor=None,
+                  recompute_scale_factor=False):
+    """抗锯齿插值的独立实现：变长 tap 列表 + 归一化，不调用参考后端。
+
+    与 IR 的"定长 tap 数组"是两种写法，对拍才能暴露下标/归一化错误。
+    """
+    if size is not None:
+        oh, ow = size
+        sh = x.shape[2] / oh
+        sw = x.shape[3] / ow
+    else:
+        oh = int(np.floor(x.shape[2] * scale_factor[0]))
+        ow = int(np.floor(x.shape[3] * scale_factor[1]))
+        if recompute_scale_factor:
+            sh = x.shape[2] / oh
+            sw = x.shape[3] / ow
+        else:
+            sh = 1.0 / scale_factor[0]
+            sw = 1.0 / scale_factor[1]
+
+    def axis_weights(in_dim, out_dim, s):
+        k = max(s, 1.0)
+        radius = (2.0 if mode == "bicubic" else 1.0) * k
+        cols = []
+        for o in range(out_dim):
+            src = s * (o + 0.5) - 0.5
+            if mode != "bicubic":
+                src = max(src, 0.0)
+            lo = int(np.ceil(src - radius))
+            hi = int(np.floor(src + radius))
+            taps = [i for i in range(lo, hi + 1) if 0 <= i < in_dim]
+            if mode == "bicubic":
+                raw = [_aa_keys((i - src) / k) for i in taps]
+            else:
+                raw = [max(0.0, 1.0 - abs((i - src) / k)) for i in taps]
+            total = sum(raw)
+            cols.append((taps, [w / total for w in raw]))
+        return cols
+
+    hs = axis_weights(x.shape[2], oh, sh)
+    ws = axis_weights(x.shape[3], ow, sw)
+    xf = x.astype(np.float64)
+    out = np.zeros((x.shape[0], x.shape[1], oh, ow), dtype=np.float64)
+    for i, (hidx, hw) in enumerate(hs):
+        for j, (widx, ww) in enumerate(ws):
+            acc = np.zeros((x.shape[0], x.shape[1]), dtype=np.float64)
+            for a, wh in zip(hidx, hw):
+                for b, wx in zip(widx, ww):
+                    acc += wh * wx * xf[:, :, a, b]
+            out[:, :, i, j] = acc
+    return out
+
+
 class TestInterpolate(unittest.TestCase):
     """二维空间插值：最近邻 / 双线性 / 双三次，前向与反向。"""
 
@@ -2058,7 +2121,7 @@ class TestInterpolate(unittest.TestCase):
 
         self.assertEqual(
             _interp_geometry({"size": (6, 6)}, "t", 4, 5),
-            ("nearest", False, 6, 6, None, None),
+            ("nearest", False, 6, 6, None, None, False),
         )
         got = _interp_geometry({"scale_factor": (1.7, 1.3)}, "t", 4, 5)
         self.assertEqual(got[:4], ("nearest", False, 6, 6))
@@ -2070,13 +2133,122 @@ class TestInterpolate(unittest.TestCase):
         )
         for attrs in fallback:
             with self.subTest(attrs=attrs):
-                oh, ow, rh, rw = _interp_geometry(attrs, "t", 4, 5)[2:]
+                oh, ow, rh, rw = _interp_geometry(attrs, "t", 4, 5)[2:6]
                 self.assertEqual((oh, ow), (6, 6))
                 self.assertIsNone(rh)
                 self.assertIsNone(rw)
         with self.assertRaises(BackendCapabilityError):
             _interp_geometry(
                 {"size": (6, 6), "scale_factor": (1.7, 1.3)}, "t", 4, 5
+            )
+
+    def test_antialias_forward_matches_independent_implementation(self):
+        rng = np.random.default_rng(53)
+        cases = (
+            ((2, 3, 8, 9), {"size": (4, 5)}, "bilinear"),
+            ((2, 3, 8, 9), {"size": (4, 5)}, "bicubic"),
+            ((2, 3, 4, 5), {"size": (7, 6)}, "bilinear"),
+            ((2, 3, 4, 5), {"size": (7, 6)}, "bicubic"),
+            ((1, 2, 6, 6), {"size": (3, 9)}, "bilinear"),
+            ((2, 3, 9, 7), {"scale_factor": (0.5, 0.6)}, "bilinear"),
+            ((2, 3, 9, 7), {"scale_factor": (0.5, 0.6)}, "bicubic"),
+            ((2, 3, 9, 7),
+             {"scale_factor": (0.5, 0.6), "recompute_scale_factor": True},
+             "bilinear"),
+        )
+        for shape, kw, mode in cases:
+            with self.subTest(shape=shape, kw=kw, mode=mode):
+                xs = rng.standard_normal(shape)
+                g = Graph(f"aa_{mode}_{kw}")
+                x = g.input("x", f64[shape])
+                g.output(g.interpolate(x, mode=mode, antialias=True, **kw), "y")
+                got = _run(g, {"x": xs})["y"]
+                expect = _aa_reference(xs, mode=mode, **kw)
+                np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-9)
+
+    def test_antialias_bilinear_upsample_equals_plain(self):
+        # k = max(s, 1)：上采样时核不展宽，抗锯齿双线性应与普通双线性逐位相同。
+        rng = np.random.default_rng(59)
+        xs = rng.standard_normal((2, 3, 5, 6))
+        outs = []
+        for aa in (False, True):
+            g = Graph(f"aa_up_compare_{aa}")
+            x = g.input("x", f64[2, 3, 5, 6])
+            g.output(g.interpolate(x, size=(11, 9), mode="bilinear",
+                                   antialias=aa), "y")
+            outs.append(_run(g, {"x": xs})["y"])
+        np.testing.assert_allclose(outs[0], outs[1], rtol=0.0, atol=1e-12)
+
+    def test_antialias_forward_differs_from_plain_on_downsample(self):
+        # 缩小时核展宽，结果必须与普通双线性不同——否则说明 antialias 被忽略。
+        rng = np.random.default_rng(61)
+        xs = rng.standard_normal((1, 2, 9, 9))
+        vals = []
+        for aa in (False, True):
+            g = Graph(f"aa_down_compare_{aa}")
+            x = g.input("x", f64[1, 2, 9, 9])
+            g.output(g.interpolate(x, size=(3, 3), mode="bilinear",
+                                   antialias=aa), "y")
+            vals.append(_run(g, {"x": xs})["y"])
+        self.assertGreater(float(np.max(np.abs(vals[0] - vals[1]))), 1e-3)
+
+    def test_antialias_grad_matches_finite_difference(self):
+        rng = np.random.default_rng(67)
+        for mode in ("bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                xs = rng.standard_normal((1, 2, 4, 5))
+                g = Graph(f"aa_grad_{mode}")
+                x = g.input("x", f64[1, 2, 4, 5])
+                g.output(g.interpolate(x, size=(3, 3), mode=mode,
+                                       antialias=True), "y")
+                feed = {"x": xs}
+                ana = _analytic_grad(g, feed, ["x"])[0]
+                num = _numeric_grad(g, feed, "x")
+                np.testing.assert_allclose(ana, num, rtol=0.0, atol=1e-5)
+
+    def test_rejects_antialias_with_nearest(self):
+        g = Graph("aa_bad_nearest")
+        x = g.input("x", f64[1, 1, 4, 5])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, size=(3, 3), mode="nearest", antialias=True)
+
+    def test_rejects_antialias_with_align_corners(self):
+        g = Graph("aa_bad_align")
+        x = g.input("x", f64[1, 1, 4, 5])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, size=(3, 3), mode="bilinear",
+                          align_corners=True, antialias=True)
+
+    def test_antialias_device_geometry(self):
+        from aetherflow.backends.base import BackendCapabilityError
+        from aetherflow.backends.device_pool import _interp_geometry
+
+        got = _interp_geometry(
+            {"size": (4, 5), "mode": "bilinear", "antialias": True}, "t", 8, 9
+        )
+        self.assertEqual(got[:4], ("bilinear", False, 4, 5))
+        self.assertAlmostEqual(got[4], 8 / 4)
+        self.assertAlmostEqual(got[5], 9 / 5)
+        self.assertTrue(got[6])
+
+        got = _interp_geometry(
+            {"scale_factor": (0.5, 0.6), "mode": "bicubic", "antialias": True},
+            "t", 9, 7,
+        )
+        self.assertEqual(got[:2], ("bicubic", False))
+        self.assertAlmostEqual(got[4], 2.0)
+        self.assertAlmostEqual(got[5], 1.0 / 0.6)
+        self.assertTrue(got[6])
+
+        with self.assertRaises(BackendCapabilityError):
+            _interp_geometry(
+                {"size": (3, 3), "mode": "nearest", "antialias": True}, "t", 4, 5
+            )
+        with self.assertRaises(BackendCapabilityError):
+            _interp_geometry(
+                {"size": (3, 3), "mode": "bilinear", "align_corners": True,
+                 "antialias": True},
+                "t", 4, 5,
             )
 
     def test_rejects_bad_recompute_flag(self):

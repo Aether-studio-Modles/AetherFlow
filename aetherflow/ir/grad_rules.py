@@ -1104,6 +1104,7 @@ def _interpolate(ctx):
             "recompute_scale_factor",
             "mode",
             "align_corners",
+            "antialias",
         )
         if k in ctx.attrs
     }

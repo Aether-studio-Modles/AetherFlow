@@ -3594,3 +3594,57 @@ Winograd；HIP 仍未开放 winograd 实现。
 
 **明确没做**：`antialias`、三线性（5D）。`recompute_scale_factor` 是 PyTorch
 的 deprecated 参数，这里只做语义对齐，不向用户推荐。
+
+
+## 5.50 interpolate 的 antialias
+
+**探针结论（torch 2.13.0+cpu 实测；float64 numpy 模型在 14 个 case 上与
+torch 逐位一致，maxdiff ≤ 4.4e-16）**：
+- `antialias=True` 只允许 `bilinear` / `bicubic`；`nearest + antialias` 直接
+  报错。`align_corners=True + antialias=True` 在 torch 里能跑，但与统一模型
+  不符（maxdiff≈0.11）且官方未定义，本版**拒绝**而不是猜一个口径。
+- 每轴独立：给了 `scale_factor` 时 `s = 1/scale_factor`，否则 `s = in/out`；
+  `k = max(s, 1)`；半径 `radius = k`（bilinear）/ `2k`（bicubic）。
+- `src = s*(o+0.5) - 0.5`；bilinear 时 `src = max(src, 0)`，bicubic 不截断。
+- tap 取 `i ∈ [ceil(src-radius), floor(src+radius)]`，只保留 `0 <= i < in`，
+  权重 `kernel((i-src)/k)`，最后**除以权重代数和归一化**。
+- bilinear 核 `max(0, 1-|d|)`；bicubic AA 的 Keys 参数是 `a=-0.5`（非 AA 的
+  `a=-0.75` 不变）。
+- 上采样时 `k=max(s,1)` 让 bilinear AA 退化成标准双线性（逐位相同）；
+  bicubic AA 上采样仍与普通 bicubic 不同（0.0335）。
+- `recompute_scale_factor=True + antialias` 与显式 size 口径逐位相同。
+
+**做法**：
+- `ir/ops.py`：新增 `_interp_antialias`（bool 校验；nearest、align_corners=True
+  报错）、`_aa_kernel`、`_aa_tap_count = ceil(2*radius)+2`、`_aa_axis`（返回
+  定长 taps / weights，越界 tap 权重置 0 但下标夹到 `[0, in-1]`，权重按列和
+  归一化）；前向 / 反向 `attrs_schema` 与 doc 同步。
+- `ir/grad_rules.py`：反向透传 `antialias`，避免前向 AA、反向却按普通核。
+- `lower/kernels/interpolate.py`：新增 `interpolate_aa` / `interpolate_aa_backward`。
+  tap 数是构图期常量（`ceil(2*radius)+2`，编入 kernel cache key），运行期用
+  `For` 循环算 `raw = lo+i`、核值、有效性与夹取下标；前向双循环累加后除以
+  `hsum*wsum`，反向 `atomicAdd(g/(hsum*wsum) * wh * ww)`。越界 tap 权重为 0，
+  但读 / 原子加用夹取后的下标，避免越界访存。
+- `backends/cuda/codegen.py` 新增 `interpolate_aa_source` /
+  `interpolate_aa_backward_source`；`backends/device_pool.py` 新增
+  `_interp_antialias` / `_interp_aa_taps`，`_interp_geometry` 改返回 7 元组
+  （多一个 antialias），AA 时统一走浮点 `s` 口径（size 口径给 `in/out`，
+  scale 口径给 `1/scale`）。
+- conformance：`_interpolate` / `_interpolate_backward` 支持 `antialias`，新增
+  10 条形态（双线性 / 双三次的下采样与上采样、mixed axes、scale 口径、
+  recompute、3 条反向；interpolate 形态共 29 条）。
+- tests：独立变长 tap 的参考实现（与 IR 的定长数组写法不同）8 组对拍；
+  上采样与普通双线性逐位相同；下采样确与普通双线性不同；反向有限差分
+  （bilinear / bicubic，atol=1e-5）；拒绝 nearest + AA、align_corners + AA；
+  设备 `_interp_geometry` 的 AA 口径与拒绝纯逻辑单测。
+- README 算子行补 5.50 说明。
+
+**验证**（本机无 GPU，设备内核仍按既有口径只做渲染与单测）：
+- `tests.test_ops_extra.TestInterpolate` 35 条 OK。
+- `tests.test_conformance` 18 条 OK / skipped=4（新增 10 条 AA 形态，设备侧
+  在本机跳过，待有卡机器复跑）。
+- 全量回归 `4022 tests / OK / 499 skipped`（5.49 基线 4015 + 新增 7 条）；
+  ruff 0.17.6 通过。
+
+**明确没做**：三线性（5D）；AA + `align_corners=True` 明确拒绝而不是近似；
+设备真机只做渲染与单测（本机无 GPU），依赖 conformance 在有卡机器上复跑。

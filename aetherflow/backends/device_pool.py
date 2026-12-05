@@ -50,14 +50,49 @@ def _interp_recompute(attrs, where: str) -> bool:
     return raw
 
 
+def _interp_antialias(attrs, mode: str, align: bool, where: str) -> bool:
+    """``antialias``：只允许 bilinear / bicubic，且不支持角对齐。
+
+    与 ``ir/ops.py`` 的 ``_interp_antialias`` 同口径：nearest 没有可展宽的
+    滤波核；``align_corners=True`` 的语义 PyTorch 未定义，直接拒绝。
+    """
+    raw = attrs.get("antialias", False)
+    if not isinstance(raw, bool):
+        raise BackendCapabilityError(
+            f"{where} 的 antialias 必须是 bool，收到 {raw!r}"
+        )
+    if not raw:
+        return False
+    if mode == "nearest":
+        raise BackendCapabilityError(
+            f"{where} 的 nearest 模式不接受 antialias=True"
+        )
+    if align:
+        raise BackendCapabilityError(
+            f"{where} 的 antialias=True 只支持 align_corners=False"
+        )
+    return True
+
+
+def _interp_aa_taps(mode: str, s: float) -> int:
+    """抗锯齿的定长 tap 数，与 ``ir/ops.py`` 的 ``_aa_tap_count`` 同公式。"""
+    radius = (2.0 if mode == "bicubic" else 1.0) * max(s, 1.0)
+    return int(math.ceil(2.0 * radius)) + 2
+
+
 def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
-    """``(mode, align_corners, OH, OW, RH, RW)``；与 ``ir/ops.py`` 解析一致。
+    """``(mode, align_corners, OH, OW, RH, RW, antialias)``；与 ``ir/ops.py`` 一致。
 
     ``size`` 与 ``scale_factor`` 互斥（PyTorch 同样拒绝同时给出）。只有
     ``scale_factor`` 时按 ``floor(in * scale)`` 定输出尺寸，``RH/RW = 1/scale``
     供设备内核直接算坐标（PyTorch 默认口径，不是先换算成 size 再用 in/out）。
     ``recompute_scale_factor=True`` 或 ``align_corners=True`` 时 PyTorch 改回
     size 口径，此时 ``RH/RW`` 返回 None，内核走 size 的整数坐标路径。
+
+    ``antialias=True`` 时坐标一律走浮点 ``s`` 口径（核宽随 ``s`` 展宽），
+    所以 ``RH/RW`` 始终给出：size 口径下是 ``in/out``，scale 口径下是
+    ``1/scale``。``recompute_scale_factor=True`` 时输出按 scale 定、坐标按
+    ``in/out``，与参考层一致。
     """
     mode = attrs.get("mode", "nearest")
     if mode not in ("nearest", "bilinear", "bicubic"):
@@ -73,6 +108,7 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
         raise BackendCapabilityError(
             f"{where} 的 nearest 模式不接受 align_corners=True"
         )
+    antialias = _interp_antialias(attrs, mode, align, where)
     scale = _interp_scale(attrs, where)
     raw = attrs.get("size")
     if raw is not None:
@@ -92,7 +128,9 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
             )
         if oh < 1 or ow < 1:
             raise BackendCapabilityError(f"{where} 的 size 必须 >= 1，收到 {(oh, ow)}")
-        return mode, align, oh, ow, None, None
+        if antialias:
+            return mode, align, oh, ow, in_h / oh, in_w / ow, True
+        return mode, align, oh, ow, None, None, False
     if scale is None:
         raise BackendCapabilityError(
             f"{where} 需要 size 或 scale_factor，二者至少要给一个"
@@ -105,8 +143,10 @@ def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
             f"输入 {(in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
         )
     if align or _interp_recompute(attrs, where):
-        return mode, align, oh, ow, None, None
-    return mode, align, oh, ow, 1.0 / scale[0], 1.0 / scale[1]
+        if antialias:
+            return mode, align, oh, ow, in_h / oh, in_w / ow, True
+        return mode, align, oh, ow, None, None, False
+    return mode, align, oh, ow, 1.0 / scale[0], 1.0 / scale[1], antialias
 
 
 class _PoolMixin:
@@ -519,7 +559,9 @@ class _PoolMixin:
                 f"{self._LABEL}的 interpolate 要求 NCHW 秩 4，收到 {x.shape}"
             )
         n, c, h, w = (int(v) for v in x.shape)
-        mode, align, oh, ow, rh, rw = _interp_geometry(attrs, "interpolate", h, w)
+        mode, align, oh, ow, rh, rw, antialias = _interp_geometry(
+            attrs, "interpolate", h, w
+        )
         use_scale = rh is not None
 
         out = cp.empty((n, c, oh, ow), dtype=x.dtype)
@@ -528,7 +570,17 @@ class _PoolMixin:
             return out
 
         suffix = "_scale" if use_scale else ""
-        if mode == "nearest":
+        if antialias:
+            # tap 数是构图期常量（由 k=max(s,1) 与核半径决定），必须进缓存键，
+            # 否则不同缩放比之间会复用错误的循环次数。
+            nh = _interp_aa_taps(mode, rh)
+            nw = _interp_aa_taps(mode, rw)
+            key = f"interpolate_aa_{mode}_h{nh}w{nw}"
+            func = "interpolate_aa"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_aa_source(mode, nh, nw), x.dtype
+            )
+        elif mode == "nearest":
             key = func = "interpolate_nearest"
             key += suffix
             render = lambda: self.codegen.render(  # noqa: E731
@@ -588,7 +640,7 @@ class _PoolMixin:
                 f"必须是 NCHW 四元组，收到 {shape}"
             )
         n, c, h, w = shape
-        mode, align, oh, ow, rh, rw = _interp_geometry(
+        mode, align, oh, ow, rh, rw, antialias = _interp_geometry(
             attrs, "interpolate_backward", h, w
         )
         use_scale = rh is not None
@@ -603,7 +655,15 @@ class _PoolMixin:
             return dx
 
         suffix = "_scale" if use_scale else ""
-        if mode == "nearest":
+        if antialias:
+            nh = _interp_aa_taps(mode, rh)
+            nw = _interp_aa_taps(mode, rw)
+            key = f"interpolate_aa_{mode}_h{nh}w{nw}_backward"
+            func = "interpolate_aa_backward"
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_aa_backward_source(mode, nh, nw), dy.dtype
+            )
+        elif mode == "nearest":
             key = func = "interpolate_nearest_backward"
             key += suffix
             render = lambda: self.codegen.render(  # noqa: E731
