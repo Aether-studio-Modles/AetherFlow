@@ -3495,3 +3495,63 @@ Winograd；HIP 仍未开放 winograd 实现。
 
 
 
+
+
+## 5.48 interpolate 的 scale_factor
+
+**问题**：5.351 / 5.47 的 `interpolate` 只接受 `size`，`scale_factor` 在构图期
+被拒。PyTorch 的默认口径（`recompute_scale_factor=None/False`）并不等价于
+"先算 size 再用 in/out 坐标"，非整数 scale 下两者坐标不同；按 size 换算会让
+输出与 `F.interpolate` 对不上。
+
+**探针结论（本机 torch 2.13 实测）**：
+- 输出尺寸 = `floor(in * scale)`：`in=5,s=1.7 -> 8`、`4,0.6 -> 2`、`7,3 -> 21`。
+- 默认口径用 `scale = 1/scale_factor`（double 算完落 float32）直接参与坐标：
+  - nearest：`src = scale * dst`，再夹到 `[0, in-1]`；
+  - bilinear：`src = scale*(dst+0.5) - 0.5`，负值截到 0；
+  - bicubic：同 bilinear 但不截断（`i0 = floor(src)`）。
+- `recompute_scale_factor=True` 才等价于"先换算成 size"。默认不是它。
+- **`align_corners=True` 时 PyTorch 的 `area_pixel_compute_scale` 忽略
+  scale_factor**，直接返回 `(in-1)/(out-1)`——与 size 口径完全一致，因此
+  align 情形复用原有整数坐标内核，不传 scale。
+- 参考实现用 float32 坐标 + float64 权重，与 torch 的 max|diff| 在 1e-6 量级
+  （浮点舍入）。
+
+**做法**：
+- 参考语义 `ir/ops.py`：`_interp_size` 未给 size 时返回 None；新增
+  `_interp_scale`（正有限标量或长度 1/2 序列）与 `_interp_target`
+  （size 优先，否则 `floor(in*scale)`，要求静态 H/W 且输出 >=1）；`_interp_axis`
+  与 `_cubic_axis` 加 `scale` 参数（`np.float32(1/s)`，nearest 的 `floor(sf*dst)`、
+  双线性的 `sf*(dst+0.5)-0.5` 再截下界）；`_ref_interpolate*` 在
+  `align_corners=True` 时把 scale 置 None。
+- 内核算子 `lower/kernels/interpolate.py`：`_params(scale)` /
+  `_backward_params(scale)` 末尾追加 `Scalar("float", "SH/SW")`；新增
+  `_nearest_index_scale`（`(int)(SH*oh)`）、`_bilinear_index_scale`
+  （`src = SH*(oh+0.5f)-0.5f`，负值 If 置 0）与 `_cubic_index_head`
+  （scale 分支 `i0 = (int)floorf(src)`）；6 个 kernel 构造函数加 `scale` 参数。
+  `codegen.py` 的 6 个 `*_source` 同步透传。
+- 调度 `device_pool.py`：`_interp_geometry(attrs, where, in_h, in_w)` 返回
+  `(mode, align, OH, OW, RH, RW)`，RH/RW 为 `1/scale`（size 或 align 时为
+  None）；scale 时缓存键加 `_scale` 后缀、参数末尾追加
+  `np.float32(rh), np.float32(rw)`；align 情形自动落回 size 内核。
+- conformance：`_interpolate` / `_interpolate_backward` 支持 `scale_factor`，
+  输出形状按 `floor(in*s)` 推导；新增 nearest / bilinear / bicubic /
+  align / 反向缩小 / 反向最近邻 6 条形态。
+- README 算子行补 5.48 说明，并把 `scale_factor` 从"显式拒绝"里去掉。
+
+**验证**：
+- 临时探针脚本（已删）三份：输出尺寸与三态 `recompute`、公式 f32/f64 变体、
+  参考实现对拍 torch（10 组 scale 形态 + 错误路径），前向 / 反向均在 1e-6
+  量级。
+- `tests/test_ops_extra.py`：独立 numpy 实现同步成 f32 坐标口径，nearest /
+  bilinear / bicubic 前向 `atol=1e-6`；`align_corners=True` + scale 与显式
+  size 逐位相同；bilinear / bicubic 梯度对中心差分；nearest 梯度总和 =
+  dy 元素数；常量图不变；负 / 零 / inf / nan / bool / 空序列 / 三维序列 /
+  字符串 scale、符号 H/W、输出 <1 均显式报错。
+- `RunConformance` 的 16 条 interpolate 形态（含新增 6 条）全部 executed、
+  err=0；`tests/test_conformance.py` OK（skipped=4）。
+- 全量回归 `4009 tests / OK / 499 skipped`（基线 4001 + 新增 8 条测试）；
+  ruff 0.17.6 通过。
+
+**明确没做**：三线性（5D）、`antialias`；scale 仍要求静态 H/W（输出尺寸必须
+构图期确定）；CUDA 真机只做渲染与单测，本机无 GPU，按既有口径跳过。

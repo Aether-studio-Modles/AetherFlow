@@ -20,10 +20,13 @@ scale）：
 
 from __future__ import annotations
 
+from typing import Optional
+
 from ..kernel import (
     Assign,
     AtomicAdd,
     Bin,
+    Call,
     Cast,
     Cond,
     Expr,
@@ -42,8 +45,8 @@ from .common import _flat_loop
 from .image import _image_slice, _split_output_index, _tap_at
 
 
-def _params() -> tuple:
-    return (
+def _params(scale: bool = False) -> tuple:
+    base = (
         Tensor("x"),
         Tensor("out", read_only=False),
         Scalar("int", "C"),
@@ -53,10 +56,15 @@ def _params() -> tuple:
         Scalar("int", "OW"),
         Scalar("long long", "total"),
     )
+    if scale:
+        # SH/SW 是 1/scale_factor，已在宿主侧按 double 算好再落成 float：
+        # 与参考实现的 float32 坐标逐位同路。
+        return base + (Scalar("float", "SH"), Scalar("float", "SW"))
+    return base
 
 
-def _backward_params() -> tuple:
-    return (
+def _backward_params(scale: bool = False) -> tuple:
+    base = (
         Tensor("dy"),
         Tensor("dx", read_only=False),
         Scalar("int", "C"),
@@ -66,6 +74,9 @@ def _backward_params() -> tuple:
         Scalar("int", "OW"),
         Scalar("long long", "total"),
     )
+    if scale:
+        return base + (Scalar("float", "SH"), Scalar("float", "SW"))
+    return base
 
 
 def _index_expr(ih: Expr, iw: Expr) -> Expr:
@@ -259,67 +270,96 @@ def _clamp_index(expr: Expr, cap: Expr) -> Expr:
     )
 
 
-def _cubic_axis(
-    prefix: str,
-    out_var: str,
-    in_dim: str,
-    out_dim: str,
-    *,
-    align_corners: bool,
+def _nearest_index_scale(
+    prefix: str, out_var: str, in_dim: str, scale_var: str
 ) -> tuple:
-    """一个轴的 ``num/den -> t 与四个 tap / 权重`` 语句序列。
+    """``ih = (int)(SH * oh)``，再夹到 ``[0, H-1]``。
 
-    坐标分子分母与双线性相同，但**不做双线性的截断**：``i0`` 用 floor，
-    四个 tap ``i0-1..i0+2`` 各自夹取。权重是 Keys 核 ``a=-0.75``：
-
-    ``w0 = a*t*u^2``、``w1 = ((a+2)t - (a+3))t^2 + 1``、
-    ``w2`` 同 ``w1`` 换 ``u = 1-t``、``w3 = a*t^2*u``，其中
-    ``u = 1-t``。四个权重恒和为 1。
+    PyTorch 的最近邻在给出 scale_factor 时用 ``scale * dst``（不是 in/out）；
+    乘积非负，C 的 ``(int)`` 截断即 floor。
     """
-    if align_corners:
-        num = Let(
-            "long long",
-            prefix + "num",
+    cap = Bin("-", Var(in_dim), Num("1"))
+    raw = Cast(
+        "int", Paren(Bin("*", Var(scale_var), Cast("float", Var(out_var))))
+    )
+    return (
+        Let(
+            "int",
+            prefix,
+            Cond(
+                Bin(">", raw, cap),
+                cap,
+                Cond(Bin("<", raw, Num("0")), Num("0"), raw),
+            ),
+        ),
+    )
+
+
+def _bilinear_index_scale(
+    prefix: str, out_var: str, in_dim: str, scale_var: str
+) -> tuple:
+    """``src = SH*(oh+0.5) - 0.5``，下界截到 0，再拆 ``i0 / lam / i1``。"""
+    cap = Bin("-", Var(in_dim), Num("1"))
+    src = Let(
+        "float",
+        prefix + "src",
+        Bin(
+            "-",
             Bin(
                 "*",
-                Cast("long long", Var(out_var)),
-                Paren(Bin("-", Var(in_dim), Num("1"))),
+                Var(scale_var),
+                Paren(Bin("+", Cast("float", Var(out_var)), Num("0.5f"))),
             ),
-        )
-        den = Let(
+            Num("0.5f"),
+        ),
+    )
+    return (
+        src,
+        If(
+            Bin("<", Var(prefix + "src"), Num("0.f")),
+            (Assign(Var(prefix + "src"), Num("0.f")),),
+        ),
+        Let(
             "int",
-            prefix + "den",
-            Cond(
-                Bin(">", Var(out_dim), Num("1")),
-                Bin("-", Var(out_dim), Num("1")),
-                Num("1"),
-            ),
-        )
-    else:
-        num = Let(
-            "long long",
-            prefix + "num",
+            prefix + "0",
+            _clamp_index(Cast("int", Paren(Var(prefix + "src"))), cap),
+        ),
+        Let(
+            "float",
+            prefix + "lam",
             Bin(
                 "-",
-                Bin(
-                    "*",
-                    Paren(
-                        Bin(
-                            "+",
-                            Bin("*", Cast("long long", Var(out_var)), Num("2")),
-                            Num("1"),
-                        )
-                    ),
-                    Var(in_dim),
-                ),
-                Var(out_dim),
+                Var(prefix + "src"),
+                Cast("float", Var(prefix + "0")),
             ),
-        )
-        den = Let("int", prefix + "den", Bin("*", Num("2"), Var(out_dim)))
+        ),
+        Let(
+            "int",
+            prefix + "1",
+            Bin(
+                "+",
+                Var(prefix + "0"),
+                Paren(
+                    Cond(
+                        Bin(
+                            "<",
+                            Paren(Bin("+", Var(prefix + "0"), Num("1"))),
+                            Var(in_dim),
+                        ),
+                        Num("1"),
+                        Num("0"),
+                    )
+                ),
+            ),
+        ),
+    )
 
-    cap = Bin("-", Var(in_dim), Num("1"))
-    t = Var(prefix + "t")
-    u = Var(prefix + "u")
+
+def _cubic_index_head(prefix: str, num: Let, den: Let) -> tuple:
+    """``num/den -> i0 / rem / t``：双三次坐标的统一收尾。
+
+    ``i0`` 用 floor（``_floor_div``）：``src`` 为负时 C 的向零截断会选错格。
+    """
     return (
         num,
         den,
@@ -358,6 +398,108 @@ def _cubic_axis(
                 Cast("float", Var(prefix + "den")),
             ),
         ),
+    )
+
+
+def _cubic_axis(
+    prefix: str,
+    out_var: str,
+    in_dim: str,
+    out_dim: str,
+    *,
+    align_corners: bool,
+    scale: Optional[str] = None,
+) -> tuple:
+    """一个轴的 ``num/den -> t 与四个 tap / 权重`` 语句序列。
+
+    坐标分子分母与双线性相同，但**不做双线性的截断**：``i0`` 用 floor，
+    四个 tap ``i0-1..i0+2`` 各自夹取。权重是 Keys 核 ``a=-0.75``：
+
+    ``w0 = a*t*u^2``、``w1 = ((a+2)t - (a+3))t^2 + 1``、
+    ``w2`` 同 ``w1`` 换 ``u = 1-t``、``w3 = a*t^2*u``，其中
+    ``u = 1-t``。四个权重恒和为 1。
+    """
+    if scale is not None:
+        # scale_factor 口径：src = (oh + 0.5) / scale - 0.5（SH 已是 1/s）；
+        # 双三次不截断负坐标，i0 用 floorf。
+        head = (
+            Let(
+                "float",
+                prefix + "src",
+                Bin(
+                    "-",
+                    Bin(
+                        "*",
+                        Var(scale),
+                        Paren(
+                            Bin("+", Cast("float", Var(out_var)), Num("0.5f"))
+                        ),
+                    ),
+                    Num("0.5f"),
+                ),
+            ),
+            Let(
+                "int",
+                prefix + "0",
+                Cast("int", Paren(Call("floorf", (Var(prefix + "src"),)))),
+            ),
+            Let(
+                "float",
+                prefix + "t",
+                Bin(
+                    "-",
+                    Var(prefix + "src"),
+                    Cast("float", Var(prefix + "0")),
+                ),
+            ),
+        )
+    elif align_corners:
+        num = Let(
+            "long long",
+            prefix + "num",
+            Bin(
+                "*",
+                Cast("long long", Var(out_var)),
+                Paren(Bin("-", Var(in_dim), Num("1"))),
+            ),
+        )
+        den = Let(
+            "int",
+            prefix + "den",
+            Cond(
+                Bin(">", Var(out_dim), Num("1")),
+                Bin("-", Var(out_dim), Num("1")),
+                Num("1"),
+            ),
+        )
+        head = _cubic_index_head(prefix, num, den)
+    else:
+        num = Let(
+            "long long",
+            prefix + "num",
+            Bin(
+                "-",
+                Bin(
+                    "*",
+                    Paren(
+                        Bin(
+                            "+",
+                            Bin("*", Cast("long long", Var(out_var)), Num("2")),
+                            Num("1"),
+                        )
+                    ),
+                    Var(in_dim),
+                ),
+                Var(out_dim),
+            ),
+        )
+        den = Let("int", prefix + "den", Bin("*", Num("2"), Var(out_dim)))
+        head = _cubic_index_head(prefix, num, den)
+
+    cap = Bin("-", Var(in_dim), Num("1"))
+    t = Var(prefix + "t")
+    u = Var(prefix + "u")
+    return head + (
         Let("float", prefix + "u", Bin("-", Num("1.f"), t)),
         Let(
             "int",
@@ -442,17 +584,27 @@ def _cubic_axis(
     )
 
 
-def interpolate_nearest() -> Kernel:
+def interpolate_nearest(*, scale: bool = False) -> Kernel:
     """一个线程一个输出格，取最近邻源点。"""
+    ih = (
+        _nearest_index_scale("ih", "oh", "H", "SH")
+        if scale
+        else (_nearest_index("ih", "oh", "H", "OH"),)
+    )
+    iw = (
+        _nearest_index_scale("iw", "ow", "W", "SW")
+        if scale
+        else (_nearest_index("iw", "ow", "W", "OW"),)
+    )
     return Kernel(
         name="interpolate_nearest",
-        params=_params(),
+        params=_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
+            + (_image_slice("x"),)
+            + ih
+            + iw
             + (
-                _image_slice("x"),
-                _nearest_index("ih", "oh", "H", "OH"),
-                _nearest_index("iw", "ow", "W", "OW"),
                 Store(
                     "out",
                     Var("idx"),
@@ -463,18 +615,24 @@ def interpolate_nearest() -> Kernel:
     )
 
 
-def interpolate_bilinear(*, align_corners: bool) -> Kernel:
+def interpolate_bilinear(
+    *, align_corners: bool, scale: bool = False
+) -> Kernel:
     """一个线程一个输出格，四角加权。
 
     权重按 ``lh0*lw0, lh0*lw, lh*lw0, lh*lw`` 展开；``i1`` 已截断到
     ``in-1``，落点越界时对应权重为 0，不会读出界。
     """
-    axis_h = _bilinear_index(
-        "hi", "oh", "H", "OH", align_corners=align_corners
-    )
-    axis_w = _bilinear_index(
-        "wi", "ow", "W", "OW", align_corners=align_corners
-    )
+    if scale:
+        axis_h = _bilinear_index_scale("hi", "oh", "H", "SH")
+        axis_w = _bilinear_index_scale("wi", "ow", "W", "SW")
+    else:
+        axis_h = _bilinear_index(
+            "hi", "oh", "H", "OH", align_corners=align_corners
+        )
+        axis_w = _bilinear_index(
+            "wi", "ow", "W", "OW", align_corners=align_corners
+        )
     acc = Bin(
         "+",
         Bin(
@@ -506,7 +664,7 @@ def interpolate_bilinear(*, align_corners: bool) -> Kernel:
     )
     return Kernel(
         name="interpolate_bilinear",
-        params=_params(),
+        params=_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
             + (_image_slice("x"),)
@@ -533,14 +691,22 @@ def interpolate_bilinear(*, align_corners: bool) -> Kernel:
     )
 
 
-def interpolate_bicubic(*, align_corners: bool) -> Kernel:
+def interpolate_bicubic(
+    *, align_corners: bool, scale: bool = False
+) -> Kernel:
     """一个线程一个输出格，4x4 支撑加权。
 
     四个 tap 已夹在 ``[0, in-1]``，边界格会重复取同一个像素；权重仍按
     原始（可能为负的）源坐标计算，Keys 核权重和为 1，常量图保持不变。
     """
-    axis_h = _cubic_axis("hi", "oh", "H", "OH", align_corners=align_corners)
-    axis_w = _cubic_axis("wi", "ow", "W", "OW", align_corners=align_corners)
+    sh = "SH" if scale else None
+    sw = "SW" if scale else None
+    axis_h = _cubic_axis(
+        "hi", "oh", "H", "OH", align_corners=align_corners, scale=sh
+    )
+    axis_w = _cubic_axis(
+        "wi", "ow", "W", "OW", align_corners=align_corners, scale=sw
+    )
     rows = []
     for k in range(4):
         term = None
@@ -559,7 +725,7 @@ def interpolate_bicubic(*, align_corners: bool) -> Kernel:
     )
     return Kernel(
         name="interpolate_bicubic",
-        params=_params(),
+        params=_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
             + (_image_slice("x"),)
@@ -571,17 +737,27 @@ def interpolate_bicubic(*, align_corners: bool) -> Kernel:
     )
 
 
-def interpolate_nearest_backward() -> Kernel:
+def interpolate_nearest_backward(*, scale: bool = False) -> Kernel:
     """把每个 dy 原子加回它的源点。"""
+    ih = (
+        _nearest_index_scale("ih", "oh", "H", "SH")
+        if scale
+        else (_nearest_index("ih", "oh", "H", "OH"),)
+    )
+    iw = (
+        _nearest_index_scale("iw", "ow", "W", "SW")
+        if scale
+        else (_nearest_index("iw", "ow", "W", "OW"),)
+    )
     return Kernel(
         name="interpolate_nearest_backward",
-        params=_backward_params(),
+        params=_backward_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
+            + (_image_slice("dx", const=False),)
+            + ih
+            + iw
             + (
-                _image_slice("dx", const=False),
-                _nearest_index("ih", "oh", "H", "OH"),
-                _nearest_index("iw", "ow", "W", "OW"),
                 AtomicAdd(
                     "base",
                     _index_expr(Var("ih"), Var("iw")),
@@ -592,17 +768,23 @@ def interpolate_nearest_backward() -> Kernel:
     )
 
 
-def interpolate_bilinear_backward(*, align_corners: bool) -> Kernel:
+def interpolate_bilinear_backward(
+    *, align_corners: bool, scale: bool = False
+) -> Kernel:
     """把 dy 按四角权重原子加回源点。"""
-    axis_h = _bilinear_index(
-        "hi", "oh", "H", "OH", align_corners=align_corners
-    )
-    axis_w = _bilinear_index(
-        "wi", "ow", "W", "OW", align_corners=align_corners
-    )
+    if scale:
+        axis_h = _bilinear_index_scale("hi", "oh", "H", "SH")
+        axis_w = _bilinear_index_scale("wi", "ow", "W", "SW")
+    else:
+        axis_h = _bilinear_index(
+            "hi", "oh", "H", "OH", align_corners=align_corners
+        )
+        axis_w = _bilinear_index(
+            "wi", "ow", "W", "OW", align_corners=align_corners
+        )
     return Kernel(
         name="interpolate_bilinear_backward",
-        params=_backward_params(),
+        params=_backward_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
             + (_image_slice("dx", const=False),)
@@ -633,14 +815,22 @@ def interpolate_bilinear_backward(*, align_corners: bool) -> Kernel:
     )
 
 
-def interpolate_bicubic_backward(*, align_corners: bool) -> Kernel:
+def interpolate_bicubic_backward(
+    *, align_corners: bool, scale: bool = False
+) -> Kernel:
     """把 dy 按 4x4 权重原子加回源点。
 
     边界处多个 tap 会夹到同一个输入格，16 条原子加必须都在：合并成一条
     会丢掉重复命中项的累加。
     """
-    axis_h = _cubic_axis("hi", "oh", "H", "OH", align_corners=align_corners)
-    axis_w = _cubic_axis("wi", "ow", "W", "OW", align_corners=align_corners)
+    sh = "SH" if scale else None
+    sw = "SW" if scale else None
+    axis_h = _cubic_axis(
+        "hi", "oh", "H", "OH", align_corners=align_corners, scale=sh
+    )
+    axis_w = _cubic_axis(
+        "wi", "ow", "W", "OW", align_corners=align_corners, scale=sw
+    )
     adds = []
     for k in range(4):
         for l in range(4):
@@ -657,7 +847,7 @@ def interpolate_bicubic_backward(*, align_corners: bool) -> Kernel:
             )
     return Kernel(
         name="interpolate_bicubic_backward",
-        params=_backward_params(),
+        params=_backward_params(scale),
         body=_flat_loop(
             _split_output_index("ow", "oh", "OW", "OH")
             + (_image_slice("dx", const=False),)

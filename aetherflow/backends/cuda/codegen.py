@@ -2900,34 +2900,49 @@ def adaptive_avg_pool2d_backward_template() -> str:
     return ADAPTIVE_AVGPOOL2D_BACKWARD_SRC
 
 
-def interpolate_nearest_source() -> Kernel:
-    """最近邻插值的 L2 描述（生产路径）。"""
-    return interpolate_nearest()
+def interpolate_nearest_source(scale: bool = False) -> Kernel:
+    """最近邻插值的 L2 描述（生产路径）。
+
+    ``scale=True`` 时坐标用 ``1/scale_factor``（见 ``_params(scale)``）。
+    """
+    return interpolate_nearest(scale=scale)
 
 
-def interpolate_bilinear_source(align_corners: bool = False) -> Kernel:
-    """双线性插值的 L2 描述（生产路径）；``align_corners`` 决定坐标公式。"""
-    return interpolate_bilinear(align_corners=align_corners)
+def interpolate_bilinear_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
+    """双线性插值的 L2 描述（生产路径）；``align_corners`` 决定坐标公式。
+
+    ``align_corners=True`` 时 PyTorch 忽略 ``scale_factor``，调用方不会传
+    ``scale=True``；这里保留参数只为与调度侧签名对齐。
+    """
+    return interpolate_bilinear(align_corners=align_corners, scale=scale)
 
 
-def interpolate_bicubic_source(align_corners: bool = False) -> Kernel:
+def interpolate_bicubic_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
     """双三次插值的 L2 描述（生产路径）；4x4 支撑、Keys 核 a=-0.75。"""
-    return interpolate_bicubic(align_corners=align_corners)
+    return interpolate_bicubic(align_corners=align_corners, scale=scale)
 
 
-def interpolate_nearest_backward_source() -> Kernel:
+def interpolate_nearest_backward_source(scale: bool = False) -> Kernel:
     """最近邻插值反向的 L2 描述（生产路径）。"""
-    return interpolate_nearest_backward()
+    return interpolate_nearest_backward(scale=scale)
 
 
-def interpolate_bilinear_backward_source(align_corners: bool = False) -> Kernel:
+def interpolate_bilinear_backward_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
     """双线性插值反向的 L2 描述（生产路径）。"""
-    return interpolate_bilinear_backward(align_corners=align_corners)
+    return interpolate_bilinear_backward(align_corners=align_corners, scale=scale)
 
 
-def interpolate_bicubic_backward_source(align_corners: bool = False) -> Kernel:
+def interpolate_bicubic_backward_source(
+    align_corners: bool = False, scale: bool = False
+) -> Kernel:
     """双三次插值反向的 L2 描述（生产路径）。"""
-    return interpolate_bicubic_backward(align_corners=align_corners)
+    return interpolate_bicubic_backward(align_corners=align_corners, scale=scale)
 
 
 def im2col_source(layout: str = "nchw") -> Kernel:

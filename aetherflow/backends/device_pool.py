@@ -2,13 +2,50 @@
 
 from __future__ import annotations
 
+import math
+
 from .base import BackendCapabilityError
 import numpy as np
 from .device_shared import _pair, _pool_flags, _pool_out_dim
 
 
-def _interp_geometry(attrs, where: str) -> tuple:
-    """``(mode, align_corners, OH, OW)``；与 ``ir/ops.py`` 的解析逐字一致。"""
+def _interp_scale(attrs, where: str):
+    """``scale_factor`` -> ``(SH, SW)``；未给出返回 None。
+
+    与 ``ir/ops.py`` 的解析逐字一致：正有限标量或长度 1/2 的序列。
+    """
+    if "scale_factor" not in attrs:
+        return None
+    raw = attrs["scale_factor"]
+    if isinstance(raw, bool):
+        raise BackendCapabilityError(
+            f"{where} 的 scale_factor 必须是正数，收到 {raw!r}"
+        )
+    if isinstance(raw, (int, float)):
+        sh = sw = float(raw)
+    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
+        sh = float(raw[0])
+        sw = float(raw[-1])
+    else:
+        raise BackendCapabilityError(
+            f"{where} 的 scale_factor 必须是数值或长度 1/2 的序列，收到 {raw!r}"
+        )
+    for s in (sh, sw):
+        if not math.isfinite(s) or s <= 0.0:
+            raise BackendCapabilityError(
+                f"{where} 的 scale_factor 必须是正有限数，收到 {(sh, sw)}"
+            )
+    return sh, sw
+
+
+def _interp_geometry(attrs, where: str, in_h: int, in_w: int) -> tuple:
+    """``(mode, align_corners, OH, OW, RH, RW)``；与 ``ir/ops.py`` 解析一致。
+
+    ``size`` 优先。只有 ``scale_factor`` 时按 ``floor(in * scale)`` 定输出尺寸，
+    ``RH/RW = 1/scale`` 供设备内核直接算坐标（PyTorch 默认口径，不是先换算
+    成 size 再用 in/out）。``align_corners=True`` 时 PyTorch 忽略 scale，
+    此时 ``RH/RW`` 返回 None，内核走 size 的整数坐标路径。
+    """
     mode = attrs.get("mode", "nearest")
     if mode not in ("nearest", "bilinear", "bicubic"):
         raise BackendCapabilityError(
@@ -23,19 +60,35 @@ def _interp_geometry(attrs, where: str) -> tuple:
         raise BackendCapabilityError(
             f"{where} 的 nearest 模式不接受 align_corners=True"
         )
+    scale = _interp_scale(attrs, where)
     raw = attrs.get("size")
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        oh = ow = int(raw)
-    elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
-        oh = int(raw[0])
-        ow = int(raw[-1])
-    else:
+    if raw is not None:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            oh = ow = int(raw)
+        elif isinstance(raw, (tuple, list)) and len(raw) in (1, 2):
+            oh = int(raw[0])
+            ow = int(raw[-1])
+        else:
+            raise BackendCapabilityError(
+                f"{where} 的 size 必须是 int 或长度 1/2 的序列，收到 {raw!r}"
+            )
+        if oh < 1 or ow < 1:
+            raise BackendCapabilityError(f"{where} 的 size 必须 >= 1，收到 {(oh, ow)}")
+        return mode, align, oh, ow, None, None
+    if scale is None:
         raise BackendCapabilityError(
-            f"{where} 的 size 必须是 int 或长度 1/2 的序列，收到 {raw!r}"
+            f"{where} 需要 size 或 scale_factor，二者至少要给一个"
         )
+    oh = int(math.floor(in_h * scale[0]))
+    ow = int(math.floor(in_w * scale[1]))
     if oh < 1 or ow < 1:
-        raise BackendCapabilityError(f"{where} 的 size 必须 >= 1，收到 {(oh, ow)}")
-    return mode, align, oh, ow
+        raise BackendCapabilityError(
+            f"{where} 的 scale_factor 使输出尺寸为 {(oh, ow)}；"
+            f"输入 {(in_h, in_w)} 与该 scale 会得到空输出，请改用 size"
+        )
+    if align:
+        return mode, align, oh, ow, None, None
+    return mode, align, oh, ow, 1.0 / scale[0], 1.0 / scale[1]
 
 
 class _PoolMixin:
@@ -447,36 +500,43 @@ class _PoolMixin:
             raise BackendCapabilityError(
                 f"{self._LABEL}的 interpolate 要求 NCHW 秩 4，收到 {x.shape}"
             )
-        mode, align, oh, ow = _interp_geometry(attrs, "interpolate")
         n, c, h, w = (int(v) for v in x.shape)
+        mode, align, oh, ow, rh, rw = _interp_geometry(attrs, "interpolate", h, w)
+        use_scale = rh is not None
 
         out = cp.empty((n, c, oh, ow), dtype=x.dtype)
         total = int(out.size)
         if total == 0:
             return out
 
+        suffix = "_scale" if use_scale else ""
         if mode == "nearest":
             key = func = "interpolate_nearest"
-            source = self.codegen.interpolate_nearest_source
-            render = lambda: self.codegen.render(source(), x.dtype)  # noqa: E731
+            key += suffix
+            render = lambda: self.codegen.render(  # noqa: E731
+                self.codegen.interpolate_nearest_source(scale=use_scale), x.dtype
+            )
         elif mode == "bicubic":
-            key = "interpolate_bicubic" + ("_ac" if align else "_half")
+            key = "interpolate_bicubic" + ("_ac" if align else "_half") + suffix
             func = "interpolate_bicubic"
             render = lambda: self.codegen.render(  # noqa: E731
-                self.codegen.interpolate_bicubic_source(align), x.dtype
+                self.codegen.interpolate_bicubic_source(align, scale=use_scale),
+                x.dtype,
             )
         else:
             # 两个 align_corners 口径各编译一份：缓存键带后缀，但源码里的
             # extern "C" 符号名是同一个（每个变体独立模块），取函数要用它。
-            key = "interpolate_bilinear" + ("_ac" if align else "_half")
+            key = "interpolate_bilinear" + ("_ac" if align else "_half") + suffix
             func = "interpolate_bilinear"
             render = lambda: self.codegen.render(  # noqa: E731
-                self.codegen.interpolate_bilinear_source(align), x.dtype
+                self.codegen.interpolate_bilinear_source(align, scale=use_scale),
+                x.dtype,
             )
 
         dtype_key = self._kind(x)
         kernel = self._kernel((key, dtype_key), render, func)
         block, grid = self._grid(key, total)
+        extra = (np.float32(rh), np.float32(rw)) if use_scale else ()
         kernel(
             (grid,),
             (block,),
@@ -489,7 +549,8 @@ class _PoolMixin:
                 np.int32(oh),
                 np.int32(ow),
                 np.int64(total),
-            ),
+            )
+            + extra,
         )
         return out
 
@@ -502,7 +563,6 @@ class _PoolMixin:
         """
         cp = self.cp
         dy = self._contig(args[0])
-        mode, align, oh, ow = _interp_geometry(attrs, "interpolate_backward")
         shape = tuple(int(d) for d in attrs["input_shape"])
         if len(shape) != 4:
             raise BackendCapabilityError(
@@ -510,6 +570,10 @@ class _PoolMixin:
                 f"必须是 NCHW 四元组，收到 {shape}"
             )
         n, c, h, w = shape
+        mode, align, oh, ow, rh, rw = _interp_geometry(
+            attrs, "interpolate_backward", h, w
+        )
+        use_scale = rh is not None
         if tuple(dy.shape) != (n, c, oh, ow):
             raise BackendCapabilityError(
                 f"interpolate_backward 的 dy 形状应为 {(n, c, oh, ow)}，收到 {dy.shape}"
@@ -520,27 +584,33 @@ class _PoolMixin:
         if total == 0:
             return dx
 
+        suffix = "_scale" if use_scale else ""
         if mode == "nearest":
             key = func = "interpolate_nearest_backward"
+            key += suffix
             render = lambda: self.codegen.render(  # noqa: E731
-                self.codegen.interpolate_nearest_backward_source(), dy.dtype
+                self.codegen.interpolate_nearest_backward_source(scale=use_scale),
+                dy.dtype,
             )
         elif mode == "bicubic":
-            key = "interpolate_bicubic_backward" + ("_ac" if align else "_half")
+            key = "interpolate_bicubic_backward" + ("_ac" if align else "_half") + suffix
             func = "interpolate_bicubic_backward"
             render = lambda: self.codegen.render(  # noqa: E731
-                self.codegen.interpolate_bicubic_backward_source(align), dy.dtype
+                self.codegen.interpolate_bicubic_backward_source(align, scale=use_scale),
+                dy.dtype,
             )
         else:
-            key = "interpolate_bilinear_backward" + ("_ac" if align else "_half")
+            key = "interpolate_bilinear_backward" + ("_ac" if align else "_half") + suffix
             func = "interpolate_bilinear_backward"
             render = lambda: self.codegen.render(  # noqa: E731
-                self.codegen.interpolate_bilinear_backward_source(align), dy.dtype
+                self.codegen.interpolate_bilinear_backward_source(align, scale=use_scale),
+                dy.dtype,
             )
 
         dtype_key = self._kind(dy)
         kernel = self._kernel((key, dtype_key), render, func)
         block, grid = self._grid(key, total)
+        extra = (np.float32(rh), np.float32(rw)) if use_scale else ()
         kernel(
             (grid,),
             (block,),
@@ -553,7 +623,8 @@ class _PoolMixin:
                 np.int32(oh),
                 np.int32(ow),
                 np.int64(total),
-            ),
+            )
+            + extra,
         )
         return dx
 

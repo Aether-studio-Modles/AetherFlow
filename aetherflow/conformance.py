@@ -1538,16 +1538,31 @@ def _repeat_interleave(shape: tuple = (2, 3, 4), axis: int = 1, repeats: int = 3
     return build
 
 
+def _interp_out(shape: tuple, size, scale_factor) -> tuple:
+    """由 size 或 scale_factor 推出输出 (OH, OW)：与 ``ir/ops.py`` 同口径。"""
+    if size is not None:
+        return int(size[0]), int(size[1])
+    return (
+        int(math.floor(shape[2] * scale_factor[0])),
+        int(math.floor(shape[3] * scale_factor[1])),
+    )
+
+
 def _interpolate(
     shape: tuple = (2, 3, 4, 5),
     size: tuple = (7, 6),
     mode: str = "bilinear",
     align_corners: bool = False,
+    scale_factor=None,
 ):
     def build(rng):
         g = Graph("interpolate")
         x = g.input("x", f32[shape])
-        attrs = {"size": list(size), "mode": mode}
+        attrs = {"mode": mode}
+        if scale_factor is None:
+            attrs["size"] = list(size)
+        else:
+            attrs["scale_factor"] = list(scale_factor)
         if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate", [x], attrs), "y")
@@ -1563,17 +1578,23 @@ def _interpolate_backward(
     size: tuple = (7, 6),
     mode: str = "bilinear",
     align_corners: bool = False,
+    scale_factor=None,
 ):
     def build(rng):
         g = Graph("interpolate_backward")
         n, c = input_shape[0], input_shape[1]
-        dy_shape = (n, c, size[0], size[1])
+        use_size = None if scale_factor is not None else size
+        oh, ow = _interp_out((n, c) + tuple(input_shape[2:]), use_size, scale_factor)
+        dy_shape = (n, c, oh, ow)
         dy = g.input("dy", f32[dy_shape])
         attrs = {
             "input_shape": list(input_shape),
-            "size": list(size),
             "mode": mode,
         }
+        if scale_factor is None:
+            attrs["size"] = list(size)
+        else:
+            attrs["scale_factor"] = list(scale_factor)
         if mode != "nearest":
             attrs["align_corners"] = align_corners
         g.output(g.add_node("interpolate_backward", [dy], attrs), "dx")
@@ -2595,6 +2616,28 @@ def default_cases() -> List[Case]:
         _case("interpolate_backward_nearest",
               _interpolate_backward(size=(8, 11), mode="nearest"),
               note="最近邻反向：重复采样同一源点，必须累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_scale_nearest",
+              _interpolate(scale_factor=(1.7, 1.3), mode="nearest"),
+              note="scale_factor：输出 floor(in*s)，坐标用 1/s*dst 而非 in/out"),
+        _case("interpolate_scale_bilinear",
+              _interpolate(scale_factor=(1.7, 1.3)),
+              note="非整数 scale：默认口径不复算成 size，坐标必须是 1/s*(dst+0.5)-0.5"),
+        _case("interpolate_scale_bicubic",
+              _interpolate(scale_factor=(1.7, 1.3), mode="bicubic"),
+              note="双三次 + scale：4x4 支撑与负权重，且坐标按 1/s 直接算"),
+        _case("interpolate_scale_align_corners",
+              _interpolate(scale_factor=(1.7, 1.3), align_corners=True),
+              note="align_corners=True 时 PyTorch 忽略 scale，坐标回到 (in-1)/(out-1)"),
+        _case("interpolate_backward_scale_bilinear",
+              _interpolate_backward(input_shape=(2, 3, 4, 5),
+                                    scale_factor=(0.6, 0.7)),
+              note="scale 缩小反向：多个输出格命中同一输入格，必须累加；顺序不固定",
+              deterministic=False),
+        _case("interpolate_backward_scale_nearest",
+              _interpolate_backward(input_shape=(2, 3, 4, 5),
+                                    scale_factor=(1.7, 1.3), mode="nearest"),
+              note="最近邻 scale 反向：重复采样同一源点，必须累加；顺序不固定",
               deterministic=False),
         _case("topk_mask_last", _topk_mask(), rtol=0.0, atol=0.0,
               note="路由掩码：输出 0/1，必须精确相等；同值按下标小者优先（稳定排序）"),

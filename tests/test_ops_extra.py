@@ -1770,26 +1770,46 @@ class TestRepeatInterleave(unittest.TestCase):
             g.repeat_interleave(x, repeats=2, axis=0)
 
 
-def _interp_reference(x, size, mode="bilinear", align_corners=False):
+def _interp_reference(x, size=None, mode="bilinear", align_corners=False,
+                      scale_factor=None):
     """独立写的插值实现（浮点坐标），不调用参考后端。
 
     与 IR 的整数口径是两条不同的算法路径：如果两边都写错成同一个公式，
-    对拍就失去意义。
+    对拍就失去意义。``scale_factor`` 给出时输出尺寸按 ``floor(in*s)``，
+    坐标用 ``1/s``（float32），这与 PyTorch 默认口径一致。
     """
-    oh, ow = size
+    if scale_factor is None:
+        oh, ow = size
+        sh = sw = None
+    else:
+        oh = int(np.floor(x.shape[2] * scale_factor[0]))
+        ow = int(np.floor(x.shape[3] * scale_factor[1]))
+        if align_corners:
+            # PyTorch 的 align_corners=True 忽略 scale_factor。
+            sh = sw = None
+        else:
+            sh = np.float32(1.0 / scale_factor[0])
+            sw = np.float32(1.0 / scale_factor[1])
+
+    def scaled_src(out_dim, s):
+        dst = np.arange(out_dim, dtype=np.float32)
+        return s * (dst + np.float32(0.5)) - np.float32(0.5)
 
     if mode == "bicubic":
         # 独立路径：浮点源坐标、不截断（边界 tap 夹取）、Keys 核 a=-0.75。
         # 与 IR 的整数分子/分母 + floor 是两条算法路径。
-        def baxis(in_dim, out_dim):
-            dst = np.arange(out_dim, dtype=np.float64)
-            if align_corners:
-                if out_dim > 1:
-                    src = dst * (in_dim - 1) / (out_dim - 1)
-                else:
-                    src = np.zeros_like(dst)
+        def baxis(in_dim, out_dim, s):
+            if s is not None:
+                src = scaled_src(out_dim, s).astype(np.float64)
             else:
-                src = (dst + 0.5) * in_dim / out_dim - 0.5
+                dst = np.arange(out_dim, dtype=np.float64)
+                if align_corners:
+                    if out_dim > 1:
+                        src = dst * (in_dim - 1) / (out_dim - 1)
+                    else:
+                        src = np.zeros_like(dst)
+                else:
+                    src = (dst + 0.5) * in_dim / out_dim - 0.5
             i0 = np.floor(src).astype(np.int64)
             t = src - i0
             taps = [np.clip(i0 + k, 0, in_dim - 1) for k in (-1, 0, 1, 2)]
@@ -1803,8 +1823,8 @@ def _interp_reference(x, size, mode="bilinear", align_corners=False):
             )
             return taps, weights
 
-        htaps, hw = baxis(x.shape[2], oh)
-        wtaps, ww = baxis(x.shape[3], ow)
+        htaps, hw = baxis(x.shape[2], oh, sh)
+        wtaps, ww = baxis(x.shape[3], ow, sw)
         xf = x.astype(np.float64)
         out = np.zeros((x.shape[0], x.shape[1], oh, ow), dtype=np.float64)
         for k in range(4):
@@ -1816,25 +1836,35 @@ def _interp_reference(x, size, mode="bilinear", align_corners=False):
                 )
         return out
 
-    def axis(in_dim, out_dim):
+    def axis(in_dim, out_dim, s):
         if mode == "nearest":
-            idx = (np.arange(out_dim) * (in_dim / out_dim)).astype(np.int64)
-            return idx, idx, None
-        dst = np.arange(out_dim, dtype=np.float64)
-        if align_corners:
-            if out_dim > 1:
-                src = dst * (in_dim - 1) / (out_dim - 1)
+            if s is not None:
+                idx = np.floor(
+                    s * np.arange(out_dim, dtype=np.float32)
+                ).astype(np.int64)
+                idx = np.clip(idx, 0, in_dim - 1)
             else:
-                src = np.zeros_like(dst)
+                idx = (np.arange(out_dim) * (in_dim / out_dim)).astype(np.int64)
+            return idx, idx, None
+        if s is not None:
+            src = np.maximum(scaled_src(out_dim, s), np.float32(0.0))
+            src = src.astype(np.float64)
         else:
-            src = np.clip(
-                (dst + 0.5) * in_dim / out_dim - 0.5, 0.0, float(in_dim - 1)
-            )
+            dst = np.arange(out_dim, dtype=np.float64)
+            if align_corners:
+                if out_dim > 1:
+                    src = dst * (in_dim - 1) / (out_dim - 1)
+                else:
+                    src = np.zeros_like(dst)
+            else:
+                src = np.clip(
+                    (dst + 0.5) * in_dim / out_dim - 0.5, 0.0, float(in_dim - 1)
+                )
         i0 = np.floor(src).astype(np.int64)
         return i0, np.minimum(i0 + 1, in_dim - 1), src - i0
 
-    h0, h1, lh = axis(x.shape[2], oh)
-    w0, w1, lw = axis(x.shape[3], ow)
+    h0, h1, lh = axis(x.shape[2], oh, sh)
+    w0, w1, lw = axis(x.shape[3], ow, sw)
     rows = h0[:, None]
     cols = w0[None, :]
     if mode == "nearest":
@@ -1893,6 +1923,94 @@ class TestInterpolate(unittest.TestCase):
                 got = _run(g, {"x": xs})["y"]
                 expect = _interp_reference(xs, (7, 6), mode, align)
                 np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-9)
+
+    def test_scale_forward_matches_independent_implementation(self):
+        rng = np.random.default_rng(35)
+        xs = rng.standard_normal((2, 3, 4, 5))
+        sf = (1.7, 1.3)
+        for mode in ("nearest", "bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                g = Graph(f"interp_scale_{mode}")
+                x = g.input("x", f64[2, 3, 4, 5])
+                g.output(g.interpolate(x, scale_factor=sf, mode=mode), "y")
+                got = _run(g, {"x": xs})["y"]
+                # floor(in*s)：(4, 5) * (1.7, 1.3) -> (6, 6)
+                self.assertEqual(got.shape, (2, 3, 6, 6))
+                expect = _interp_reference(xs, mode=mode, scale_factor=sf)
+                np.testing.assert_allclose(got, expect, rtol=0.0, atol=1e-6)
+
+    def test_scale_align_corners_ignores_scale(self):
+        # align_corners=True 时 PyTorch 忽略 scale_factor：坐标用 (in-1)/(out-1)，
+        # 因此与显式 size=(6, 6) 是同一条路径。
+        rng = np.random.default_rng(36)
+        xs = rng.standard_normal((1, 1, 4, 5))
+        for mode in ("bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                outs = []
+                for attrs in ({"scale_factor": (1.7, 1.3)}, {"size": (6, 6)}):
+                    g = Graph(f"interp_scale_ac_{mode}_{len(attrs)}")
+                    x = g.input("x", f64[1, 1, 4, 5])
+                    g.output(
+                        g.interpolate(x, mode=mode, align_corners=True, **attrs),
+                        "y",
+                    )
+                    outs.append(_run(g, {"x": xs})["y"])
+                np.testing.assert_allclose(outs[0], outs[1], rtol=0.0, atol=1e-12)
+
+    def test_scale_gradient_matches_numeric(self):
+        rng = np.random.default_rng(37)
+        xs = rng.standard_normal((1, 2, 4, 5))
+        for mode in ("bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                g = Graph(f"interp_scale_grad_{mode}")
+                x = g.input("x", f64[1, 2, 4, 5])
+                g.output(g.interpolate(x, scale_factor=(1.7, 1.3), mode=mode), "y")
+                (dx,) = _analytic_grad(g, {"x": xs}, ["x"])
+                np.testing.assert_allclose(
+                    dx, _numeric_grad(g, {"x": xs}, "x"), atol=1e-5
+                )
+
+    def test_scale_nearest_gradient_counts_repeats(self):
+        rng = np.random.default_rng(38)
+        xs = rng.standard_normal((1, 1, 4, 5))
+        g = Graph("interp_scale_nearest_grad")
+        x = g.input("x", f64[1, 1, 4, 5])
+        g.output(g.interpolate(x, scale_factor=(1.7, 1.3), mode="nearest"), "y")
+        (dx,) = _analytic_grad(g, {"x": xs}, ["x"])
+        # 最近邻每个输出格恰好命中一个源点：梯度总和等于 dy 元素数。
+        self.assertAlmostEqual(float(dx.sum()), 36.0)
+
+    def test_scale_keeps_constant_image(self):
+        xs = np.full((1, 2, 4, 5), 0.75)
+        for mode in ("nearest", "bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                g = Graph(f"interp_scale_const_{mode}")
+                x = g.input("x", f64[1, 2, 4, 5])
+                g.output(g.interpolate(x, scale_factor=(1.7, 1.3), mode=mode), "y")
+                got = _run(g, {"x": xs})["y"]
+                np.testing.assert_allclose(
+                    got, np.full((1, 2, 6, 6), 0.75), rtol=0.0, atol=1e-6
+                )
+
+    def test_rejects_bad_scale_factor(self):
+        for bad in (0, -1.5, float("inf"), float("nan"), True,
+                    (0.0, 1.0), (1.0, 2.0, 3.0), "big"):
+            g = Graph(f"interp_bad_scale_{bad!r}")
+            x = g.input("x", f64[1, 1, 4, 4])
+            with self.assertRaises((TypeError, ValueError)):
+                g.interpolate(x, scale_factor=bad, mode="bilinear")
+
+    def test_scale_requires_static_hw(self):
+        g = Graph("interp_scale_symbolic")
+        x = g.input("x", f64[1, 1, "H", 4])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, scale_factor=1.5, mode="bilinear")
+
+    def test_rejects_scale_with_empty_output(self):
+        g = Graph("interp_scale_empty")
+        x = g.input("x", f64[1, 1, 4, 4])
+        with self.assertRaises(ValueError):
+            g.interpolate(x, scale_factor=0.1, mode="bilinear")
 
     def test_align_corners_changes_the_result(self):
         rng = np.random.default_rng(32)
