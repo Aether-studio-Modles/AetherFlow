@@ -223,13 +223,17 @@ class _ConvMixin:
             # M40 上测到 cuBLAS 的 im2col 路径反超（g2 0.47×、g4 0.81×），
             # 而 HIP 上同一形状是直算核更快；跨厂商没有统一结论，想省列矩阵
             # 就显式指定 conv_impl="grouped"。im2col 仍是默认回落路径。
-            if impl in ("tiled", "implicit", "winograd", "winograd_fused"):
+            if impl in ("tiled", "winograd", "winograd_fused"):
                 raise BackendCapabilityError(
                     f"conv2d 的 {impl} 内核只支持 groups=1；"
-                    "分组卷积请用 conv_impl='auto'、'grouped' 或 'im2col'"
+                    "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
                 )
             if impl == "grouped" or (impl == "auto" and groups == c):
                 kernel_kind = "grouped"
+            elif impl == "implicit":
+                # 5.44：分组隐式逐组调用。NCHW 的通道切片天然连续，
+                # ascontiguousarray 不会真的拷贝。
+                kernel_kind = "implicit"
             else:
                 kernel_kind = "im2col"
         elif impl == "winograd":
@@ -287,6 +291,15 @@ class _ConvMixin:
                 bias_fused = True
             else:
                 out = self._conv2d_im2col(x, weight, **dims)
+        elif kernel_kind == "implicit":
+            # 5.44：分组隐式逐组跑，再沿输出通道拼回；bias 留到最后统一广播
+            out = cp.empty((n, o, ho, wo), dtype=x.dtype)
+            for gi in range(groups):
+                xs = cp.ascontiguousarray(x[:, gi * cg : (gi + 1) * cg])
+                ws = weight[gi * og : (gi + 1) * og]
+                out[:, gi * og : (gi + 1) * og] = self._conv2d_implicit(
+                    xs, ws, None, **dims
+                )
         else:
             # 逐组跑 im2col + GEMM，再沿输出通道拼回。depthwise
             # （groups == C == O）走的就是这条路径：正确性优先，
@@ -348,10 +361,10 @@ class _ConvMixin:
             dtype=x.dtype,
             layout="nhwc",
         )
-        if impl not in ("auto", "tiled", "im2col", "grouped"):
+        if impl not in ("auto", "tiled", "im2col", "grouped", "implicit"):
             raise BackendCapabilityError(
-                "conv2d 的 NHWC 内核只有分块直算、im2col 与分组直算"
-                "（conv_impl='tiled' / 'im2col' / 'grouped' / 'auto'），"
+                "conv2d 的 NHWC 内核只有分块直算、im2col、分组直算与隐式 GEMM"
+                "（conv_impl='tiled' / 'im2col' / 'grouped' / 'implicit' / 'auto'），"
                 f"收到 conv_impl={impl!r}；请改用 layout='nchw'"
             )
         x = self._contig(x)
@@ -404,15 +417,30 @@ class _ConvMixin:
             if impl == "tiled":
                 raise BackendCapabilityError(
                     "conv2d 的 NHWC 分块核只支持 groups=1；"
-                    "分组卷积请用 conv_impl='auto'、'grouped' 或 'im2col'"
+                    "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
                 )
-            if impl == "grouped" or (x.dtype != cp.float16 and impl != "im2col"):
+            if impl == "grouped" or (x.dtype != cp.float16 and impl == "auto"):
                 # f32 的 auto / grouped 与 f16 的显式 grouped：一次内核覆盖
                 # 全部组，写回融 bias（5.43 起直算核按存储宽度生成，f16 可用）
                 out = self._conv2d_grouped(
                     x, weight, bias, groups=groups, layout="nhwc", **dims
                 )
                 bias = None
+            elif impl == "implicit":
+                # 5.44：隐式 GEMM 逐组调用。组内通道在 NHWC 里不连续，先拷贝
+                # 成组内连续的视图（与 im2col 分支同一代价），省掉列矩阵。
+                if x.dtype == cp.float16:
+                    raise BackendCapabilityError(
+                        "conv2d 的 NHWC 隐式 GEMM 只支持 float32；"
+                        "f16 请用 conv_impl='auto'、'im2col' 或 'grouped'"
+                    )
+                out = cp.empty((n, ho, wo, o), dtype=x.dtype)
+                for gi in range(groups):
+                    xs = cp.ascontiguousarray(x[..., gi * cg : (gi + 1) * cg])
+                    ws = weight[gi * og : (gi + 1) * og]
+                    out[..., gi * og : (gi + 1) * og] = self._conv2d_implicit(
+                        xs, ws, None, layout="nhwc", **dims
+                    )
             else:
                 # f16 或显式 im2col：逐组 GEMM，再沿通道拼回（同 NCHW 的做法）
                 out = cp.empty((n, ho, wo, o), dtype=x.dtype)
@@ -423,13 +451,17 @@ class _ConvMixin:
                         xs, ws, **dims
                     )
         elif x.dtype == cp.float16:
-            # 分块核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
-            if impl == "tiled":
+            # 分块核与隐式核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
+            if impl in ("tiled", "implicit"):
                 raise BackendCapabilityError(
-                    "conv2d 的 NHWC 分块核只支持 float32；"
+                    f"conv2d 的 NHWC {impl} 内核只支持 float32；"
                     "f16 请用 conv_impl='auto' 或 'im2col'"
                 )
             out = self._conv2d_im2col_nhwc(x, weight, **dims)
+        elif impl == "implicit":
+            # 5.44：显式指定才走隐式 GEMM；auto 不赌未做 NHWC A/B 的选择
+            out = self._conv2d_implicit(x, weight, bias, layout="nhwc", **dims)
+            bias = None
         elif self._use_tiled_conv(impl=impl, **dims):
             return self._conv2d_tiled(x, weight, bias, layout="nhwc", **dims)
         else:
@@ -591,7 +623,28 @@ class _ConvMixin:
         return "im2col"
 
     def _conv2d_implicit(
-        self, x, weight, bias, *, n, c, h, w, o, kh, kw, ho, wo, sh, sw, ph, pw, dh, dw, k
+        self,
+        x,
+        weight,
+        bias,
+        *,
+        n,
+        c,
+        h,
+        w,
+        o,
+        kh,
+        kw,
+        ho,
+        wo,
+        sh,
+        sw,
+        ph,
+        pw,
+        dh,
+        dw,
+        k,
+        layout="nchw",
     ):
         """隐式 GEMM 卷积：输入窗口与权重一起 staging 进 shared。
 
@@ -602,7 +655,12 @@ class _ConvMixin:
 
         ``bias`` 的处理与分块核一致：传一个有效指针占位，由 ``has_bias`` 决定
         是否读它，写回时就地累加。
+
+        ``layout="nhwc"``（5.44）只换输出形状与内核寻址，分块、共享内存与
+        累加顺序不变。分组仍由调用方逐组切片，这里看到的 ``c`` / ``o`` 是
+        组内口径。
         """
+        nhwc = layout == "nhwc"
         cp = self.cp
         tiling = plan_conv_implicit(
             kh=kh,
@@ -617,11 +675,18 @@ class _ConvMixin:
             cb=self._conv_cb,
         )
 
-        out = cp.empty((n, o, ho, wo), dtype=x.dtype)
+        out = (
+            cp.empty((n, ho, wo, o), dtype=x.dtype)
+            if nhwc
+            else cp.empty((n, o, ho, wo), dtype=x.dtype)
+        )
+        tag = "conv2d_implicit_nhwc" if nhwc else "conv2d_implicit"
         kernel = self._kernel(
-            ("conv2d_implicit", self._kind(x)),
-            lambda: self.codegen.render(self.codegen.conv2d_implicit_source(), x.dtype),
-            "conv2d_implicit",
+            (tag, self._kind(x)),
+            lambda: self.codegen.render(
+                self.codegen.conv2d_implicit_source(layout=layout), x.dtype
+            ),
+            tag,
         )
         bp = x if bias is None else self._contig(bias)
         kernel(

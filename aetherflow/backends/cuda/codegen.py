@@ -2950,20 +2950,22 @@ def conv2d_tiled_template() -> str:
 def conv2d_grouped_source(layout: str = "nchw") -> Kernel:
     """分组 / depthwise 卷积的 L2 描述（生产路径，5.165）。
 
-    与分块核、隐式核一样不做 dtype 参数化：全程 ``float``，f16 走 im2col。
-    ``layout="nhwc"``（5.42）只改输出展平的分解顺序与输入像素步长，分组与
-    权重语义不变。
+    与分块核、隐式核一样不做 dtype 参数化：f32 全程 ``float``；f16 由
+    5.43 起按存储宽度生成（``unsigned short`` + ``af_ld_h`` / ``af_st_h``），
+    累加仍是 float。``layout="nhwc"``（5.42）只改输出展平的分解顺序与输入
+    像素步长，分组与权重语义不变。
     """
     return conv2d_grouped(layout=layout)
 
 
-def conv2d_implicit_source() -> Kernel:
+def conv2d_implicit_source(layout: str = "nchw") -> Kernel:
     """隐式 GEMM 卷积的 L2 描述：输入窗口也进 shared。
 
     与 :func:`conv2d_tiled_source` 一样不做 dtype 参数化，模板里的 ``%T%``
-    不出现，两种 dtype 打印出的源码相同。
+    不出现，两种 dtype 打印出的源码相同。``layout="nhwc"``（5.44）只改
+    输入像素与输出通道的寻址，窗口 staging 与累加顺序不变。
     """
-    return conv2d_implicit()
+    return conv2d_implicit(layout=layout)
 
 
 def winograd_weight_source() -> Kernel:

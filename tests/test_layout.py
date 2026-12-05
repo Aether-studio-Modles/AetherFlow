@@ -424,6 +424,64 @@ class TestHipNativeNHWC(unittest.TestCase):
             np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
         )
 
+    def test_nhwc_conv_implicit_matches_nchw(self):
+        """5.44：NHWC 隐式 GEMM 只换输入像素与输出通道寻址，结果与 NCHW 一致。"""
+        data = _RNG.standard_normal((2, 3, 8, 8)).astype(np.float32)
+        weight = _RNG.standard_normal((4, 3, 3, 3)).astype(np.float32)
+        bias = _RNG.standard_normal((4,)).astype(np.float32)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (2, 8, 8, 3) if layout == "nhwc" else (2, 3, 8, 8)
+            x = g.input("x", f32[shape])
+            w = g.input("w", f32[4, 3, 3, 3])
+            b = g.input("b", f32[4])
+            attrs = {"stride": 1, "padding": 1}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, b, **attrs), "y")
+            return g
+
+        backend = HipBackend(conv_impl="implicit")
+        want = backend.execute(build(), {"x": data, "w": weight, "b": bias})["y"]
+        got = backend.execute(
+            build("nhwc"),
+            {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight, "b": bias},
+        )["y"]
+        self.assertEqual(got.shape, (2, 8, 8, 4))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
+        )
+
+    def test_nhwc_grouped_conv_implicit_matches_nchw(self):
+        """5.44：分组隐式逐组调用，NHWC 与 NCHW 结果一致（含 bias）。"""
+        data = _RNG.standard_normal((2, 4, 8, 8)).astype(np.float32)
+        weight = _RNG.standard_normal((6, 2, 3, 3)).astype(np.float32)
+        bias = _RNG.standard_normal((6,)).astype(np.float32)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (2, 8, 8, 4) if layout == "nhwc" else (2, 4, 8, 8)
+            x = g.input("x", f32[shape])
+            w = g.input("w", f32[6, 2, 3, 3])
+            b = g.input("b", f32[6])
+            attrs = {"stride": 1, "padding": 1, "groups": 2}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, b, **attrs), "y")
+            return g
+
+        backend = HipBackend(conv_impl="implicit")
+        want = backend.execute(build(), {"x": data, "w": weight, "b": bias})["y"]
+        got = backend.execute(
+            build("nhwc"),
+            {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight, "b": bias},
+        )["y"]
+        self.assertEqual(got.shape, (2, 8, 8, 6))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
+        )
+
     def test_nhwc_conv_float16_falls_back_to_im2col(self):
         """f16 没有 NHWC 分块核，auto 回退 im2col，与 NCHW f16 结果一致。"""
         data = _RNG.standard_normal((2, 3, 8, 8)).astype(np.float16)

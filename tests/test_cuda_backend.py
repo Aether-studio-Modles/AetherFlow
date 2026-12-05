@@ -1799,21 +1799,35 @@ class TestCudaConvImplicit(unittest.TestCase):
                 },
             )
 
-    def test_rejects_groups(self):
-        g = Graph()
-        x = g.input("x", f32[(1, 4, 6, 6)])
-        w = g.input("w", f32[(4, 2, 3, 3)])
-        g.output(
-            g.add_node("conv2d", [x, w], {"groups": 2, "padding": (1, 1)}), "y"
-        )
-        with self.assertRaises(BackendCapabilityError):
-            self.implicit.execute(
-                g,
-                {
-                    "x": np.zeros((1, 4, 6, 6), dtype=np.float32),
-                    "w": np.zeros((4, 2, 3, 3), dtype=np.float32),
-                },
-            )
+    def test_grouped_implicit_matches_im2col(self):
+        """5.44：分组隐式逐组调用，与逐组 im2col 结果一致（bias 最后统一加）。"""
+        for bias in (False, True):
+            with self.subTest(bias=bias):
+                g = Graph()
+                x = g.input("x", f32[(1, 4, 6, 6)])
+                w = g.input("w", f32[(4, 2, 3, 3)])
+                args = [x, w]
+                rng = np.random.default_rng(0)
+                feed = {
+                    "x": rng.standard_normal((1, 4, 6, 6)).astype(np.float32),
+                    "w": (rng.standard_normal((4, 2, 3, 3)) * 0.3).astype(np.float32),
+                }
+                if bias:
+                    b = g.input("b", f32[4])
+                    args.append(b)
+                    feed["b"] = rng.standard_normal(4).astype(np.float32)
+                g.output(
+                    g.add_node(
+                        "conv2d", args, {"groups": 2, "padding": (1, 1)}
+                    ),
+                    "y",
+                )
+                np.testing.assert_allclose(
+                    self.implicit.execute(g, feed)["y"],
+                    self.im2col.execute(g, feed)["y"],
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
 
 
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 cupy 与 CUDA 设备")

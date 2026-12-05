@@ -3355,5 +3355,34 @@ NHWC 下显式 `conv_impl="grouped"` 被拒绝，NCHW 下则被**静默**改成 
 NHWC 分块核仍不支持分组；隐式 / Winograd / cuDNN 的 NHWC 仍未补。
 
 
+## 5.44 NHWC 隐式 GEMM（含分组）
+
+**问题**：分块直算与 im2col 都有 NHWC 版，隐式 GEMM 仍只有 NCHW。K 落在
+(32, 400] 的目标形状在 NHWC 图上只能退回逐 batch im2col，物化列矩阵。
+
+**做法**：
+- 内核：`conv2d_implicit(layout="nhwc")` 只换两处寻址——输入像素按
+  `((ih*W+iw)*C + c)` 取（`Paren` 显式补齐，`cstyle` 的 `Bin` 打印不按优先级
+  加括号），输出按 `((n*HO+ho)*WO+wo)*O+oc` 写回；窗口 staging、K 分块与
+  累加逻辑逐字不变。内核名带 `_nhwc` 后缀，与其它布局版一致。
+- 入口：NHWC 白名单加入 `implicit`；groups=1 时显式 `implicit` 直接走隐式核
+  （bias 融进写回）；分组时逐组 `ascontiguousarray` 切出组内连续视图再调用
+  （与逐组 im2col 同一代价），最后沿输出通道拼回、bias 统一广播。
+- NCHW 侧的对称放开：分组 implicit 不再被拒，逐组切片（通道天然连续、零拷贝）。
+- auto 不变：NHWC 的 auto 仍不选 implicit（缺同形状 A/B），NCHW 判据不动。
+
+**验证**：
+- `tests/test_nhwc_native.py`：隐式核渲染断言（输入 `* C`、输出 `* O + oc`），
+  NHWC 单组 / 分组 / f16 拒绝三条入口分派，NCHW 分组 implicit 与 f16 拒绝。
+- `tests/test_layout.py`：真机 `HipBackend(conv_impl="implicit")` 的 NHWC vs
+  NCHW 单组与分组对拍（含 bias），本地无 GPU 按既有口径跳过。
+- `tests/test_cuda_backend.py`：原「隐式拒绝 groups」改为「分组隐式与逐组
+  im2col 一致」，bias 有/无两侧都测。
+- 全量回归 `3992 tests / OK / 497 skipped`；ruff 通过。
+
+**明确没做**：f16 隐式仍被入口拒绝（核内累加器与参数类型固定为 float）；
+NHWC 的 auto 不选隐式；Winograd / cuDNN 仍只有 NCHW。
+
+
 
 

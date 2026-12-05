@@ -19,7 +19,12 @@ import numpy as np
 from aetherflow.backends.base import BackendCapabilityError
 from aetherflow.backends.cuda import codegen
 from aetherflow.backends.device_backend import DeviceBackend
-from aetherflow.lower.kernels.conv import conv2d_grouped, conv2d_tiled, im2col
+from aetherflow.lower.kernels.conv import (
+    conv2d_grouped,
+    conv2d_implicit,
+    conv2d_tiled,
+    im2col,
+)
 from aetherflow.lower.kernels.pool import avgpool2d, maxpool2d
 from aetherflow.tuning.signature import conv2d_signature
 
@@ -129,6 +134,22 @@ class TestKernelDescriptions(unittest.TestCase):
         self.assertIn("avgpool2d_nhwc", nhwc)
         self.assertIn("count_include_pad", nhwc)
 
+    def test_implicit_kernel_follows_layout(self):
+        """5.44：隐式 GEMM 的输入像素寻址与输出写回按布局切换。"""
+        nchw = _src(conv2d_implicit())
+        nhwc = _src(conv2d_implicit(layout="nhwc"))
+        self.assertIn("conv2d_implicit", nchw)
+        self.assertNotIn("conv2d_implicit_nhwc", nchw)
+        self.assertIn("conv2d_implicit_nhwc", nhwc)
+        # 输入：NCHW 通道在外（* H * W），NHWC 像素在外（* C）
+        self.assertIn("(long long)n * C * H * W", nchw)
+        self.assertIn("(long long)n * H * W * C", nhwc)
+        self.assertIn("(long long)(c0 + cc) * H * W", nchw)
+        self.assertIn("(long long)((ih0 + ki * DH) * W + iw_base + j) * C", nhwc)
+        # 输出：NCHW 通道在 HO/WO 之外，NHWC 在最后
+        self.assertIn("+ oc) * HO * WO", nchw)
+        self.assertIn("* O + oc", nhwc)
+
 
 class TestSignature(unittest.TestCase):
     """布局进签名：同一形状的两种排列不能共用调优结果。"""
@@ -153,6 +174,10 @@ def _bare(**overrides):
     backend = object.__new__(DeviceBackend)
     backend.cp = np
     backend.conv_impl = "auto"
+    # 分块 / 隐式核的 tiling 旋钮：未设置时用 plan 的默认值
+    backend._conv_tile = None
+    backend._conv_roc = None
+    backend._conv_cb = None
     for key, value in overrides.items():
         setattr(backend, key, value)
     return backend
@@ -164,11 +189,12 @@ class TestEntryRefusals(unittest.TestCase):
     def _call(self, backend, x, weight, **attrs):
         return backend._conv2d_nhwc(x, weight, None, attrs)
 
-    def test_non_tiled_impl_is_refused(self):
+    def test_unknown_impl_is_refused(self):
+        """NHWC 只认这五种实现；Winograd 等仍只有 NCHW。"""
         x = np.zeros((1, 8, 8, 3), np.float32)
         weight = np.zeros((4, 3, 3, 3), np.float32)
         with self.assertRaises(BackendCapabilityError) as ctx:
-            self._call(_bare(conv_impl="implicit"), x, weight)
+            self._call(_bare(conv_impl="winograd"), x, weight)
         self.assertIn("NHWC", str(ctx.exception))
         self.assertIn("nchw", str(ctx.exception))
 
@@ -293,6 +319,56 @@ class TestEntryRefusals(unittest.TestCase):
         self.assertEqual(out.dtype, np.float16)
         self.assertEqual(out.shape, (1, 8, 8, 6))
 
+    def test_implicit_single_group_uses_implicit_kernel(self):
+        """5.44：groups=1 时显式 implicit 直接走 NHWC 隐式核，bias 融进写回。"""
+        backend = _bare(conv_impl="implicit")
+        seen = {}
+
+        def fake_implicit(x, weight, bias, *, layout="nchw", **dims):
+            seen.update(dims)
+            seen.update(layout=layout, bias=bias is not None)
+            return np.zeros((dims["n"], dims["ho"], dims["wo"], dims["o"]), np.float32)
+
+        backend._conv2d_implicit = fake_implicit
+        x = np.zeros((1, 8, 8, 3), np.float32)
+        weight = np.zeros((4, 3, 3, 3), np.float32)
+        bias = np.zeros((4,), np.float32)
+        out = backend._conv2d_nhwc(x, weight, bias, {"padding": 1})
+        self.assertEqual(seen["layout"], "nhwc")
+        self.assertTrue(seen["bias"])
+        self.assertEqual((seen["c"], seen["o"], seen["k"]), (3, 4, 27))
+        self.assertEqual(out.shape, (1, 8, 8, 4))
+
+    def test_float16_implicit_is_refused(self):
+        """隐式核的累加器是 float，f16 在入口明确失败。"""
+        x = np.zeros((1, 8, 8, 3), np.float16)
+        weight = np.zeros((4, 3, 3, 3), np.float16)
+        with self.assertRaises(BackendCapabilityError) as ctx:
+            self._call(_bare(conv_impl="implicit"), x, weight)
+        self.assertIn("float32", str(ctx.exception))
+
+    def test_float32_grouped_implicit_splits_per_group(self):
+        """5.44：分组隐式逐组切片，组内通道进 dims，bias 最后统一广播。"""
+        backend = _bare(conv_impl="implicit")
+        calls = []
+
+        def fake_implicit(x, weight, bias, *, layout="nchw", **dims):
+            calls.append((x.shape, weight.shape, dims["c"], dims["o"], layout))
+            return np.zeros((dims["n"], dims["ho"], dims["wo"], dims["o"]), np.float32)
+
+        backend._conv2d_implicit = fake_implicit
+        x = np.zeros((1, 8, 8, 4), np.float32)
+        weight = np.zeros((6, 2, 3, 3), np.float32)
+        out = backend._conv2d_nhwc(x, weight, None, {"groups": 2, "padding": 1})
+        self.assertEqual(out.shape, (1, 8, 8, 6))
+        self.assertEqual(
+            calls,
+            [
+                ((1, 8, 8, 2), (3, 2, 3, 3), 2, 3, "nhwc"),
+                ((1, 8, 8, 2), (3, 2, 3, 3), 2, 3, "nhwc"),
+            ],
+        )
+
     def test_grouped_tiled_is_refused(self):
         x = np.zeros((1, 8, 8, 4), np.float32)
         weight = np.zeros((6, 2, 3, 3), np.float32)
@@ -309,7 +385,8 @@ class TestEntryRefusals(unittest.TestCase):
 
 
 class TestNchwFloat16Dispatch(unittest.TestCase):
-    """5.43：NCHW 的 f16 分组分派——显式 grouped 直算，auto 仍 im2col。"""
+    """5.43/5.44：NCHW 分组分派——f16 显式 grouped 直算，auto 仍 im2col；
+    f32 显式 implicit 逐组调用隐式核。"""
 
     def _backend(self, **overrides):
         backend = _bare(**overrides)
@@ -353,6 +430,40 @@ class TestNchwFloat16Dispatch(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(c[0] == np.float16 for c in calls))
         self.assertEqual(out.shape, (1, 6, 8, 8))
+
+    def test_float32_grouped_implicit_splits_per_group(self):
+        """5.44：NCHW 分组 implicit 逐组切片，通道连续不拷贝，bias 最后统一加。"""
+        backend = self._backend(conv_impl="implicit")
+        calls = []
+
+        def fake_implicit(x, weight, bias, *, layout="nchw", **dims):
+            calls.append((x.shape, weight.shape, dims["c"], dims["o"], layout))
+            return np.zeros((dims["n"], dims["o"], dims["ho"], dims["wo"]), np.float32)
+
+        backend._conv2d_implicit = fake_implicit
+        # bias 在最后统一广播：替身直接做 numpy 广播加
+        backend._binary = lambda kind, args: args[0] + args[1]
+        x = np.zeros((1, 4, 8, 8), np.float32)
+        weight = np.zeros((6, 2, 3, 3), np.float32)
+        bias = np.zeros((6,), np.float32)
+        out = backend._op_conv2d(None, [x, weight, bias], {"groups": 2, "padding": 1})
+        self.assertEqual(
+            calls,
+            [
+                ((1, 2, 8, 8), (3, 2, 3, 3), 2, 3, "nchw"),
+                ((1, 2, 8, 8), (3, 2, 3, 3), 2, 3, "nchw"),
+            ],
+        )
+        self.assertEqual(out.shape, (1, 6, 8, 8))
+
+    def test_float16_grouped_implicit_is_refused(self):
+        """隐式核仍只覆盖 f32；f16 在分派前就被拒。"""
+        backend = self._backend(conv_impl="implicit")
+        x = np.zeros((1, 4, 8, 8), np.float16)
+        weight = np.zeros((6, 2, 3, 3), np.float16)
+        with self.assertRaises(BackendCapabilityError) as ctx:
+            backend._op_conv2d(None, [x, weight], {"groups": 2, "padding": 1})
+        self.assertIn("float32", str(ctx.exception))
 
 
 if __name__ == "__main__":

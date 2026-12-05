@@ -1638,7 +1638,7 @@ def conv2d_grouped(*, layout: str = "nchw") -> Kernel:
     )
 
 
-def conv2d_implicit() -> Kernel:
+def conv2d_implicit(*, layout: str = "nchw") -> Kernel:
     """隐式 GEMM 卷积：输入窗口与权重一起进 shared，累加阶段不再读全局。
 
     与 ``conv2d_tiled`` 只有两处不同：
@@ -1652,7 +1652,16 @@ def conv2d_implicit() -> Kernel:
 
     两条路径共用 ``_tiled_weight`` / ``_tiled_accumulate``，累加顺序完全一致，
     所以换实现不改变浮点结果（同一批乘加按同一顺序累加）。
+
+    ``layout="nhwc"``（5.44）只换输入像素与通道的寻址顺序——``xn`` 的
+    批次步长变成 ``H*W*C``、像素偏移是 ``(ih*W+iw)*C``、通道偏移是
+    ``c0+cc``；窗口 staging、权重 staging、累加与 K 分块完全不变。写回复用
+    :func:`_output_writeback` 的 NHWC 分支。分组仍由调用方逐组切片完成，
+    内核对 ``groups`` 无感知（``C`` / ``O`` 是组内口径）。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
     # 输入窗口里第 j 列的全局列号：iw_base + j
     window_iw = Bin("+", Var("iw_base"), Var("j"))
     # 该列的全局行号：ih0 + ki * DH
@@ -1674,27 +1683,45 @@ def conv2d_implicit() -> Kernel:
             )
         ),
     )
-    source = Index(
-        "xn",
-        Bin(
+    if nhwc:
+        # 像素在内层、通道在外层：相邻像素差 C 个元素。
+        # ``Paren`` 必须显式加：Bin 打印不按优先级补括号，漏掉会把
+        # ``(ih*W+iw)`` 错拼成 ``ih + iw*W``。
+        pixel = Bin(
             "+",
-            Bin(
-                "*",
-                Cast(
-                    "long long",
-                    Paren(Bin("+", Var("c0"), Var("cc"))),
-                ),
-                Bin("*", Var("H"), Var("W")),
-            ),
+            Bin("*", Paren(window_ih), Var("W")),
+            window_iw,
+        )
+        source = Index(
+            "xn",
             Bin(
                 "+",
-                Bin("*", Cast("long long", Paren(window_ih)), Var("W")),
-                window_iw,
+                Bin("*", Cast("long long", Paren(pixel)), Var("C")),
+                Bin("+", Var("c0"), Var("cc")),
             ),
-        ),
-    )
+        )
+    else:
+        source = Index(
+            "xn",
+            Bin(
+                "+",
+                Bin(
+                    "*",
+                    Cast(
+                        "long long",
+                        Paren(Bin("+", Var("c0"), Var("cc"))),
+                    ),
+                    Bin("*", Var("H"), Var("W")),
+                ),
+                Bin(
+                    "+",
+                    Bin("*", Cast("long long", Paren(window_ih)), Var("W")),
+                    window_iw,
+                ),
+            ),
+        )
     return Kernel(
-        name="conv2d_implicit",
+        name="conv2d_implicit_nhwc" if nhwc else "conv2d_implicit",
         params=(
             Tensor("x", type_name="float"),
             Tensor("w", type_name="float"),
@@ -1785,8 +1812,14 @@ def conv2d_implicit() -> Kernel:
                     Var("x"),
                     Bin(
                         "*",
-                        Bin("*", Cast("long long", Var("n")), Var("C")),
-                        Bin("*", Var("H"), Var("W")),
+                        Cast("long long", Var("n")),
+                        # 每 batch 的元素数两种布局相同（C*H*W），写成与布局
+                        # 一致的乘法顺序只为源码可读：NHWC 是 H*W*C
+                        (
+                            Bin("*", Var("H"), Bin("*", Var("W"), Var("C")))
+                            if nhwc
+                            else Bin("*", Var("C"), Bin("*", Var("H"), Var("W")))
+                        ),
                     ),
                 ),
             ),
@@ -1984,7 +2017,7 @@ def conv2d_implicit() -> Kernel:
                 type_name="int",
             ),
             If(Not(Var("active")), (Return(),)),
-            *_output_writeback(),
+            *_output_writeback(layout=layout),
         ),
     )
 
