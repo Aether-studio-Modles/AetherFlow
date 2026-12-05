@@ -4476,5 +4476,45 @@ isneginf/isposinf（含 ±inf 与 0）、cross_entropy 的 mean/sum/none 与 3D 
 `scatter` / `index_add`（散射类新原语）、`embedding_bag`。
 
 
+## 5.71 前端承接 sort / argsort / linalg_norm / searchsorted / bucketize
+
+**新增分支**（`frontend/torch_export.py`）：
+- `aten.sort.default` / `aten.sort.stable`：多输出 `(values, indices)`，同时给出
+  `g.sort` 与 `g.argsort`。两者口径一致（axis / descending）。IR 的 argsort 是
+  稳定排序：`stable=True` 时与 torch 完全一致；`stable=False` 时 torch 不保证
+  并列元素的次序，稳定次序是其中合法的一种（values 完全相同）。
+- `aten.argsort.default` / `aten.argsort.stable`：只返回 `g.argsort`。
+  注意 `sort.stable` / `argsort.stable` 把 `dim` 放在 **kwargs**（不是位置参数），
+  一律走 `_aten_arg` 两端查找。
+- `aten.linalg_norm.default` / `aten.linalg_norm.ord_str`：`ord="fro"` 时导出成
+  `ord_str` 变体，别只认 default。向量语义（dim 为 int / 长度 1 / None+rank1）
+  复用 `_vector_norm`；dim=None 且 `ord=None` 是展平 2 范数（Frobenius）；
+  dim 为长度 2（或 dim=None + 2D + 显式 ord）是**矩阵**语义，ord=1/2/inf 分别是
+  列和 / 谱范数 / 行和，需要奇异值或逐列归约，显式拒绝；只有 `None` / `"fro"`
+  能落成两轴 2 范数。
+- `aten.searchsorted.Tensor` / `aten.bucketize.Tensor`：**参数顺序相反**——
+  searchsorted 是 `(sorted_sequence, values)`，bucketize 是 `(input, boundaries)`。
+  组合式：values 补尾维、boundaries 补前导 1，广播后数 `seq < v`（left）或
+  `seq <= v`（right）的个数，先 cast f32 求和再转 i32。只承接 1D boundaries；
+  N-D 边界显式拒绝。长度超过 2^24 拒绝（f32 只能精确表示这么多整数）。
+  输出 torch 默认 i64，IR 只有 i32 载体（与全局 int64→i32 口径一致）。
+
+**踩坑**：
+1. 第一版把 searchsorted 的参数顺序当成 bucketize 的顺序，boundaries 拿到的是
+   `(2, 3)` 的待查值，直接在 1D 检查处报错；两者必须分开处理。
+2. 条件方向写反：left 是"第一个 >= v"（数 `seq < v`），right 是"第一个 > v"
+   （数 `seq <= v`）；写反时只在"值恰等于边界"时差 1，容易漏掉。
+3. 多输出测试不能走 `_import_and_run`（它取 `model(...).numpy()`，tuple 没有
+   `.numpy()`），且执行结果的键是 `graph.output_names`（别名），不是
+   `graph.outputs[i].name`（SSA 名）。
+
+**验证**：定向 1 条通过；全量 `4117 tests / OK / 499 skipped`；ruff 通过。
+
+**剩余候选**（需新原语或语义风险，先不碰）：`median` / `cummax` / `cummin`
+（NaN 与逐步扫描）、`instance_norm`（要新的统计路径）、`avg_pool3d`（lrn 的
+分解里出现）、`affine_grid` / `grid_sampler`（采样坐标内核）、`fft` /
+`polygamma`（新数学内核）、`fmod` / `copysign` / `scatter` / `index_add`。
+
+
 
 

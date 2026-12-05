@@ -2698,6 +2698,80 @@ class TestTorchExport(unittest.TestCase):
                     got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
                 )
 
+    def test_sort_searchsorted_and_norm_match_torch(self):
+        """sort / argsort / linalg_norm / searchsorted / bucketize。"""
+        x = torch.randn(4, 5)
+        ties = torch.tensor([[3.0, 1.0, 3.0], [1.0, 3.0, 1.0]])
+        sseq = torch.tensor([1.0, 3.0, 5.0, 7.0])
+        vals = torch.tensor([[0.0, 2.0, 3.0], [6.0, 8.0, 4.0]])
+
+        # sort 是多输出：values 与 indices 都要对拍，不能走 _import_and_run
+        # （那里只取第一个返回值）。
+        for name, fn, args in (
+            ("sort_asc", lambda a: torch.sort(a, dim=1), (x,)),
+            ("sort_desc", lambda a: torch.sort(a, dim=-1, descending=True), (x,)),
+            # 并列值：只有 stable=True 才保证索引与稳定排序一致。
+            ("sort_stable", lambda a: torch.sort(a, dim=1, stable=True), (ties,)),
+        ):
+            with self.subTest(op=name):
+
+                class S(nn.Module):
+                    def forward(self, a):
+                        return fn(a)
+
+                ep = torch.export.export(S().eval(), args)
+                imported = self.import_exported(ep)
+                feed = imported.feed(**{imported.user_inputs[0]: args[0].numpy()})
+                expected = tuple(
+                    t.numpy() for t in S().eval()(*args)
+                )
+                got = self.ref.execute(imported.graph, feed)
+                out_names = imported.graph.output_names
+                self.assertEqual(len(out_names), 2)
+                np.testing.assert_allclose(
+                    got[out_names[0]], expected[0], rtol=1e-6, atol=1e-6
+                )
+                np.testing.assert_array_equal(got[out_names[1]], expected[1])
+
+        cases = (
+            ("argsort_desc", lambda a: torch.argsort(a, dim=1, descending=True), (x,)),
+            ("argsort_stable", lambda a: torch.argsort(a, dim=1, stable=True), (ties,)),
+            ("norm_vec", lambda a: torch.linalg.norm(a, dim=1), (x,)),
+            ("norm_all", lambda a: torch.linalg.norm(a), (x,)),
+            ("norm_fro", lambda a: torch.linalg.norm(a, "fro"), (x,)),
+            ("norm_two_dims", lambda a: torch.linalg.norm(a, dim=(0, 1)), (x,)),
+            (
+                "norm_keepdim",
+                lambda a: torch.linalg.norm(a, dim=1, keepdim=True),
+                (x,),
+            ),
+            (
+                "searchsorted_left",
+                lambda a, b: torch.searchsorted(a, b),
+                (sseq, vals),
+            ),
+            (
+                "searchsorted_right",
+                lambda a, b: torch.searchsorted(a, b, right=True),
+                (sseq, vals),
+            ),
+            ("bucketize_left", lambda a: torch.bucketize(a, sseq), (vals,)),
+            (
+                "bucketize_right",
+                lambda a: torch.bucketize(a, sseq, right=True),
+                (vals,),
+            ),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), inputs)
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
 
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 CUDA")
 class TestTorchExportOnCuda(unittest.TestCase):

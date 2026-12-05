@@ -1186,6 +1186,44 @@ def _vector_norm(
     )
 
 
+def _searchsorted(
+    g: Graph, sorted_seq: Value, values: Value, right: bool, node: Any
+) -> Value:
+    """``searchsorted`` / ``bucketize`` 的组合式：对 ``seq < v`` / ``seq <= v`` 计数。
+
+    只承接秩 1 的边界。torch 的 N-D 边界是"沿最后一维逐行查表"，导出里更常见的
+    是 1D；遇到其它形态显式拒绝，而不是猜一个轴去近似。
+    """
+    if sorted_seq.type.rank != 1:
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 searchsorted/bucketize 只承接秩 1 的 boundaries，"
+            f"得到 {sorted_seq.type.shape}"
+        )
+    n = sorted_seq.type.shape[0]
+    if not isinstance(n, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 searchsorted/bucketize 需要静态长度的 boundaries，"
+            f"得到 {sorted_seq.type.shape}"
+        )
+    if n > 2 ** 24:
+        # 计数先落 f32 再转 i32：f32 只能精确表示 2^24 以内的整数，再大的边界
+        # 表会静默丢精度，宁可拒绝。
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 boundaries 长度 {n} 超过 f32 精确计数上限 2^24"
+        )
+    v_shape = tuple(values.type.shape)
+    # values (..., 1) 与 seq (1, ..., n) 广播成 (..., n)，沿最后一维数满足
+    # 条件的边界个数就是插入位置。
+    v = g.reshape(values, shape=v_shape + (1,))
+    seq = g.reshape(sorted_seq, shape=(1,) * len(v_shape) + (n,))
+    # left（right=False）是"第一个 >= v"的位置，等价于数 seq < v 的个数；
+    # right 是"第一个 > v"，等价于数 seq <= v 的个数。
+    cond = g.le(seq, v) if right else g.lt(seq, v)
+    counts = g.cast(cond, dtype=f32)
+    total = g.reduce_sum(counts, axis=len(v_shape), keepdims=False)
+    return g.cast(total, dtype=i32)
+
+
 def _logaddexp(g: Graph, a0: Value, a1: Value) -> Value:
     """``max + log1p(exp(-|a-b|))``。
 
@@ -2181,6 +2219,59 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             )
         return _vector_norm(g, x, p, axes, keepdim, node)
 
+    if target in ("aten.linalg_norm.default", "aten.linalg_norm.ord_str"):
+        # linalg.norm 同时覆盖向量与矩阵两种语义：dim 是长度 2 的序列（或
+        # dim=None 且输入是 2D、ord 非 None）时是矩阵范数，ord=1/2/inf 分别是
+        # 列和 / 谱范数 / 行和，需要奇异值或逐列归约，IR 没有对应算子；只有
+        # Frobenius（ord=None / "fro"）能落成"展平后的 2 范数"。
+        _reject_unknown_kwargs(node, kwargs, {"ord", "dim", "keepdim", "dtype"})
+        x = a(0)
+        dtype_arg = _aten_arg(args, kwargs, 4, "dtype", None)
+        if dtype_arg is not None:
+            x = g.cast(x, dtype=_to_dtype(dtype_arg))
+        p = _aten_arg(args, kwargs, 1, "ord", None)
+        dim = _aten_arg(args, kwargs, 2, "dim", None)
+        keepdim = bool(_aten_arg(args, kwargs, 3, "keepdim", False))
+        rank = x.type.rank
+        if dim is None:
+            if p is not None and rank == 2:
+                # 2D + 显式 ord 是矩阵范数，不能当成向量范数。
+                if p != "fro":
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 linalg_norm 在 2D 输入上 ord={p!r} "
+                        "是矩阵范数，需要奇异值/行和/列和语义，IR 没有对应算子；"
+                        "只有 ord=None / 'fro' 可降级"
+                    )
+                axes = (0, 1)
+            elif p is not None and rank != 1:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 linalg_norm 在 dim=None、ord={p!r} 时"
+                    f"要求 1D 输入，得到秩 {rank}"
+                )
+            else:
+                axes = tuple(range(rank))
+        else:
+            dims = tuple(dim if isinstance(dim, (list, tuple)) else (dim,))
+            if len(dims) > 2:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 linalg_norm 只承接 1 个或 2 个归约轴，"
+                    f"得到 {list(dim)!r}"
+                )
+            axes = tuple(_norm_dim(int(d), rank) for d in dims)
+            if len(axes) == 2:
+                if p is not None and p != "fro":
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 linalg_norm 在 dim={list(dim)!r} 上是"
+                        f"矩阵范数，ord={p!r} 需要奇异值/行和/列和语义；"
+                        "只有 ord=None / 'fro' 可降级"
+                    )
+                return _vector_norm(g, x, 2, axes, keepdim, node)
+        if not axes:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 linalg_norm 归约轴为空"
+            )
+        return _vector_norm(g, x, p, axes, keepdim, node)
+
     if target == "aten.mean.default":
         x = a(0)
         _reject_unknown_kwargs(node, kwargs, {"dtype"})
@@ -3036,6 +3127,42 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             flat = g.reshape(x, shape=(x.type.numel(),))
             return g.argmin(flat, axis=0, keepdims=False)
         return g.argmin(x, axis=_norm_dim(int(dim), x.type.rank), keepdims=keepdim)
+
+    if target in ("aten.sort.default", "aten.sort.stable"):
+        # (values, indices)：两个槽位都用 IR 已有算子给出。IR 的 sort / argsort
+        # 都是稳定排序：stable=True 时与 torch 完全一致；stable=False 时 torch
+        # 不保证并列元素的次序，稳定次序是其中合法的一种（值完全相同）。
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "descending", "stable"})
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 1, "dim", -1)), x.type.rank)
+        desc = bool(_aten_arg(args, kwargs, 2, "descending", False))
+        return (
+            g.sort(x, axis=dim, descending=desc),
+            g.argsort(x, axis=dim, descending=desc),
+        )
+
+    if target in ("aten.argsort.default", "aten.argsort.stable"):
+        x = a(0)
+        _reject_unknown_kwargs(node, kwargs, {"dim", "descending", "stable"})
+        dim = _norm_dim(int(_aten_arg(args, kwargs, 1, "dim", -1)), x.type.rank)
+        desc = bool(_aten_arg(args, kwargs, 2, "descending", False))
+        return g.argsort(x, axis=dim, descending=desc)
+
+    if target == "aten.searchsorted.Tensor":
+        # searchsorted(sorted_sequence, values)：边界在前、待查值在后。
+        # bucketize(input, boundaries) 的顺序正好相反，所以两者分开处理。
+        _reject_unknown_kwargs(node, kwargs, {"right", "out_int32"})
+        boundaries = a(0)
+        values = a(1)
+        right = bool(_aten_arg(args, kwargs, 2, "right", False))
+        return _searchsorted(g, boundaries, values, right, node)
+
+    if target == "aten.bucketize.Tensor":
+        _reject_unknown_kwargs(node, kwargs, {"right", "out_int32"})
+        values = a(0)
+        boundaries = a(1)
+        right = bool(_aten_arg(args, kwargs, 2, "right", False))
+        return _searchsorted(g, boundaries, values, right, node)
 
     # ------------------------------------------------------------------
     # 掩码、前缀和与补齐
