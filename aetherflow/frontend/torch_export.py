@@ -203,6 +203,71 @@ def _int_pair(value: Any, name: str) -> Optional[tuple]:
     raise UnsupportedOperatorError(f"{name} 必须是 int 或长度 2 的序列，收到 {value!r}")
 
 
+def _nonconstant_pad_axis(
+    g: Graph, x: Value, dim: int, before: int, after: int, mode: str, node_name: str
+) -> Value:
+    """把 reflect / replicate / circular 的单维填充展开成 slice / flip / concat。
+
+    IR 的 ``pad`` 只补零；这三种模式的语义是"取输入自身的边界元素"，用已有
+    重排原语拼出来即可，不需要新的设备内核。逐维独立填充与 torch 的定义一致
+    （每维的下标映射互不影响），所以外层对 pad 列表逐对处理。
+
+    上限与 torch 对齐：reflect 要求填充量 < 维长（不含边缘元素），circular
+    要求 <= 维长（最多绕一圈）；replicate 无上限。超出时显式拒绝，而不是让
+    slice 的空区间在类型推导里变成另一个错误。
+    """
+    size = x.type.shape[dim]
+    if not isinstance(size, int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 pad mode={mode!r} 落在符号维 {size!r} 上；"
+            "非 constant 填充要读取边界元素，请先固定该维"
+        )
+    if size <= 0:
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 pad mode={mode!r} 作用在长度为 0 的第 {dim} 维"
+        )
+    if mode == "reflect" and (before >= size or after >= size):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 pad mode='reflect' 在长度为 {size} 的第 {dim} 维上"
+            f"要求 (before, after)=({before}, {after})，必须小于该维长度"
+        )
+    if mode == "circular" and (before > size or after > size):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 pad mode='circular' 在长度为 {size} 的第 {dim} 维上"
+            f"要求 (before, after)=({before}, {after})，最多绕一圈（<= {size}）"
+        )
+
+    parts: List[Value] = []
+    if before:
+        if mode == "reflect":
+            # 左填充是 x[before], ..., x[1]：取 [1, before+1) 再反转。
+            head = g.flip(g.slice(x, dim=dim, start=1, stop=before + 1), axis=dim)
+        elif mode == "replicate":
+            edge = g.slice(x, dim=dim, start=0, stop=1)
+            shape = list(edge.type.shape)
+            shape[dim] = before
+            head = g.broadcast_to(edge, shape=tuple(shape))
+        else:  # circular：从尾部跨到头部
+            head = g.slice(x, dim=dim, start=size - before, stop=size)
+        parts.append(head)
+    parts.append(x)
+    if after:
+        if mode == "reflect":
+            # 右填充是 x[size-2], ..., x[size-1-after]：取 [size-1-after, size-1) 再反转。
+            tail = g.flip(
+                g.slice(x, dim=dim, start=size - 1 - after, stop=size - 1), axis=dim
+            )
+        elif mode == "replicate":
+            edge = g.slice(x, dim=dim, start=size - 1, stop=size)
+            shape = list(edge.type.shape)
+            shape[dim] = after
+            tail = g.broadcast_to(edge, shape=tuple(shape))
+        else:  # circular：从头部绕到尾部
+            tail = g.slice(x, dim=dim, start=0, stop=after)
+        parts.append(tail)
+    return g.concat(*parts, axis=dim)
+
+
 def import_exported(
     exported_program: Any, name: str = "imported", param_prefix: str = "p_"
 ) -> ImportedModel:
@@ -1389,11 +1454,12 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             raise UnsupportedOperatorError(
                 f"节点 {node.name} 的 pad 参数必须是成对的整数列表，得到 {pad!r}"
             )
-        if mode != "constant":
+        if mode not in ("constant", "reflect", "replicate", "circular"):
             raise UnsupportedOperatorError(
-                f"节点 {node.name} 的 pad mode={mode!r}；IR 只有零填充（constant）"
+                f"节点 {node.name} 的 pad mode={mode!r}；"
+                "支持 constant / reflect / replicate / circular"
             )
-        if value is not None and float(value) != 0.0:
+        if mode == "constant" and value is not None and float(value) != 0.0:
             raise UnsupportedOperatorError(
                 f"节点 {node.name} 的 pad value={value}；IR 的 pad 只补零"
             )
@@ -1412,7 +1478,10 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 raise UnsupportedOperatorError(
                     f"节点 {node.name} 的 pad 指定了比输入秩更多的维度"
                 )
-            y = g.pad(y, dim=dim, before=before, after=after)
+            if mode == "constant":
+                y = g.pad(y, dim=dim, before=before, after=after)
+            else:
+                y = _nonconstant_pad_axis(g, y, dim, before, after, mode, node.name)
         return y
 
     # ------------------------------------------------------------------

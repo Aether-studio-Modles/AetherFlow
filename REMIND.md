@@ -2946,3 +2946,47 @@ torch.clamp(x, min=lo, max=hi)   # lo / hi 是张量输入
 reflect 的 `pad`、非整数 `pow` 指数仍显式拒绝；没有为 `clamp` 新增设备内核，
 `where` / 比较的既有设备路径直接复用。
 
+## 5.35 前端支持 pad 的 reflect / replicate / circular
+
+**问题**：IR 的 `pad` 只补零；`torch_export.py` 的 `aten.pad.default` 分支对
+`mode != "constant"` 一律拒绝。凡是上游模型用 `F.pad(mode="reflect")` 做
+边缘延拓（卷积前的 same padding、扩散模型 / U-Net 的边界处理、图像增强）都
+无法导入，只能在外面改成常数填充或把预处理挪出模型——两种做法都改变了语义。
+
+**做法**：
+
+- **不新增原语**：三种模式的语义是"取输入自身的边界元素"，用已有重排算子
+  拼出来即可，设备端不需要新内核（`flip` 早在 5.349 落地，设备可承接）。
+  新增 `_nonconstant_pad_axis` 逐维展开，外层沿用原来逐对遍历 pad 列表的
+  结构：
+  - `reflect`：左填充取 `x[1:before+1]` 再 `flip`，右填充取
+    `x[size-1-after:size-1]` 再 `flip`，与 `x` 在填充维 `concat`（左镜像不含
+    边缘元素，与 numpy / torch 的 reflect 定义一致）；
+  - `replicate`：取首 / 尾单个切片，`broadcast_to` 到目标长度后拼接——比
+    重复 `concat` 少一次线性增长的参数表；
+  - `circular`：左填充取尾部 `x[size-before:]`，右填充取头部 `x[:after]`。
+- **上限与 torch 对齐并显式拒绝**：reflect 要求填充量 < 维长（严格），
+  circular 要求 <= 维长（最多绕一圈）；超出时报错指向具体维与尺寸，而不是
+  让空区间在 `slice` 的类型推导里变成一句无关的 `slice 区间非法`。
+- **静态维**：非 constant 填充要读取边界元素，维长必须是静态 int，符号维
+  显式拒绝；负 pad（裁剪）仍统一拒绝并提示改用 `slice`。
+- `value` 只在 constant 下有意义，其它模式保持忽略（与 torch 一致）；
+  非零 value 仍拒绝（IR 只有零填充，做整张量掩码常量代价不可控）。
+
+**验证**：
+
+- `tests/test_frontend.py` 把原来的 `test_pad_reflect_is_rejected` 换成
+  `test_pad_modes`：三种模式分别在 `(1,1,4,4)` 上做两维非对称填充
+  `(1,2,1,1)`、在 `(2,6)` 上做单维 `(2,1)`，共 6 个 subTest，与 torch eager
+  逐位对拍（`atol=0.0`，全是搬运不应有数值差异）。constant 零填充的既有
+  回归不变。全文件 `98 passed / 2 skipped`。
+- 全量 `3423 passed / 495 skipped / 578 subtests`，0 失败。
+- `README.md` 生态段落同步：`pad` 的三种非零模式移出拒绝清单，写明展开方式
+  与上限。
+
+**明确没做**：非零 `value` 的 constant pad；负 pad（裁剪）仍要求显式 `slice`；
+`torch.nn.functional.pad` 在 torch 里对 1D 输入的非 constant 模式本身就不支持，
+这里跟随同一约束、不加特殊处理；没有为这三种模式新增设备内核（`flip` /
+`slice` / `concat` / `broadcast_to` 的既有设备路径直接复用）。
+
+

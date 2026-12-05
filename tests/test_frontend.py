@@ -806,15 +806,27 @@ class TestTorchExport(unittest.TestCase):
         # 两对 pad 各自落到一个 IR 节点
         self.assertEqual([n.op.name for n in imported.graph.nodes].count("pad"), 2)
 
-    def test_pad_reflect_is_rejected(self):
-        from aetherflow.frontend import UnsupportedOperatorError
+    def test_pad_modes(self):
+        """reflect / replicate / circular 用 slice + flip + concat 展开，
+        逐维独立填充，结果必须与 torch 逐位相同（全是元素搬运，atol=0）。"""
 
-        class M(nn.Module):
-            def forward(self, x):
-                return F.pad(x, (1, 1, 1, 1), mode="reflect")
+        for mode in ("reflect", "replicate", "circular"):
+            with self.subTest(mode=mode, rank=2):
 
-        with self.assertRaisesRegex(UnsupportedOperatorError, "mode"):
-            self.import_exported(torch.export.export(M().eval(), (torch.randn(1, 1, 4, 4),)))
+                class M2d(nn.Module):
+                    def forward(self, x):
+                        return F.pad(x, (1, 2, 1, 1), mode=mode)
+
+                self._roundtrip(M2d().eval(), torch.randn(1, 1, 4, 4), atol=0.0)
+
+            with self.subTest(mode=mode, rank=1):
+
+                class M1d(nn.Module):
+                    def forward(self, x):
+                        return F.pad(x, (2, 1), mode=mode)
+
+                # 非 constant 模式在 torch 里不接受一维张量，用 (B, L) 覆盖单维填充。
+                self._roundtrip(M1d().eval(), torch.randn(2, 6), atol=0.0)
 
     def test_pad_nonzero_value_is_rejected(self):
         from aetherflow.frontend import UnsupportedOperatorError
