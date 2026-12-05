@@ -543,16 +543,50 @@ class TestTorchExport(unittest.TestCase):
 
                 self._roundtrip(M().eval(), torch.randn(3, 5) * 2, atol=1e-6)
 
-    def test_clamp_with_tensor_bounds_is_rejected(self):
-        """IR 的 clamp 边界写在属性里；图内边界不能静默当成常量。"""
+    def test_clamp_with_tensor_bounds_lowers_to_where(self):
+        """图内边界展开成广播比较 + ``where``，不再走"IR 只收常量"的拒绝面。"""
+
+        class M(nn.Module):
+            def forward(self, x, lo, hi):
+                return torch.clamp(x, min=lo, max=hi)
+
+        imported = self._roundtrip_args(
+            M().eval(),
+            (torch.randn(3, 4) * 2, torch.randn(1, 4), torch.randn(3, 1)),
+        )
+        names = [n.op.name for n in imported.graph.nodes]
+        self.assertIn("where", names)
+        self.assertNotIn("clamp", names)
+
+    def test_clamp_min_max_with_tensor_bounds(self):
+        """``clamp_min.Tensor`` / ``clamp_max.Tensor`` 的单边界路径同样落成 ``where``。"""
+
+        for name, fn in (
+            ("clamp_min", lambda x, b: torch.clamp_min(x, b)),
+            ("clamp_max", lambda x, b: torch.clamp_max(x, b)),
+        ):
+            with self.subTest(op=name):
+                class M(nn.Module):
+                    def forward(self, x, b):
+                        return fn(x, b)
+
+                imported = self._roundtrip_args(
+                    M().eval(), (torch.randn(3, 4) * 2, torch.randn(1, 4))
+                )
+                ops = [n.op.name for n in imported.graph.nodes]
+                self.assertEqual(ops.count("where"), 1)
+                self.assertNotIn("clamp", ops)
+
+    def test_clamp_with_mismatched_bound_dtype_is_rejected(self):
+        """边界 dtype 与输入不同时不能静默 cast：要求显式转换。"""
         from aetherflow.frontend import UnsupportedOperatorError
 
         class M(nn.Module):
             def forward(self, x, lo):
-                return torch.clamp(x, min=lo)
+                return torch.clamp(x, min=lo.to(torch.float64))
 
         args = (torch.randn(3, 4), torch.randn(3, 4))
-        with self.assertRaisesRegex(UnsupportedOperatorError, "clamp"):
+        with self.assertRaisesRegex(UnsupportedOperatorError, "dtype"):
             self.import_exported(torch.export.export(M().eval(), args))
 
     def test_scalar_binary_ops(self):

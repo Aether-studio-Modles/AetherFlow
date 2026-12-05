@@ -2906,3 +2906,43 @@ causal，后端连"这是因果注意力"都无从得知。
 重捕获，这一条是硬边界；分段重算的入口守卫（`recompute` 仍是 `rejected`）
 也保持不变。本轮只把"构图期能建出反向图"这条打通，数值验收覆盖主机参考后端。
 
+## 5.34 前端支持图内 clamp 边界：广播比较 + where
+
+**问题**：IR 的 `clamp` 边界写在节点属性里，只收常量；`torch.export` 对
+
+```python
+torch.clamp(x, min=lo, max=hi)   # lo / hi 是张量输入
+```
+
+导出的是 `aten.clamp.Tensor`（以及 `aten.clamp_min.Tensor` /
+`aten.clamp_max.Tensor`），前端此前对这些 target 显式拒绝。凡是边界来自输入的
+模型（动态范围裁剪、逐通道阈值、训练中可变的截断值）都没法导入，只能改写成
+`min` / `max` 或先取常量——前者不保证 NaN 语义，后者直接丢失动态性。
+
+**做法**：
+
+- **等价展开**：新增 `_clamp_by_values`，把 `min(max(x, lo), hi)` 落成
+  `where(lt(x, lo), lo, x)` 与 `where(gt(x, hi), hi, x)`。比较与 `where` 都是
+  三方广播，边界可以是标量张量，也可以与 `x` 同形；NaN 时比较为 False，
+  `where` 保留原值，与 torch 的透传语义一致。
+- **参数解析**：张量边界不能用 `_aten_arg` 读——它返回的是 FX 节点对象而不是
+  已翻译的 `Value`。改用 `_translate` 内已有的 `t(index, key)`，位置与关键字
+  两种写法都从 `env` 取 `Value`，缺省仍返回 None（单边界算子）。
+- **不静默 cast**：边界 dtype 与输入不同直接拒绝，错误信息要求显式 cast；
+  与比较算子"同 dtype"的既有约定保持一致。
+- 标量 `clamp` 分支的拒绝信息同步改写，指向张量形式这条新路径。
+
+**验证**：
+
+- `tests/test_frontend.py` 新增 3 条：`clamp(x, min=(1,4), max=(3,1))` 对
+  `(3,4)` 输入端到端对拍，图里含 `where`、不含 `clamp`；`clamp_min` /
+  `clamp_max` 的单边界各落成恰好一个 `where`；边界 dtype 不同（f64）被拒绝。
+  全文件 `98 passed / 2 skipped`。
+- 全量 `3423 passed / 495 skipped / 572 subtests`，0 失败。
+- `README.md` 的生态段落同步：`masked_fill` 已支持（旧文误列为拒绝），
+  图内 `clamp` 边界移出拒绝清单。
+
+**明确没做**：边界不做自动 dtype 提升（要求显式 cast）；`copy_`、非零或
+reflect 的 `pad`、非整数 `pow` 指数仍显式拒绝；没有为 `clamp` 新增设备内核，
+`where` / 比较的既有设备路径直接复用。
+

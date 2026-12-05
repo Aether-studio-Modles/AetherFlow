@@ -637,6 +637,34 @@ def _clamp(g: Graph, x: Value, lo: Optional[float], hi: Optional[float]) -> Valu
     return g.sub(high, g.relu(g.sub(high, x)))
 
 
+def _clamp_by_values(
+    g: Graph, x: Value, lo: Any, hi: Any, node: Any
+) -> Value:
+    """边界是图内张量的 clamp：``min(max(x, lo), hi)``。
+
+    IR 的 ``clamp`` 边界写在属性里，只收常量；图内边界展开成等价的
+    「广播比较 + ``where``」。比较与 ``where`` 都是三方广播，所以边界可以是
+    标量张量，也可以与 ``x`` 同形。NaN 语义与 torch 一致：比较为 False，
+    ``where`` 保留原值（NaN 原样透传）。
+    """
+    for name, bound, op in (("min", lo, "lt"), ("max", hi, "gt")):
+        if bound is None:
+            continue
+        if not isinstance(bound, Value):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 clamp {name} 边界是 {bound!r}，"
+                "既不是常量也不是张量"
+            )
+        if bound.type.dtype != x.type.dtype:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 clamp {name} 边界 dtype 是 "
+                f"{bound.type.dtype.value}，与输入的 {x.type.dtype.value} 不同；"
+                "请先显式 cast 到同一 dtype"
+            )
+        x = g.where(g.add_node(op, [x, bound], {}), bound, x)
+    return x
+
+
 def _const_like(g: Graph, x: Value, value: Any, node: Any, what: str) -> Value:
     """把一个 Python 标量折成与 ``x`` 同 dtype 的常量节点。
 
@@ -1165,13 +1193,24 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             ):
                 raise UnsupportedOperatorError(
                     f"节点 {node.name} 的 clamp {name}={value!r} 不是常量；"
-                    "IR 的 clamp 边界写在属性里，运行期边界需要先改成输入再另建算子"
+                    "标量边界的 clamp 只收常量，图内边界请改用张量形式"
+                    "（aten.clamp.Tensor，落成广播比较 + where）"
                 )
         return _clamp(
             g, x,
             None if lo is None else float(lo),
             None if hi is None else float(hi),
         )
+
+    if target in ("aten.clamp.Tensor", "aten.clamp_min.Tensor",
+                  "aten.clamp_max.Tensor"):
+        if target == "aten.clamp_min.Tensor":
+            lo, hi = t(1, "min"), None
+        elif target == "aten.clamp_max.Tensor":
+            lo, hi = None, t(1, "max")
+        else:
+            lo, hi = t(1, "min"), t(2, "max")
+        return _clamp_by_values(g, a(0), lo, hi, node)
 
     if target in ("aten.add.Scalar", "aten.sub.Scalar", "aten.mul.Scalar",
                   "aten.div.Scalar", "aten.rsub.Scalar"):

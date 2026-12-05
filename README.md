@@ -513,9 +513,9 @@ TVM 的主要差距：
   与 `device_state` 不组合）；没有多副本与按密钥计量的集群配额；
 - **生态**：只吃 `torch.export` 的 aten 子集，无 define-by-run，无采样 profiler（只有把已有遥测导成 Chrome Trace 的离线路径）；
   前端覆盖算子 `torch.export` 的常用面（逐元素数学 / 激活 / 归约 / 形状 / 常量构造 /
-  比较 / `where` / 取整 / `topk`），
-  但 `masked_fill`、
-  `copy_`、图内 `clamp` 边界、非零或 reflect 的 `pad`、非整数 `pow` 指数都**显式拒绝**，
+  比较 / `where` / `masked_fill` / 取整 / `topk`），
+  图内 `clamp` 边界（张量 min / max）落成广播比较 + `where`，NaN 原样透传；
+  但 `copy_`、非零或 reflect 的 `pad`、非整数 `pow` 指数都**显式拒绝**，
   不会退化成近似实现；
 - **硬件**：NVIDIA sm_75 与 AMD gfx1100 / gfx1102 各一张卡，无 Intel / Apple / 移动端。
   WSL 上的 HIP 需要 `HSA_ENABLE_DXG_DETECTION=1`，否则 `hsa_init` 失败、设备数报 0。
