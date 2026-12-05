@@ -3954,3 +3954,40 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
   137、bf16 52、VJP 84。
 - 全量回归 `4072 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
   通过。
+
+### 5.59 leaky_relu / elu / softplus 带参激活（2026-12-05）
+
+**语义**：
+- `leaky_relu(x, negative_slope=0.01)`：`x > 0 ? x : slope·x`。0 处两支
+  同值，反向取 slope（与 torch 一致）。
+- `elu(x, alpha=1.0)`：`x > 0 ? x : alpha·(e^x - 1)`。设备端用 `expm1f`，
+  写成 `expf - 1` 会在 x 接近 0 时把 `alpha·x` 抵消成 0。
+- `softplus(x, beta=1.0, threshold=20.0)`：`log(1+e^(beta·x))/beta`；
+  `beta·x > threshold` 时直接返回 x（torch 的同一约定）。不剪枝时
+  `expf(40)` 在 f32 下溢出成 inf，`log1pf(inf)` 仍是 inf，与直返分叉。
+- 反向：`g·(x>0 ? 1 : slope)`；`g·(x>0 ? 1 : alpha·e^x)`（负支复用输出
+  `y + alpha`，不必再算 exp）；`g·sigmoid(beta·x)`。
+
+**参数传递**：三个算子的 attrs 不进源码，而是作为内核标量
+（`Scalar("float", ...)`）在发射时传入。同一个算子在不同层的参数不同时
+共用同一份编译内核，缓存不会因 `negative_slope=0.01` / `0.02` 翻倍。
+`softplus` 的 `beta` 在 infer 里校验必须为正。
+
+**改动面**：`ir/ops.py` 注册 + `ir/grad_rules.py` 三条 VJP；L2
+`lower/kernels/elementwise.py` 三个内核并在 `lower/kernels/__init__.py`
+导出；`cuda/codegen.py` 三个 `*_source()`（HIP 经 `__getattr__` 复用同一
+L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`；
+`device_backend.py` 注册；`GPU_OPS` / `_ELEMENTWISE_TUNABLE_OPS` /
+`BF16_OPS` / `_ELEMENTWISE_OPS`；conformance 三条。
+
+**验证**：
+- `TestParametricActivations` 5 条：三者的前向与 numpy 对拍、解析反向与
+  数值梯度对拍（f64）；`softplus` 在 f32 下 `x=40` 越过阈值必须返回 40
+  且结果有限；`beta=0` 在构图期报 `ValueError`。
+- `TestDeviceParametricActivationKernel` 2 条：f32 / f16 / HIP 渲染含
+  内核名与 `expm1f` / `log1pf`，无占位符残留，f16 走 `af_ld_h`、HIP 用
+  `_Float16`；四张登记表都包含三个算子。
+- 明确没做：真机执行（本机无 GPU）。
+- README 计数同步：IR 142、CUDA 承接 140、bf16 55、VJP 87。
+- 全量回归 `4079 tests / OK / 499 skipped`（新增 7 条），ruff 0.17.6
+  通过。

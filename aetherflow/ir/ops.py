@@ -714,6 +714,88 @@ register(
 )
 
 
+def _activation_ref(fn):
+    """带参激活的参考实现：f16 先升宽到 f32 计算，再写回原 dtype。
+
+    与 ``clamp`` 同一口径：设备端把 f16 读成 float 算完再舍回，参考端在
+    f16 里直接算会多一次中间舍入，边界输入（如 ``leaky_relu`` 的极小负值）
+    可能分叉。
+    """
+
+    def reference(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+        x = args[0]
+        compute = np.float32 if x.dtype == np.float16 else x.dtype
+        with np.errstate(all="ignore"):
+            out = fn(x.astype(compute, copy=False), attrs)
+        return np.asarray(out, dtype=x.dtype)
+
+    return reference
+
+
+def _leaky_relu_ref(x: np.ndarray, attrs: dict) -> np.ndarray:
+    slope = float(attrs.get("negative_slope", 0.01))
+    return np.where(x > 0, x, x * slope)
+
+
+def _elu_ref(x: np.ndarray, attrs: dict) -> np.ndarray:
+    alpha = float(attrs.get("alpha", 1.0))
+    # expm1 在 x 接近 0 时保留 ``alpha*x`` 的量级，与设备端 ``expm1f`` 配对；
+    # 写成 ``exp(x) - 1`` 会在 1e-7 以下被抵消成 0。
+    return np.where(x > 0, x, alpha * np.expm1(x))
+
+
+def _softplus_ref(x: np.ndarray, attrs: dict) -> np.ndarray:
+    beta = float(attrs.get("beta", 1.0))
+    threshold = float(attrs.get("threshold", 20.0))
+    z = x * beta
+    # 超过阈值直接返回 x（PyTorch 的同一约定），避免 exp 溢出成 inf；
+    # 未超过的一支用 ``minimum`` 再兜一次底，阈值本身极大时也不会溢出。
+    return np.where(z > threshold, x, np.log1p(np.exp(np.minimum(z, threshold))) / beta)
+
+
+def _infer_softplus(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    _reject_bool(inputs[0].dtype, "softplus ")
+    if float(attrs.get("beta", 1.0)) <= 0:
+        raise ValueError(f"softplus 的 beta 必须为正，得到 {attrs.get('beta')}")
+    return inputs[0]
+
+
+for _name, _ref, _schema, _doc in (
+    (
+        "leaky_relu",
+        _activation_ref(_leaky_relu_ref),
+        ("negative_slope",),
+        "带泄漏的 ReLU：x > 0 取 x，否则取 negative_slope·x（默认 0.01）",
+    ),
+    (
+        "elu",
+        _activation_ref(_elu_ref),
+        ("alpha",),
+        "指数线性单元：x > 0 取 x，否则 alpha·(e^x - 1)（默认 alpha=1）",
+    ),
+):
+    register(
+        Op(
+            name=_name,
+            infer=_elementwise_unary_infer,
+            reference=_ref,
+            attrs_schema=_schema,
+            doc=_doc,
+        )
+    )
+
+register(
+    Op(
+        name="softplus",
+        infer=_infer_softplus,
+        reference=_activation_ref(_softplus_ref),
+        attrs_schema=("beta", "threshold"),
+        doc="Softplus：log(1+e^(beta·x))/beta；beta·x > threshold 时直接返回 x，"
+        "与 PyTorch 的数值稳定分支一致（默认 beta=1、threshold=20）",
+    )
+)
+
+
 # 自动微分需要的初等一元函数。写成一元算子而不是"反向专用算子"，
 # 因为反向规则本身应当由**已有语义**组合出来：dx 只依赖 x、y 与基本算术，
 # 这样反向图天然是 PORTABLE 的，任何能跑前向的后端都能跑反向。

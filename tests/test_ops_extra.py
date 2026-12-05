@@ -1640,6 +1640,78 @@ class TestSquareReciprocalRsqrt(unittest.TestCase):
             np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
 
 
+class TestParametricActivations(unittest.TestCase):
+    """``leaky_relu`` / ``elu`` / ``softplus``：带 attrs 的激活。"""
+
+    def test_leaky_relu_forward_and_grad(self):
+        xs = np.array([-2.0, -0.5, 0.5, 1.5, 3.0])
+        slope = 0.2
+        g = Graph("leaky_relu_fwd")
+        x = g.input("x", f64[5])
+        g.output(g.add_node("leaky_relu", [x], {"negative_slope": slope}), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_allclose(out, np.where(xs > 0, xs, slope * xs), rtol=1e-15)
+
+        analytic = _analytic_grad(g, {"x": xs.copy()}, ["x"])[0]
+        np.testing.assert_allclose(
+            analytic, np.where(xs > 0, 1.0, slope), rtol=1e-12, atol=0
+        )
+        numeric = _numeric_grad(g, {"x": xs.copy()}, "x")
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
+
+    def test_elu_forward_and_grad(self):
+        xs = np.array([-2.0, -0.5, 0.5, 1.5, 3.0])
+        alpha = 1.5
+        g = Graph("elu_fwd")
+        x = g.input("x", f64[5])
+        g.output(g.add_node("elu", [x], {"alpha": alpha}), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_allclose(
+            out, np.where(xs > 0, xs, alpha * np.expm1(xs)), rtol=1e-15
+        )
+
+        analytic = _analytic_grad(g, {"x": xs.copy()}, ["x"])[0]
+        np.testing.assert_allclose(
+            analytic, np.where(xs > 0, 1.0, alpha * np.exp(xs)), rtol=1e-12, atol=0
+        )
+        numeric = _numeric_grad(g, {"x": xs.copy()}, "x")
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
+
+    def test_softplus_forward_and_grad(self):
+        xs = np.array([-3.0, -1.0, 0.0, 1.0, 3.0])
+        beta = 2.0
+        g = Graph("softplus_fwd")
+        x = g.input("x", f64[5])
+        g.output(g.add_node("softplus", [x], {"beta": beta}), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_allclose(
+            out, np.log1p(np.exp(beta * xs)) / beta, rtol=1e-15
+        )
+
+        analytic = _analytic_grad(g, {"x": xs.copy()}, ["x"])[0]
+        expected = 1.0 / (1.0 + np.exp(-beta * xs))
+        np.testing.assert_allclose(analytic, expected, rtol=1e-12, atol=0)
+        numeric = _numeric_grad(g, {"x": xs.copy()}, "x")
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
+
+    def test_softplus_over_threshold_returns_input(self):
+        """f32 下越过 threshold 必须直接返回 x；不剪枝会 exp 溢出成 inf。"""
+        xs = np.array([40.0, 25.0, -40.0], dtype=np.float32)
+        g = Graph("softplus_thr")
+        x = g.input("x", f32[3])
+        g.output(g.add_node("softplus", [x], {"beta": 1.0, "threshold": 20.0}), "y")
+        out = _run(g, {"x": xs})["y"]
+        self.assertTrue(np.isfinite(out).all())
+        np.testing.assert_array_equal(out[:2], xs[:2])
+        np.testing.assert_allclose(out[2], 0.0, atol=1e-12)
+
+    def test_rejects_non_positive_beta(self):
+        g = Graph("softplus_bad_beta")
+        x = g.input("x", f32[2])
+        with self.assertRaises(ValueError):
+            g.add_node("softplus", [x], {"beta": 0.0})
+
+
 class TestArgMin(unittest.TestCase):
     """``argmin``：输出 i32，并列取第一次出现，不可导。"""
 

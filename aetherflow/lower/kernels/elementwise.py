@@ -293,6 +293,108 @@ def ew_clamp() -> Kernel:
     )
 
 
+def ew_leaky_relu() -> Kernel:
+    """带泄漏的 ReLU：``x > 0 ? x : slope·x``。
+
+    参数走内核标量而不是编进源码：同一个算子在不同层的 ``negative_slope``
+    可能不同，编进源码会让每张图各生成一份内核。0 处两支同值（0），
+    比较为假正好把 NaN 原样透传。
+    """
+    x = Var("x")
+    return Kernel(
+        name="ew_leaky_relu",
+        params=(
+            Tensor("in"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "n"),
+            Scalar("float", "slope"),
+        ),
+        body=grid_stride(
+            Var("n"),
+            Let("float", "x", Load("in", Var("i"))),
+            Store(
+                "out",
+                Var("i"),
+                Cond(
+                    Bin(">", x, Num("0.f")),
+                    x,
+                    Bin("*", x, Var("slope")),
+                ),
+            ),
+        ),
+    )
+
+
+def ew_elu() -> Kernel:
+    """指数线性单元：``x > 0 ? x : alpha·expm1(x)``。
+
+    ``expm1f`` 而不是 ``expf(x) - 1.f``：后者在 x 接近 0 时把 ``alpha·x``
+    抵消成 0，反向又会除以它。CUDA 的 ``expm1f`` 与 HIP 的同名函数一致。
+    """
+    x = Var("x")
+    return Kernel(
+        name="ew_elu",
+        params=(
+            Tensor("in"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "n"),
+            Scalar("float", "alpha"),
+        ),
+        body=grid_stride(
+            Var("n"),
+            Let("float", "x", Load("in", Var("i"))),
+            Store(
+                "out",
+                Var("i"),
+                Cond(
+                    Bin(">", x, Num("0.f")),
+                    x,
+                    Bin("*", Var("alpha"), Call("expm1f", (x,))),
+                ),
+            ),
+        ),
+    )
+
+
+def ew_softplus() -> Kernel:
+    """Softplus 的数值稳定分支：``z = beta·x``，``z > thr`` 时返回 x。
+
+    两个阈值剪枝（前向的 ``z > thr`` 与指数上的 ``min``）都不是必需的数学
+    项，而是为了让 f32 的 ``expf`` 不溢出；不剪枝时 ``z = 30`` 会先得到
+    ``inf``，``log1pf(inf)`` 仍是 ``inf``，与直接返回 x 分叉。
+    """
+    x = Var("x")
+    z = Var("z")
+    return Kernel(
+        name="ew_softplus",
+        params=(
+            Tensor("in"),
+            Tensor("out", read_only=False),
+            Scalar("long long", "n"),
+            Scalar("float", "beta"),
+            Scalar("float", "thr"),
+        ),
+        body=grid_stride(
+            Var("n"),
+            Let("float", "x", Load("in", Var("i"))),
+            Let("float", "z", Bin("*", Var("beta"), x)),
+            Store(
+                "out",
+                Var("i"),
+                Cond(
+                    Bin(">", z, Var("thr")),
+                    x,
+                    Bin(
+                        "/",
+                        Call("log1pf", (Call("expf", (z,)),)),
+                        Var("beta"),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
 def ew_mod_int(*, scalar_a: bool = False, scalar_b: bool = False) -> Kernel:
     """i32 取模，且必须是 **floor 语义**（C 的 ``%`` 是截断取余）。
 

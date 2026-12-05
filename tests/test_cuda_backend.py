@@ -4143,6 +4143,41 @@ class TestDeviceSquareReciprocalRsqrtKernel(unittest.TestCase):
                 self.assertIn(name, ops)
 
 
+class TestDeviceParametricActivationKernel(unittest.TestCase):
+    """设备端 leaky_relu / elu / softplus：参数化激活的渲染与登记。不需要 GPU。"""
+
+    def test_renders_expected_expressions_for_f32_f16_and_hip(self):
+        from aetherflow.backends.cuda import codegen
+        from aetherflow.backends.hip import codegen as hip_codegen
+
+        cases = (
+            ("leaky_relu", "ew_leaky_relu", "slope"),
+            ("elu", "ew_elu", "expm1f"),
+            ("softplus", "ew_softplus", "log1pf"),
+        )
+        for kind, kernel_name, symbol in cases:
+            source = getattr(codegen, f"{kind}_source")()
+            f32 = codegen.render(source, np.float32)
+            self.assertIn(kernel_name, f32)
+            self.assertIn(symbol, f32)
+            for leftover in ("%T%", "%LD%", "%ST%", "%PRELUDE%"):
+                self.assertNotIn(leftover, f32)
+            f16 = codegen.render(source, np.float16)
+            self.assertIn("af_ld_h", f16)
+            self.assertTrue(f16.isascii())
+            hip = hip_codegen.render(getattr(hip_codegen, f"{kind}_source")(), np.float16)
+            self.assertIn(kernel_name, hip)
+            self.assertIn("_Float16", hip)
+
+    def test_registered_for_f32_f16_and_bf16(self):
+        from aetherflow.backends.device_shared import GPU_OPS, _ELEMENTWISE_TUNABLE_OPS
+        from aetherflow.backends.cuda.backend import BF16_OPS, CUDA_OPS
+
+        for name in ("leaky_relu", "elu", "softplus"):
+            for ops in (GPU_OPS, CUDA_OPS, BF16_OPS, _ELEMENTWISE_TUNABLE_OPS):
+                self.assertIn(name, ops)
+
+
 class TestDeviceArgsortKernel(unittest.TestCase):
     """设备端 argsort 的静态约束，不需要 GPU：渲染 + 共享内存预算。
 

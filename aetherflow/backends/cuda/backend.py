@@ -47,6 +47,7 @@ BF16_OPS: FrozenSet[str] = frozenset({
     "relu", "silu", "exp", "log", "log1p", "log2", "log10", "sqrt", "square",
     "reciprocal", "rsqrt", "sin", "cos", "neg", "abs",
     "tanh", "sigmoid", "erf", "gelu", "clamp", "step", "spike",
+    "leaky_relu", "elu", "softplus",
     "sign", "round", "floor", "ceil",
     "constant", "cast", "broadcast_to", "reshape", "transpose", "slice",
     "concat", "pad",

@@ -396,6 +396,54 @@ class _ElementwiseMixin:
         )
         return out
 
+    def _activation(self, args, name: str, source, op: str, scalars) -> Any:
+        """带参激活的公共发射：一个输入、一个同形状输出、若干运行期标量。"""
+        cp = self.cp
+        x = args[0]
+        out = cp.empty_like(x)
+        n = int(x.size)
+        if n == 0:
+            return out
+        kind = self._kind(x)
+        kernel = self._kernel(
+            (name, kind),
+            lambda: self.codegen.render(source(), x.dtype),
+            f"ew_{name}",
+        )
+        block, grid = self._grid(op, n)
+        kernel((grid,), (block,), (x, out, np.int64(n), *scalars))
+        return out
+
+    def _op_leaky_relu(self, node, args, attrs):
+        return self._activation(
+            args,
+            "leaky_relu",
+            self.codegen.leaky_relu_source,
+            "leaky_relu",
+            (np.float32(float(attrs.get("negative_slope", 0.01))),),
+        )
+
+    def _op_elu(self, node, args, attrs):
+        return self._activation(
+            args,
+            "elu",
+            self.codegen.elu_source,
+            "elu",
+            (np.float32(float(attrs.get("alpha", 1.0))),),
+        )
+
+    def _op_softplus(self, node, args, attrs):
+        return self._activation(
+            args,
+            "softplus",
+            self.codegen.softplus_source,
+            "softplus",
+            (
+                np.float32(float(attrs.get("beta", 1.0))),
+                np.float32(float(attrs.get("threshold", 20.0))),
+            ),
+        )
+
     def _op_dropout_mask(self, node, args, attrs):
         """生成缩放后的 dropout 掩码（保留 ``1/(1-p)``，丢弃 0）。
 

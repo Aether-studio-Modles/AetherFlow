@@ -505,6 +505,50 @@ def _sigmoid(ctx):
     )
 
 
+@vjp("leaky_relu")
+def _leaky_relu(ctx):
+    """dx = g·(x > 0 ? 1 : slope)，0 点取 slope（与 torch 一致）。
+
+    用 ``slope + (1 - slope)·step(x)`` 表达，不必引入比较算子：``step(x)``
+    在 x > 0 时为 1、x <= 0 时为 0，正好是两支的开关。
+    """
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    dt = ctx.output.type.dtype
+    slope = float(ctx.attrs.get("negative_slope", 0.01))
+    one = _const(b, 1.0, dt)
+    lo = _const(b, slope, dt)
+    pos = b.add_node("step", [x], {"threshold": 0.0})
+    factor = b.add_node(
+        "add", [lo, b.add_node("mul", [b.add_node("sub", [one, lo]), pos])]
+    )
+    return (b.add_node("mul", [g, factor]),)
+
+
+@vjp("elu")
+def _elu(ctx):
+    """dx = g·(x > 0 ? 1 : alpha·e^x)，负支复用输出：``alpha·e^x = y + alpha``。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    dt = ctx.output.type.dtype
+    alpha = float(ctx.attrs.get("alpha", 1.0))
+    one = _const(b, 1.0, dt)
+    pos = b.add_node("step", [x], {"threshold": 0.0})
+    neg = b.add_node("add", [ctx.output, _const(b, alpha, dt)])
+    factor = b.add_node(
+        "add", [pos, b.add_node("mul", [b.add_node("sub", [one, pos]), neg])]
+    )
+    return (b.add_node("mul", [g, factor]),)
+
+
+@vjp("softplus")
+def _softplus(ctx):
+    """dx = g·sigmoid(beta·x)。阈值外 sigmoid 在 f32 下已经饱和为 1，
+    与"超过 threshold 直接返回 x"的前向分支同值，不需要再插一个 where。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    beta = float(ctx.attrs.get("beta", 1.0))
+    z = b.add_node("mul", [x, _const(b, beta, ctx.output.type.dtype)])
+    return (b.add_node("mul", [g, b.add_node("sigmoid", [z])]),)
+
+
 @vjp("step")
 def _step(ctx):
     # 阶跃函数几乎处处导数为 0；它出现在 relu 的反向里，本身不该被继续求导。

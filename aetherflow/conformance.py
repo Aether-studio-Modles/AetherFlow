@@ -1254,6 +1254,17 @@ def _spike():
     return build
 
 
+def _activation(op: str, attrs: dict, *, scale: float = 2.0):
+    def build(rng):
+        g = Graph(op)
+        x = g.input("x", f32[5, 7])
+        g.output(g.add_node(op, [x], attrs), "y")
+        # 标准正态 × scale：正负两侧都覆盖，elu / leaky_relu 的两支都能走到
+        return g, {"x": _f32(rng, (5, 7), scale=scale)}
+
+    return build
+
+
 def _scan_linear(steps: int = 5, tail: tuple = (2, 3)):
     def build(rng):
         g = Graph("scan_linear")
@@ -2327,6 +2338,13 @@ def default_cases() -> List[Case]:
               note="Heaviside 阶跃，SNN 的脉冲发射与 ReLU 的导数都用它"),
         _case("spike", _spike(),
               note="前向与 step 相同；差异只在反向的替代梯度（SNN 可训练的前提）"),
+        _case("leaky_relu", _activation("leaky_relu", {"negative_slope": 0.01}),
+              note="负支保留 1% 斜率；0 处两支同值，不做额外分支"),
+        _case("elu", _activation("elu", {"alpha": 1.0}),
+              note="负支 alpha·(e^x - 1)：设备端必须用 expm1f，不能用 expf-1"),
+        _case("softplus", _activation("softplus", {"beta": 1.0, "threshold": 20.0},
+                                      scale=8.0),
+              note="scale=8 让 |x| 有机会越过 threshold=20，覆盖直返分支"),
         _case("constant", _constant(),
               note="零输入节点：图自包含的前提，反向图不能靠外部喂常量"),
         _case("fft_ortho", _fft(),

@@ -43,6 +43,9 @@ from ...lower.kernels import (
     ew_broadcast,
     ew_cast,
     ew_clamp,
+    ew_elu,
+    ew_leaky_relu,
+    ew_softplus,
     interpolate_aa,
     interpolate_aa_backward,
     interpolate_bicubic,
@@ -2638,6 +2641,21 @@ def unary_template(kind: str) -> str:
 def step_source() -> Kernel:
     """阶跃内核的 L2 描述（生产路径）。"""
     return ew_step()
+
+
+def leaky_relu_source() -> Kernel:
+    """带泄漏 ReLU 的 L2 描述（生产路径）。"""
+    return ew_leaky_relu()
+
+
+def elu_source() -> Kernel:
+    """ELU 的 L2 描述（生产路径）。"""
+    return ew_elu()
+
+
+def softplus_source() -> Kernel:
+    """Softplus 的 L2 描述（生产路径）。"""
+    return ew_softplus()
 
 
 def step_template() -> str:
