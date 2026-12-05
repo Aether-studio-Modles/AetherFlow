@@ -2081,7 +2081,10 @@ reduce_sum→reduce_sum 36（第二个是长度 1 轴的 no-op）。
   `d_w`→1、其余 N(0,0.02)）；`Trainer(g, store, Adam(...), backend=HipBackend(
   graph_mode="auto"), output="loss", device_state=True)`；warmup 3 + 3 轮 × steps 取最小；
   分段计时 `_fwd_plan.run_device` / `_host_async` / `_bwd_plan.run_device` / `_update`。
-  另有 `--static`（op 计数、单消费者 op 对）与 `--diag`（transpose 可折性、形状样例）。
+  另有 `--static`（op 计数、单消费者 op 对）与 `--diag`（transpose 可折性、形状样例），
+  以及本轮新增的 `--seg`（fwd / loss_d2h / bwd / update 分段计时）、
+  `--micro`（单个融合内核的 total / inner_launch / pack_wrap 细分）、
+  `--probe`（打印跨步的 param / grad / 动量指针，用于判断能否缓存调用计划）。
   两档参数：小档 `--vocab 4096 --embed 32 --layers 2`，大档
   `--vocab 8192 --embed 192 --layers 4`，其余 `--batch 8 --seq 64 --d-state 8
   --n-scales 2 --window 8 --n-heads 4`。
