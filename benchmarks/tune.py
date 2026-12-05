@@ -36,7 +36,7 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -49,6 +49,8 @@ from aetherflow.tuning import (
     AllRejectedError,
     ConfigStore,
     TuningRecord,
+    block_signature,
+    conv2d_signature,
     matmul_signature,
     tune,
     tune_paired,
@@ -180,10 +182,6 @@ def _layernorm(shape):
     return build
 
 
-def _sig(*shapes, dtype="f32") -> Dict[str, object]:
-    return {"dtype": dtype, "inputs": [list(shape) for shape in shapes]}
-
-
 def _matmul(a_shape, b_shape):
     """批量矩阵乘：三种展开方式（auto / strided / loop）结果逐位相同。"""
 
@@ -198,43 +196,77 @@ def _matmul(a_shape, b_shape):
 
 
 TUNE_CASES: Tuple[TuneCase, ...] = (
-    TuneCase("add_same_1m", "add", _binary("add", (1024, 1024)), _sig((1024, 1024), (1024, 1024))),
+    # 5.40：签名统一走执行期同一个入口。逐元素 / 归约是 ``block_signature``
+    # （``work`` 为元素数或归约列数，``vec`` 与 ``_grid`` 一样取默认 1），
+    # conv2d 是 ``conv2d_signature``，matmul 是 ``matmul_signature``。
+    # 离线自己拼一套键（旧 ``_sig`` 的 ``{"dtype": ..., "inputs": ...}``）
+    # 会让库里记录看着有、运行时永远 miss。
+    TuneCase(
+        "add_same_1m",
+        "add",
+        _binary("add", (1024, 1024)),
+        block_signature("add", work=1024 * 1024),
+    ),
     TuneCase(
         "add_broadcast",
         "add",
         _binary("add_bcast", (4, 32, 64), (64,)),
-        _sig((4, 32, 64), (64,)),
+        block_signature("add", work=4 * 32 * 64),
     ),
-    TuneCase("relu_1m", "relu", _unary("relu", (1024, 1024)), _sig((1024, 1024))),
-    TuneCase("gelu_1m", "gelu", _unary("gelu", (1024, 1024)), _sig((1024, 1024))),
-    TuneCase("sigmoid_1m", "sigmoid", _unary("sigmoid", (1024, 1024)), _sig((1024, 1024))),
-    TuneCase("silu_gate", "silu", _silu_gate((8, 128, 256)), _sig((8, 128, 256), (8, 128, 256))),
-    TuneCase("step_1m", "step", _step((1024, 1024)), _sig((1024, 1024))),
-    TuneCase("dropout_mask_1m", "dropout_mask", _dropout_mask((1024, 1024)), _sig((1024, 1024))),
+    TuneCase(
+        "relu_1m", "relu", _unary("relu", (1024, 1024)),
+        block_signature("relu", work=1024 * 1024),
+    ),
+    TuneCase(
+        "gelu_1m", "gelu", _unary("gelu", (1024, 1024)),
+        block_signature("gelu", work=1024 * 1024),
+    ),
+    TuneCase(
+        "sigmoid_1m", "sigmoid", _unary("sigmoid", (1024, 1024)),
+        block_signature("sigmoid", work=1024 * 1024),
+    ),
+    TuneCase(
+        "silu_gate",
+        "silu",
+        _silu_gate((8, 128, 256)),
+        block_signature("silu", work=8 * 128 * 256),
+    ),
+    TuneCase(
+        "step_1m", "step", _step((1024, 1024)),
+        block_signature("step", work=1024 * 1024),
+    ),
+    TuneCase(
+        "dropout_mask_1m", "dropout_mask", _dropout_mask((1024, 1024)),
+        block_signature("dropout_mask", work=1024 * 1024),
+    ),
     # 分块卷积的旋钮是 tile_w（不是 block）：K = 2*3*3 = 18 <= 32，
     # 输出 32*64*512 = 1M >= 4096，auto 会选分块核，tile_w 才是唯一变量。
     TuneCase(
         "conv2d_tiled_1m",
         "conv2d",
         _conv_tiled((1, 2, 64, 512), (32, 2, 3, 3)),
-        _sig((1, 2, 64, 512), (32, 2, 3, 3)),
+        conv2d_signature((1, 2, 64, 512), (32, 2, 3, 3), padding=(1, 1), dtype="float32"),
     ),
     # 5.160：归约类的 block 也开放了。三条用例分别压住三种骨架——带缩放的
     # softmax、无参数的 reduce_sum、带仿射参数的 layernorm；列数都远大于 1024，
     # 覆盖值必然落在"block < cols、每线程跨步多走"的分支上。
-    TuneCase("softmax_last", "softmax", _softmax((512, 4096)), _sig((512, 4096))),
     TuneCase(
-        "reduce_sum_last", "reduce_sum", _reduce_sum((512, 8192)), _sig((512, 8192))
+        "softmax_last", "softmax", _softmax((512, 4096)),
+        block_signature("softmax", work=4096),
+    ),
+    TuneCase(
+        "reduce_sum_last", "reduce_sum", _reduce_sum((512, 8192)),
+        block_signature("reduce_sum", work=8192),
     ),
     TuneCase(
         "layernorm_last",
         "layernorm",
         _layernorm((256, 2048)),
-        _sig((256, 2048), (2048,), (2048,)),
+        block_signature("layernorm", work=2048),
     ),
     # 5.39：matmul 的旋钮是批量维展开方式，签名必须走 ``matmul_signature``，
-    # 执行期 ``_resolve_matmul_mode`` 查的就是这一份；用 ``_sig`` 拼出来的
-    # 键永远不命中。两条用例分别压住"两侧都有批量维"与"权重侧整批广播"：
+    # 执行期 ``_resolve_matmul_mode`` 查的就是这一份；离线自己拼的键（旧
+    # ``_sig`` 的 ``{"dtype": ..., "inputs": ...}``）永远不命中。两条用例分别压住"两侧都有批量维"与"权重侧整批广播"：
     # 前者 loop 是逐 batch 的 16 次 GEMM，后者 loop 还能省掉物化权重副本。
     TuneCase(
         "matmul_batched",

@@ -21,6 +21,7 @@ from aetherflow.tuning.signature import (
     conv2d_signature,
     matmul_signature,
 )
+from benchmarks.tune import TUNE_CASES
 
 
 class _FakeDevice:
@@ -601,6 +602,79 @@ class TestMatmulTuningKnob(unittest.TestCase):
             "loop",
         )
         self.assertEqual(backend.schedule_policy().stats()["hit"], 1)
+
+
+class TestTuneCaseSignatures(unittest.TestCase):
+    """离线用例写库的签名必须与执行期查库的键一致（5.40）。
+
+    旧的 ``_sig`` 拼的是 ``{"dtype": "f32", "inputs": [...]}``，执行期用的是
+    ``block_signature`` / ``conv2d_signature`` / ``matmul_signature``，两边
+    **不同源**——库里记录看着有，运行时永远 miss。这里按 `TuneCase` 的输入
+    独立算一遍执行期会用的键，再让 ``_scheduled_block`` / ``_scheduled_config``
+    / ``_resolve_matmul_mode`` 去命中；命中即说明离线与运行时同源。
+    """
+
+    ELEMENTWISE = {"add", "relu", "gelu", "sigmoid", "silu", "step", "dropout_mask"}
+    REDUCE = {"softmax", "reduce_sum", "layernorm"}
+
+    def _runtime_signature(self, case, feed):
+        if case.op in self.ELEMENTWISE:
+            work = max(int(np.prod(value.shape)) for value in feed.values())
+            return block_signature(case.op, work=work)
+        if case.op in self.REDUCE:
+            work = max(int(value.shape[-1]) for value in feed.values())
+            return block_signature(case.op, work=work)
+        if case.op == "conv2d":
+            return conv2d_signature(
+                feed["x"].shape, feed["w"].shape, padding=(1, 1), dtype="float32"
+            )
+        if case.op == "matmul":
+            return matmul_signature(feed["a"].shape, feed["b"].shape, dtype="float32")
+        raise AssertionError(f"用例 {case.name} 的 op {case.op} 没有签名口径")
+
+    def test_every_case_signature_hits_at_runtime(self):
+        for case in TUNE_CASES:
+            _, feed = case.build(np.random.default_rng(0))
+            runtime = self._runtime_signature(case, feed)
+            with self.subTest(case=case.name):
+                self.assertEqual(dict(case.signature), runtime)
+
+                if case.op == "conv2d":
+                    config = {"tile_w": 64}
+                    backend = _bare_backend()
+                    backend.set_schedule(
+                        self._store(case.op, dict(case.signature), config)
+                    )
+                    hit = backend._scheduled_config("conv2d", runtime)
+                    self.assertEqual(hit["tile_w"], 64)
+                    continue
+
+                if case.op == "matmul":
+                    config = {"mode": "loop"}
+                    backend = _bare_backend()
+                    backend.set_schedule(
+                        self._store(case.op, dict(case.signature), config)
+                    )
+                    self.assertEqual(
+                        backend._resolve_matmul_mode(
+                            feed["a"].shape,
+                            feed["b"].shape,
+                            dtype=np.dtype("float32"),
+                        ),
+                        "loop",
+                    )
+                    continue
+
+                config = {"block": 256}
+                backend = _bare_backend()
+                backend.set_schedule(self._store(case.op, dict(case.signature), config))
+                self.assertEqual(backend._scheduled_block(case.op, runtime), 256)
+
+    @staticmethod
+    def _store(op, signature, config):
+        store = ConfigStore()
+        store.put(_record(op, signature, config))
+        return store
 
 
 class _FakeBlas:

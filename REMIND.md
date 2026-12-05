@@ -3181,5 +3181,46 @@ implicit / winograd）的累加顺序不同，`apply_and_verify` 的严格对拍
 到 `block_signature`（要复刻执行期的 `work` / `vec` 推导）；`mode`
 仍不进 `tuning/cost.py` 的成本模型。
 
+## 5.40 离线调优写库与执行期查库共用同一签名
+
+**问题**：`benchmarks/tune.py` 的 `_sig` 从 5.333 之前一直拼
+`{"dtype": "f32", "inputs": [[...], ...]}`，而执行期
+`_launch_block` / `_reduce_block` 用的是 `block_signature(op, work=...,
+vec=...)`，conv2d 用的是 `conv2d_signature(...)`。两边**不同源**，离线
+搜索写进配置库的记录在执行期永远 miss——库里有数据、调优看起来跑过，
+但换来的加速一点没生效。5.39 新增的 matmul 用例已经走
+`matmul_signature`，旧用例没跟上。
+
+**做法**（`benchmarks/tune.py`）：
+
+- 删掉 `_sig`，全部改用 `aetherflow.tuning` 的签名入口：
+  - 逐元素 8 条（add / add_broadcast / relu / gelu / sigmoid / silu /
+    step / dropout_mask）：`block_signature(op, work=输出元素数)`。
+    `vec` 不传，与执行期 `_grid(op, n)` 的默认 1 一致。
+  - 归约 3 条（softmax / reduce_sum / layernorm）：
+    `block_signature(op, work=归约列数)`。
+  - conv2d：`conv2d_signature(x_shape, w_shape, padding=(1, 1),
+    dtype="float32")`，与 `_conv_tiled` 的构图参数一致。
+  - matmul 两条保持 5.39 的 `matmul_signature`。
+- 广播用例的 `work` 取广播后的元素数（`4*32*64 = 8192`），不是输入形状
+  里最小的那个；硅谷式的"按第一个输入算"会让 `add_broadcast` 与
+  `add_same` 的签名互相错位。
+
+**验证**：
+
+- `tests/test_schedule_policy.py` 新增 `TestTuneCaseSignatures`：遍历
+  `TUNE_CASES`，按各自的 feed 形状**独立**算一遍执行期的键（逐元素取
+  元素数、归约取列数、conv 取 `(x, w, padding, dtype)`），断言与
+  `case.signature` 逐字段相同；再把这份签名写进 `ConfigStore`，用
+  `_scheduled_block` / `_scheduled_config` / `_resolve_matmul_mode` 去命中
+  （12 条用例全部命中，`subTest` 逐条报失败）。单文件 `63 tests OK`。
+- 全量回归：`3956 tests / OK / 491 skipped`，0 失败；ruff 通过。
+- 本轮不改执行路径，无需真机复跑；签名一致性与设备无关。
+
+**明确没做**：conv2d 的 `impl` 仍不进搜索空间（数值不等价，严格对拍会
+误报）；不为 `_sig` 保留兼容层——它是 tune.py 的私有辅助，删除后若有
+外部脚本依赖会在导入期直接失败，比静默 miss 更早暴露；配置库仍不参与
+编译流水线。
+
 
 
