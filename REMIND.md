@@ -4288,3 +4288,36 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 **验证**：定向 2 条通过；全量 `4108 tests / OK / 499 skipped`；ruff 通过。
 
 
+## 5.67 前端降解：cdist / pairwise_distance / triplet_margin_loss / kron / cartesian_prod
+
+**背景**：补齐 5.66 探测时留下的距离与组合类目标。
+
+**新增分支**（`frontend/torch_export.py`）：
+- 新增 `_minkowski_lastdim`：沿最后一维求 p 范数，只展开 `p=1`（等权和）、
+  `p=2`（平方和开方）、`p=inf`（取最大）。IR 没有通用标量幂，其它 p 显式拒绝。
+- `aten.cdist.default`：把 `(..., P, D)` reshape 成 `(..., P, 1, D)`、
+  `(..., R, D)` 成 `(..., 1, R, D)`，广播相减出所有点对再求范数。
+  要求两侧同秩、batch 前缀一致、`P/R/D` 静态；`compute_mode` 非默认拒绝。
+- `aten.pairwise_distance.default`：`||x1 - x2 + eps||_p`，eps 加在每个差值上
+  （不是加在范数结果上）；支持 `keepdim`。
+- `aten.triplet_margin_loss.default`：`relu(d(a,p) - d(a,n) + margin)`；
+  `swap=True` 需要额外的最小值分支，显式拒绝。
+- `aten.kron.default`：两侧左侧补 1 对齐秩，reshape 成 `(a0,1,a1,1,...)` 与
+  `(1,b0,1,b1,...)` 相乘，再 reshape 成逐维乘积；要求静态维。
+- `aten.cartesian_prod.default`：输入列表从 `args[0]` 取并用 `env.get` 换成
+  IR 值；输出是 `(组合数, 输入个数)`，逐步把新输入当最后一列拼上去
+  （`broadcast_to` + `concat` + `reshape`）。
+
+**过程记录**：
+- 首版把 cartesian_prod 的结果写成一维 `(prod,)`，与 torch 的
+  `(prod, num_inputs)` 形状不符（对拍报 `(12,) vs (12,2)`）；已改成逐列拼接。
+
+**测试**（`tests/test_frontend.py`，2 条）：
+- `test_cdist_and_pairwise_distance_match_torch`：cdist 的 p=2/1/inf、3D batch；
+  pairwise_distance 默认与 p=1+keepdim。
+- `test_triplet_kron_cartesian_prod_match_torch`：triplet 默认 / p=1+sum；
+  kron 同秩与秩不同；cartesian_prod 两输入与三输入。
+
+**验证**：定向 2 条通过；全量 `4110 tests / OK / 499 skipped`；ruff 通过。
+
+

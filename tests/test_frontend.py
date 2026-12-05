@@ -2267,6 +2267,107 @@ class TestTorchExport(unittest.TestCase):
                 )
 
 
+    def test_cdist_and_pairwise_distance_match_torch(self):
+        """cdist 用广播点对展开；pairwise_distance 的 eps 加在每个差值上。"""
+        a2 = torch.randn(4, 5)
+        b2 = torch.randn(3, 5)
+        a3 = torch.randn(2, 4, 5)
+        b3 = torch.randn(2, 3, 5)
+        cases = (
+            ("cdist_p2", lambda a, b: torch.cdist(a, b), a2, b2),
+            ("cdist_p1", lambda a, b: torch.cdist(a, b, p=1), a2, b2),
+            (
+                "cdist_pinf",
+                lambda a, b: torch.cdist(a, b, p=float("inf")),
+                a2,
+                b2,
+            ),
+            ("cdist_batch", lambda a, b: torch.cdist(a, b), a3, b3),
+            (
+                "pairwise",
+                lambda a, b: F.pairwise_distance(a, b),
+                a2,
+                torch.randn(4, 5),
+            ),
+            (
+                "pairwise_p1_keepdim",
+                lambda a, b: F.pairwise_distance(a, b, p=1, keepdim=True),
+                a2,
+                torch.randn(4, 5),
+            ),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_triplet_kron_cartesian_prod_match_torch(self):
+        """triplet 复用 p 范数；kron 用交错 reshape；cartesian_prod 输出多列。"""
+        a2 = torch.randn(4, 5)
+        cases = (
+            (
+                "triplet",
+                lambda x, p, n: F.triplet_margin_loss(x, p, n),
+                a2,
+                torch.randn(4, 5),
+                torch.randn(4, 5),
+            ),
+            (
+                "triplet_p1_sum",
+                lambda x, p, n: F.triplet_margin_loss(
+                    x, p, n, margin=0.5, p=1, reduction="sum"
+                ),
+                a2,
+                torch.randn(4, 5),
+                torch.randn(4, 5),
+            ),
+            (
+                "kron_2d",
+                lambda a, b: torch.kron(a, b),
+                torch.randn(2, 3),
+                torch.randn(2, 4),
+            ),
+            # 秩不同：kron 在左侧补 1，结果是 (1*3, 2*4)。
+            (
+                "kron_rank",
+                lambda a, b: torch.kron(a, b),
+                torch.randn(3),
+                torch.randn(2, 4),
+            ),
+            (
+                "cartesian_2",
+                lambda a, b: torch.cartesian_prod(a, b),
+                torch.randn(3),
+                torch.randn(4),
+            ),
+            (
+                "cartesian_3",
+                lambda a, b, c: torch.cartesian_prod(a, b, c),
+                torch.randn(2),
+                torch.randn(3),
+                torch.randn(4),
+            ),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):
     def test_block_matches_on_gpu(self):

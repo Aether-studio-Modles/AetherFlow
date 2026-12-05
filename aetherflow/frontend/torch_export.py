@@ -905,6 +905,30 @@ def _mean_dim(g: Graph, x: Value, dims, keepdim: bool) -> Value:
     return g.div(reduced, _scalar(g, float(count), x.type.dtype))
 
 
+def _minkowski_lastdim(
+    g: Graph, x: Value, p: float, node: Any, what: str, keepdim: bool = False
+) -> Value:
+    """沿最后一维求 p 范数（``x`` 必须已取绝对值）。
+
+    只展开 p=1 / p=2 / p=inf 三种：IR 没有通用的标量幂算子，其它 p 需要新
+    内核，显式拒绝而不是用近似公式代替。
+    """
+    if x.type.rank < 1:
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 {what} 输入没有最后一维"
+        )
+    axis = (x.type.rank - 1,)
+    if p == 1.0:
+        return g.reduce_sum(x, axis=axis, keepdims=keepdim)
+    if p == 2.0:
+        return g.sqrt(g.reduce_sum(g.mul(x, x), axis=axis, keepdims=keepdim))
+    if p == float("inf"):
+        return g.reduce_max(x, axis=axis, keepdims=keepdim)
+    raise UnsupportedOperatorError(
+        f"节点 {node.name} 的 {what} p={p}；只支持 1、2 与 inf"
+    )
+
+
 def _loss_reduction(g: Graph, value: Value, reduction, node, what: str) -> Value:
     """损失函数的 reduction：0=none、1=mean、2=sum（ATen 的枚举）。
 
@@ -2150,6 +2174,165 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             node,
             "l1_loss",
         )
+
+    if target == "aten.cdist.default":
+        _reject_unknown_kwargs(node, kwargs, {"p", "compute_mode"})
+        x1, x2 = a(0), a(1)
+        p = float(_aten_arg(args, kwargs, 2, "p", 2.0))
+        compute_mode = _aten_arg(args, kwargs, 3, "compute_mode", None)
+        if compute_mode is not None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cdist compute_mode={compute_mode}；只支持默认的精确展开"
+            )
+        if x1.type.rank != x2.type.rank or x1.type.rank < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cdist 要求两侧同秩且 >= 2，"
+                f"得到 {x1.type.rank} 与 {x2.type.rank}"
+            )
+        if x1.type.shape[:-2] != x2.type.shape[:-2]:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cdist batch 前缀不一致："
+                f"{x1.type.shape} 与 {x2.type.shape}"
+            )
+        shape1, shape2 = x1.type.shape, x2.type.shape
+        n, d = shape1[-2], shape1[-1]
+        m = shape2[-2]
+        if not all(isinstance(v, int) for v in (n, m, d)):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cdist 含符号维，成对展开需要静态长度"
+            )
+        if shape2[-1] != d:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cdist 最后一维不一致：{d} 与 {shape2[-1]}"
+            )
+        # (..., P, 1, D) - (..., 1, R, D) 广播出所有点对，再沿最后一维求范数。
+        left = g.reshape(x1, shape=tuple(shape1[:-1]) + (1, d))
+        right = g.reshape(x2, shape=tuple(shape2[:-2]) + (1, m, d))
+        return _minkowski_lastdim(g, g.abs(g.sub(left, right)), p, node, "cdist")
+
+    if target == "aten.pairwise_distance.default":
+        _reject_unknown_kwargs(node, kwargs, {"p", "eps", "keepdim"})
+        x1, x2 = a(0), a(1)
+        p = float(_aten_arg(args, kwargs, 2, "p", 2.0))
+        eps = float(_aten_arg(args, kwargs, 3, "eps", 1e-6))
+        keepdim = bool(_aten_arg(args, kwargs, 4, "keepdim", False))
+        # torch 的定义是 ||x1 - x2 + eps||_p（eps 加在每个差值上）。
+        diff = g.add(g.sub(x1, x2), _scalar(g, eps, x1.type.dtype))
+        return _minkowski_lastdim(
+            g, g.abs(diff), p, node, "pairwise_distance", keepdim
+        )
+
+    if target == "aten.triplet_margin_loss.default":
+        _reject_unknown_kwargs(
+            node, kwargs, {"margin", "p", "eps", "swap", "reduction"}
+        )
+        anchor, positive, negative = a(0), a(1), a(2)
+        margin = float(_aten_arg(args, kwargs, 3, "margin", 1.0))
+        p = float(_aten_arg(args, kwargs, 4, "p", 2.0))
+        eps = float(_aten_arg(args, kwargs, 5, "eps", 1e-6))
+        if bool(_aten_arg(args, kwargs, 6, "swap", False)):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 triplet_margin_loss swap=True "
+                "需要额外的最小值分支，暂不支持"
+            )
+        dtype = anchor.type.dtype
+        shift = _scalar(g, eps, dtype)
+        d_ap = _minkowski_lastdim(
+            g, g.abs(g.add(g.sub(anchor, positive), shift)), p, node, "triplet_margin_loss"
+        )
+        d_an = _minkowski_lastdim(
+            g, g.abs(g.add(g.sub(anchor, negative), shift)), p, node, "triplet_margin_loss"
+        )
+        loss = g.relu(
+            g.add(g.sub(d_ap, d_an), _scalar(g, margin, dtype))
+        )
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 7, "reduction", 1),
+            node,
+            "triplet_margin_loss",
+        )
+
+    if target == "aten.kron.default":
+        x, y = a(0), a(1)
+        sx, sy = x.type.shape, y.type.shape
+        rank = max(len(sx), len(sy))
+        if rank == 0:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 kron 至少需要一个非零维"
+            )
+        # 左侧补 1 对齐秩，再交错成 (a0,1,a1,1,...) × (1,b0,1,b1,...)。
+        sx = (1,) * (rank - len(sx)) + sx
+        sy = (1,) * (rank - len(sy)) + sy
+        if not all(isinstance(d, int) for d in sx + sy):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 kron 含符号维，交错 reshape 需要静态长度"
+            )
+        left: List[int] = []
+        right: List[int] = []
+        out: List[int] = []
+        for dx, dy in zip(sx, sy):
+            left.extend((dx, 1))
+            right.extend((1, dy))
+            out.append(dx * dy)
+        product = g.mul(
+            g.reshape(x, shape=tuple(left)), g.reshape(y, shape=tuple(right))
+        )
+        return g.reshape(product, shape=tuple(out))
+
+    if target == "aten.cartesian_prod.default":
+        items = args[0] if args else kwargs.get("tensors")
+        if items is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cartesian_prod 缺少输入列表"
+            )
+        values = []
+        for item in items:
+            value = env.get(getattr(item, "name", None))
+            if value is None:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 cartesian_prod 输入不是 IR 值"
+                )
+            if value.type.rank != 1:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 cartesian_prod 只支持一维输入，"
+                    f"得到秩 {value.type.rank}"
+                )
+            values.append(value)
+        if len(values) < 2:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cartesian_prod 需要至少两个输入"
+            )
+        total = values[0].type.shape[0]
+        if not isinstance(total, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 cartesian_prod 含符号维，展平需要静态长度"
+            )
+        # torch.cartesian_prod 的输出是 (组合数, 输入个数)：逐个输入把结果
+        # 扩展成 (total, size, width)，再把新输入当最后一列拼上去。
+        result = g.reshape(values[0], shape=(total, 1))
+        width = 1
+        for value in values[1:]:
+            size = value.type.shape[0]
+            if not isinstance(size, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 cartesian_prod 含符号维，展平需要静态长度"
+                )
+            expanded = g.broadcast_to(
+                g.reshape(result, shape=(total, 1, width)),
+                shape=(total, size, width),
+            )
+            column = g.broadcast_to(
+                g.reshape(value, shape=(1, size, 1)), shape=(total, size, 1)
+            )
+            merged = g.concat(expanded, column, axis=2)
+            result = g.reshape(
+                merged, shape=(total * size, width + 1)
+            )
+            total *= size
+            width += 1
+        return result
 
     if target == "aten.smooth_l1_loss.default":
         _reject_unknown_kwargs(node, kwargs, {"reduction", "beta"})
