@@ -449,6 +449,48 @@ class TestShapeAlgebraCancellation(unittest.TestCase):
                 out = ReferenceBackend().execute(g, {"x": xv, "k": np.array(c, np.float32)})["y"]
                 np.testing.assert_array_equal(out.view(np.uint32), xv.view(np.uint32))
 
+    def test_broadcast_to_same_shape_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        y = g.broadcast_to(x, shape=(2, 3))
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_broadcast_to_larger_shape_is_kept(self):
+        g = Graph()
+        x = g.input("x", f32[1, 3])
+        y = g.broadcast_to(x, shape=(2, 3))
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["broadcast_to"])
+        xv = np.array([[1.0, 2.0, 3.0]], np.float32)
+        out = ReferenceBackend().execute(g, {"x": xv})["y"]
+        np.testing.assert_array_equal(out, np.broadcast_to(xv, (2, 3)))
+
+    def test_single_input_concat_is_cancelled(self):
+        g = Graph()
+        x = g.input("x", f32[2, 3])
+        y = g.concat(x, axis=0)
+        g.output(y, "y")
+
+        self.assertIs(y, x)
+        self.assertEqual(g.nodes, ())
+
+    def test_multi_input_concat_is_kept(self):
+        g = Graph()
+        a = g.input("a", f32[2, 3])
+        b = g.input("b", f32[1, 3])
+        y = g.concat(a, b, axis=0)
+        g.output(y, "y")
+
+        self.assertEqual([n.op.name for n in g.nodes], ["concat"])
+        av = np.arange(6, dtype=np.float32).reshape(2, 3)
+        bv = np.arange(3, dtype=np.float32).reshape(1, 3)
+        out = ReferenceBackend().execute(g, {"a": av, "b": bv})["y"]
+        np.testing.assert_array_equal(out, np.concatenate([av, bv], axis=0))
+
 
 class TestExecutorPlanCache(unittest.TestCase):
     """执行计划按图缓存，图结构变了必须失效（5.72）。"""
