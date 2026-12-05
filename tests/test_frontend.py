@@ -2149,6 +2149,124 @@ class TestTorchExport(unittest.TestCase):
                 )
 
 
+    def test_addcdiv_addr_match_torch(self):
+        """addcdiv 是 value·(t1/t2) 后相加；addr 的 beta=0 不读 base。"""
+        x = torch.randn(2, 3, 4)
+        y = torch.randn(2, 3, 4)
+        pos = y.abs() + 0.5
+        base = torch.randn(3, 4)
+        v1 = torch.randn(3)
+        v2 = torch.randn(4)
+        cases = (
+            ("addcdiv", lambda a, b, c: torch.addcdiv(a, b, c), x, y, pos),
+            (
+                "addcdiv_value",
+                lambda a, b, c: torch.addcdiv(a, b, c, value=2.0),
+                x,
+                y,
+                pos,
+            ),
+            ("addr", lambda a, b, c: torch.addr(a, b, c), base, v1, v2),
+            (
+                "addr_scaled",
+                lambda a, b, c: torch.addr(a, b, c, beta=0.5, alpha=2.0),
+                base,
+                v1,
+                v2,
+            ),
+            # beta=0 时 torch 不读 base：base 是 NaN 也要得到有限结果。
+            (
+                "addr_beta0_nan",
+                lambda a, b, c: torch.addr(a, b, c, beta=0.0),
+                torch.full((3, 4), float("nan")),
+                v1,
+                v2,
+            ),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+    def test_more_loss_decompositions_match_torch(self):
+        """kl_div / soft_margin / smooth_l1 / l1 的 reduction 与数值边界。"""
+        x = torch.randn(2, 3, 4)
+        y = torch.randn(2, 3, 4)
+        pos = y.abs() + 0.5
+        tgt0 = pos.clone()
+        tgt0[0, 0, 0] = 0.0
+        cases = (
+            ("kl_none", lambda a, b: F.kl_div(a, b, reduction="none"), x, pos),
+            ("kl_mean", lambda a, b: F.kl_div(a, b), x, pos),
+            ("kl_sum", lambda a, b: F.kl_div(a, b, reduction="sum"), x, pos),
+            (
+                "kl_batchmean",
+                lambda a, b: F.kl_div(a, b, reduction="batchmean"),
+                x,
+                pos,
+            ),
+            # target == 0 时按定义贡献 0，不能算出 0·(-inf) = NaN。
+            (
+                "kl_zero_target",
+                lambda a, b: F.kl_div(a, b, reduction="none"),
+                x,
+                tgt0,
+            ),
+            (
+                "soft_margin",
+                lambda a, b: F.soft_margin_loss(a, b),
+                x,
+                torch.sign(y),
+            ),
+            (
+                "soft_margin_sum",
+                lambda a, b: F.soft_margin_loss(a, b, reduction="sum"),
+                x,
+                torch.sign(y),
+            ),
+            ("smooth_l1", lambda a, b: F.smooth_l1_loss(a, b), x, y),
+            (
+                "smooth_l1_beta",
+                lambda a, b: F.smooth_l1_loss(a, b, beta=0.5),
+                x,
+                y,
+            ),
+            # beta=0 时 torch 退化成 l1_loss 节点。
+            (
+                "smooth_l1_beta0",
+                lambda a, b: F.smooth_l1_loss(a, b, beta=0.0),
+                x,
+                y,
+            ),
+            (
+                "smooth_l1_none",
+                lambda a, b: F.smooth_l1_loss(a, b, reduction="none"),
+                x,
+                y,
+            ),
+            ("l1", lambda a, b: F.l1_loss(a, b), x, y),
+            ("l1_sum", lambda a, b: F.l1_loss(a, b, reduction="sum"), x, y),
+        )
+        for name, fn, *inputs in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, *v):
+                        return fn(*v)
+
+                _, expected, got = self._import_and_run(M().eval(), tuple(inputs))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                )
+
+
 @unittest.skipUnless(TORCH_AVAILABLE and CUDA_AVAILABLE, "需要 torch 与 GPU")
 class TestTorchExportOnCuda(unittest.TestCase):
     def test_block_matches_on_gpu(self):

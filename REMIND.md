@@ -4251,3 +4251,40 @@ L2）；`device_elementwise.py` 的 `_activation` 公共发射与三个 `_op_*`�
 **验证**：定向 3 条通过；全量 `4106 tests / OK / 499 skipped`；ruff 通过。
 
 
+## 5.66 前端降解：addcdiv / addr / kl_div / soft_margin_loss / smooth_l1_loss / l1_loss
+
+**背景**：继续探测损失与组合类算子。`pdist`（3D 输入直接报错）、`cdist`、
+`pairwise_distance`、`triplet_margin_loss`、`kron`、`cartesian_prod` 仍是
+待办；本轮先做 6 个语义直白的目标。
+
+**新增分支**（`frontend/torch_export.py`）：
+- `aten.addcdiv.default`：`self + value·(t1/t2)`；`value` 是 kw-only，位置
+  索引 3 只作为 `_aten_arg` 的兜底。
+- `aten.addr.default`：两个一维向量 reshape 成 `(N,1)` / `(1,M)` 做外积，
+  按 `alpha` 缩放乘积、`beta` 缩放 base；`beta=0` 时不读 base（base 含 NaN
+  也得到有限结果）。
+- `aten.kl_div.default`：`target·(log(target) - input)`，`target == 0` 的
+  位置显式给 0（否则 `0·(-inf) = NaN`）。reduction 支持 none / mean / sum；
+  `batchmean` 是 `sum / shape[0]`（不是元素总数）。`log_target=True` 显式拒绝。
+- `aten.soft_margin_loss.default`：`softplus(-target·input)`，复用
+  `_softplus` 的稳定展开。
+- `aten.smooth_l1_loss.default`：`|d| < beta` 时 `0.5·d²/beta`，否则
+  `|d| - 0.5·beta`；`beta=0` 按 torch 约定退化成 L1。
+- `aten.l1_loss.default`：`|x - target|` + `_loss_reduction`。这是探测
+  `smooth_l1_loss(beta=0)` 时发现的：torch 在导出期就把 beta=0 改写成了
+  `aten.l1_loss.default`，所以必须同时支持。
+
+**过程记录**：
+- `smooth_l1_loss` 的导出图里带 `broadcast_tensors` 与两个 `getitem`
+  （weight=None 时的形状对齐），这两类节点已有支持，不需要额外分支。
+
+**测试**（`tests/test_frontend.py`，2 条）：
+- `test_addcdiv_addr_match_torch`：addcdiv 默认 / value=2；addr 默认 /
+  scaled / `beta=0` + base 全 NaN。
+- `test_more_loss_decompositions_match_torch`：kl_div 四种 reduction 与
+  target=0；soft_margin mean/sum；smooth_l1 默认 / beta=0.5 / beta=0 /
+  none；l1 默认 / sum。
+
+**验证**：定向 2 条通过；全量 `4108 tests / OK / 499 skipped`；ruff 通过。
+
+

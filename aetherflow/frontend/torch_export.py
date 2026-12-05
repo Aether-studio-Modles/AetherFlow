@@ -2066,6 +2066,114 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             "binary_cross_entropy",
         )
 
+    if target == "aten.addcdiv.default":
+        base, t1, t2 = a(0), a(1), a(2)
+        value = float(_aten_arg(args, kwargs, 3, "value", 1.0))
+        quotient = g.div(t1, t2)
+        if value != 1.0:
+            quotient = g.mul(
+                quotient, _const_like(g, quotient, value, node, "value")
+            )
+        return g.add(base, quotient)
+
+    if target == "aten.addr.default":
+        base, v1, v2 = a(0), a(1), a(2)
+        if v1.type.rank != 1 or v2.type.rank != 1:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 addr 要求两个一维向量，"
+                f"得到秩 {v1.type.rank} 与 {v2.type.rank}"
+            )
+        n, m = v1.type.shape[0], v2.type.shape[0]
+        if not isinstance(n, int) or not isinstance(m, int):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 addr 含符号维，外积需要静态长度"
+            )
+        beta = float(_aten_arg(args, kwargs, 3, "beta", 1.0))
+        alpha = float(_aten_arg(args, kwargs, 4, "alpha", 1.0))
+        product = g.mul(
+            g.reshape(v1, shape=(n, 1)), g.reshape(v2, shape=(1, m))
+        )
+        if alpha != 1.0:
+            product = g.mul(product, _const_like(g, product, alpha, node, "alpha"))
+        if beta == 0.0:
+            # beta=0 时 torch 不读 base（即使其中是 NaN）。
+            return product
+        if beta != 1.0:
+            base = g.mul(base, _const_like(g, base, beta, node, "beta"))
+        return g.add(base, product)
+
+    if target == "aten.kl_div.default":
+        _reject_unknown_kwargs(node, kwargs, {"reduction", "log_target"})
+        log_target = bool(_aten_arg(args, kwargs, 3, "log_target", False))
+        if log_target:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 kl_div log_target=True 需要另一种展开，暂不支持"
+            )
+        x, tgt = a(0), a(1)
+        dtype = x.type.dtype
+        zero = _scalar(g, 0.0, dtype)
+        # target·(log(target) - input)；target == 0 时按定义贡献 0，
+        # 直接算会得到 0·(-inf) = NaN。
+        xlogy = g.where(g.eq(tgt, zero), zero, g.mul(tgt, g.log(tgt)))
+        loss = g.sub(xlogy, g.mul(tgt, x))
+        reduction = int(_aten_arg(args, kwargs, 2, "reduction", 1))
+        if reduction == 3:  # batchmean：总量除以 batch 维，而不是元素总数
+            batch = x.type.shape[0]
+            if not isinstance(batch, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 kl_div batchmean 落在符号 batch 维上"
+                )
+            total = g.reduce_sum(
+                loss, axis=tuple(range(loss.type.rank)), keepdims=False
+            )
+            return g.div(total, _scalar(g, float(batch), dtype))
+        return _loss_reduction(g, loss, reduction, node, "kl_div")
+
+    if target == "aten.soft_margin_loss.default":
+        x, tgt = a(0), a(1)
+        # log(1 + exp(-y·x))，用软加号展开避免 exp 溢出。
+        loss = _softplus(g, g.neg(g.mul(x, tgt)), 1.0, 20.0, node)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 2, "reduction", 1),
+            node,
+            "soft_margin_loss",
+        )
+
+    if target == "aten.l1_loss.default":
+        x, tgt = a(0), a(1)
+        return _loss_reduction(
+            g,
+            g.abs(g.sub(x, tgt)),
+            _aten_arg(args, kwargs, 2, "reduction", 1),
+            node,
+            "l1_loss",
+        )
+
+    if target == "aten.smooth_l1_loss.default":
+        _reject_unknown_kwargs(node, kwargs, {"reduction", "beta"})
+        x, tgt = a(0), a(1)
+        beta = float(_aten_arg(args, kwargs, 3, "beta", 1.0))
+        diff = g.sub(x, tgt)
+        absd = g.abs(diff)
+        dtype = x.type.dtype
+        if beta == 0.0:
+            # torch 约定 beta=0 时退化为 L1。
+            loss = absd
+        else:
+            quad = g.mul(diff, diff)
+            quad = g.mul(quad, _scalar(g, 0.5 / beta, dtype))
+            lin = g.sub(absd, _scalar(g, 0.5 * beta, dtype))
+            loss = g.where(g.lt(absd, _scalar(g, beta, dtype)), quad, lin)
+        return _loss_reduction(
+            g,
+            loss,
+            _aten_arg(args, kwargs, 2, "reduction", 1),
+            node,
+            "smooth_l1_loss",
+        )
+
     if target in ("aten.nll_loss.default", "aten.nll_loss_nd.default"):
         # 导出的输入已经是 log_softmax 的结果（torch 把 log_softmax 拆成单独
         # 节点），这里只做 -gather 与归约。
