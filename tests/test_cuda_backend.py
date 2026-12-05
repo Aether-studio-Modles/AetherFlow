@@ -1831,6 +1831,62 @@ class TestCudaConvImplicit(unittest.TestCase):
 
 
 @unittest.skipUnless(CUDA_AVAILABLE, "需要 cupy 与 CUDA 设备")
+class TestCudaConvWinograd(CudaTestCase):
+    """5.45：Winograd 四段版的 NHWC 只换输入/输出寻址，结果与 NCHW 逐位一致。
+
+    ``U`` / ``V`` / ``M`` 都是内部缓冲，两种布局下走的是同一批 16 个 GEMM；
+    因此这里用 ``assert_array_equal`` 比对，而不是给数值误差留余地——任何
+    差异都只可能来自下标写错。
+    """
+
+    def _build(self, layout, bias):
+        g = Graph()
+        shape = (2, 8, 8, 3) if layout == "nhwc" else (2, 3, 8, 8)
+        x = g.input("x", f32[shape])
+        w = g.input("w", f32[4, 3, 3, 3])
+        args = [x, w]
+        attrs = {"padding": (1, 1)}
+        rng = np.random.default_rng(7)
+        feed = {
+            "x": rng.standard_normal(shape).astype(np.float32),
+            "w": (rng.standard_normal((4, 3, 3, 3)) * 0.3).astype(np.float32),
+        }
+        if bias:
+            b = g.input("b", f32[4])
+            args.append(b)
+            feed["b"] = rng.standard_normal(4).astype(np.float32)
+        if layout is not None:
+            attrs["layout"] = layout
+        g.output(g.conv2d(*args, **attrs), "y")
+        return g, feed
+
+    def test_nhwc_matches_nchw(self):
+        backend = CudaBackend(conv_impl="winograd")
+        for bias in (False, True):
+            with self.subTest(bias=bias):
+                g, feed = self._build(None, bias)
+                want = backend.execute(g, feed)["y"]
+                g2, feed2 = self._build("nhwc", bias)
+                feed2["x"] = np.transpose(feed["x"], (0, 2, 3, 1))
+                got = backend.execute(g2, feed2)["y"]
+                self.assertEqual(got.shape, (2, 8, 8, 4))
+                np.testing.assert_array_equal(
+                    np.transpose(got, (0, 3, 1, 2)), want
+                )
+
+    def test_matches_reference(self):
+        """系数矩阵本身的正确性：与参考实现的直接卷积对拍。"""
+        backend = CudaBackend(conv_impl="winograd")
+        g, feed = self._build(None, True)
+        np.testing.assert_allclose(
+            backend.execute(g, feed)["y"],
+            self.ref.execute(g, feed)["y"],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+
+@unittest.skipUnless(CUDA_AVAILABLE, "需要 cupy 与 CUDA 设备")
 class TestCudaAnyAxis(unittest.TestCase):
     """非末维归约与 softmax：末维走块内归约，其余轴走通用串行路径。
 

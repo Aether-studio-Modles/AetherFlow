@@ -2098,7 +2098,7 @@ def _wino_pos(row: Expr, col: Expr) -> Expr:
     return Bin("+", Bin("*", row, Num("4")), col)
 
 
-def winograd_input_transform() -> Kernel:
+def winograd_input_transform(layout: str = "nchw") -> Kernel:
     """输入变换：``V = B^T d B``，一个线程一个 ``(c, tile)``。
 
     ``d`` 是 4x4 输入窗口（stride=1、dilation=1、3x3 核），把输出 tile 的
@@ -2107,14 +2107,32 @@ def winograd_input_transform() -> Kernel:
 
     写回是 ``(16, C, NT)`` 里的 16 个独立位置：相邻线程的 ``t`` 连续，
     所以每一路写都是合并的；读也是（同一 warp 读同一行相邻 tile）。
+
+    ``layout="nhwc"``（5.45）只换读 ``x`` 的下标：从
+    ``((n*C + c)*H + ih)*W + iw`` 换成 ``((n*H + ih)*W + iw)*C + c``。
+    ``V`` 是内部缓冲，布局与输入无关，仍然是 ``(16, C, NT)``。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
     ih = Bin("-", Bin("+", Bin("*", Var("th"), Num("2")), Var("ii")), Var("PH"))
     iw = Bin("-", Bin("+", Bin("*", Var("tw"), Num("2")), Var("jj")), Var("PW"))
-    src = Bin(
-        "+",
-        Var("base"),
-        Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw),
-    )
+    if nhwc:
+        src = Bin(
+            "+",
+            Var("base"),
+            Bin(
+                "*",
+                Paren(Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw)),
+                Var("C"),
+            ),
+        )
+    else:
+        src = Bin(
+            "+",
+            Var("base"),
+            Bin("+", Bin("*", Cast("long long", Paren(ih)), Var("W")), iw),
+        )
     to_v = lambda p: Bin("+", Bin("*", Cast("long long", Paren(p)), Var("plane")), Var("i"))
     plane = Bin("*", Cast("long long", Var("C")), Var("NT"))
     body = (
@@ -2125,16 +2143,32 @@ def winograd_input_transform() -> Kernel:
         Let(
             "const long long",
             "base",
-            Bin(
-                "*",
-                Paren(
+            (
+                Bin(
+                    "+",
                     Bin(
-                        "+",
-                        Bin("*", Cast("long long", Var("n")), Var("C")),
-                        Var("c"),
-                    )
-                ),
-                Bin("*", Cast("long long", Var("H")), Var("W")),
+                        "*",
+                        Bin(
+                            "*",
+                            Bin("*", Cast("long long", Var("n")), Var("H")),
+                            Var("W"),
+                        ),
+                        Var("C"),
+                    ),
+                    Var("c"),
+                )
+                if nhwc
+                else Bin(
+                    "*",
+                    Paren(
+                        Bin(
+                            "+",
+                            Bin("*", Cast("long long", Var("n")), Var("C")),
+                            Var("c"),
+                        )
+                    ),
+                    Bin("*", Cast("long long", Var("H")), Var("W")),
+                )
             ),
         ),
         ArrayDecl("float", "d", 16, None),
@@ -2261,7 +2295,7 @@ def winograd_input_transform() -> Kernel:
         ),
     )
     return Kernel(
-        name="winograd_input",
+        name="winograd_input_nhwc" if nhwc else "winograd_input",
         params=(
             Tensor("x", type_name="float"),
             Tensor("v", read_only=False, type_name="float"),
@@ -2434,7 +2468,7 @@ def winograd_weight_transform() -> Kernel:
     )
 
 
-def winograd_output_transform(epilogue=None, extra=()) -> Kernel:
+def winograd_output_transform(epilogue=None, extra=(), layout: str = "nchw") -> Kernel:
     """输出变换：``Y = A^T M A`` + bias，一个线程一个 ``(o, tile)``。
 
     读 16 个 ``M``（每路相隔 ``O*NT``，同一 warp 内 ``t`` 连续所以每一路
@@ -2443,7 +2477,14 @@ def winograd_output_transform(epilogue=None, extra=()) -> Kernel:
 
     越界的输出位置（``HO`` / ``WO`` 为奇数时最后一个 tile 的右 / 下沿）
     不写——那些位置根本不存在，算出来也只是溢出。
+
+    ``layout="nhwc"``（5.45）只换写 ``y`` 的下标：从
+    ``((n*O + o)*HO + oh)*WO + ow`` 换成 ``((n*HO + oh)*WO + ow)*O + o``。
+    ``M`` 是内部缓冲，布局与输出无关。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
     m = lambda row, col: Index(
         "m",
         Bin(
@@ -2459,10 +2500,24 @@ def winograd_output_transform(epilogue=None, extra=()) -> Kernel:
     to_y = lambda oh, ow: Bin(
         "+",
         Var("obase"),
-        Bin(
-            "+",
-            Bin("*", Cast("long long", Paren(oh)), Var("WO")),
-            ow,
+        (
+            Bin(
+                "*",
+                Paren(
+                    Bin(
+                        "+",
+                        Bin("*", Cast("long long", Paren(oh)), Var("WO")),
+                        ow,
+                    )
+                ),
+                Var("O"),
+            )
+            if nhwc
+            else Bin(
+                "+",
+                Bin("*", Cast("long long", Paren(oh)), Var("WO")),
+                ow,
+            )
         ),
     )
     y00 = lambda row: Bin(
@@ -2502,16 +2557,32 @@ def winograd_output_transform(epilogue=None, extra=()) -> Kernel:
         Let(
             "const long long",
             "obase",
-            Bin(
-                "*",
-                Paren(
+            (
+                Bin(
+                    "+",
                     Bin(
-                        "+",
-                        Bin("*", Cast("long long", Var("n")), Var("O")),
-                        Var("o"),
-                    )
-                ),
-                Bin("*", Cast("long long", Var("HO")), Var("WO")),
+                        "*",
+                        Bin(
+                            "*",
+                            Bin("*", Cast("long long", Var("n")), Var("HO")),
+                            Var("WO"),
+                        ),
+                        Var("O"),
+                    ),
+                    Var("o"),
+                )
+                if nhwc
+                else Bin(
+                    "*",
+                    Paren(
+                        Bin(
+                            "+",
+                            Bin("*", Cast("long long", Var("n")), Var("O")),
+                            Var("o"),
+                        )
+                    ),
+                    Bin("*", Cast("long long", Var("HO")), Var("WO")),
+                )
             ),
         ),
         Let(
@@ -2621,7 +2692,7 @@ def winograd_output_transform(epilogue=None, extra=()) -> Kernel:
         ),
     )
     return Kernel(
-        name="winograd_output",
+        name="winograd_output_nhwc" if nhwc else "winograd_output",
         params=(
             Tensor("m", type_name="float"),
             Tensor("b", type_name="float"),

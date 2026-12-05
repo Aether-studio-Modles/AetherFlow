@@ -3384,5 +3384,38 @@ NHWC 分块核仍不支持分组；隐式 / Winograd / cuDNN 的 NHWC 仍未补�
 NHWC 的 auto 不选隐式；Winograd / cuDNN 仍只有 NCHW。
 
 
+## 5.45 NHWC Winograd 四段版
+
+**问题**：分块 / im2col / 隐式都有 NHWC 版，Winograd 四段版仍只接受 NCHW，
+NHWC 图上的 3x3 宽通道形状只能退回分块或 im2col。
+
+**做法**：
+- 内核：`winograd_input_transform(layout="nhwc")` 只换读 `x` 的寻址，从
+  `((n*C+c)*H + ih)*W + iw` 改成 `((n*H+ih)*W + iw)*C + c`（`Paren` 显式补齐
+  乘法优先级）；`winograd_output_transform(layout="nhwc")` 只换写 `y` 的寻址，
+  从 `((n*O+o)*HO + oh)*WO + ow` 改成 `((n*HO+oh)*WO + ow)*O + o`。`U` / `V` /
+  `M` 是内部缓冲，两种布局完全相同，因此 16 路 GEMM 逐字不变。内核名带
+  `_nhwc` 后缀。
+- 设备路径：`_conv2d_winograd(layout=...)` 负责三件事——`out` 形状切成
+  `(N,HO,WO,O)`、输入 / 输出变换的源码参数带上 layout、launch 缓存键带上
+  layout（否则两种布局会共用同一份已编译内核）。权重变换与 GEMM 不受影响。
+- 入口：NHWC 白名单加入 `winograd`；限定 groups=1、f32、3x3 / stride=1 /
+  dilation=1，不满足显式报错；bias 融进输出变换。auto 不变（仍是分块 /
+  im2col 二选一），融合版 `winograd_fused` 保持 NCHW。
+- HIP 不变：`_HIP_CONV_IMPLS` 本来就不含 winograd。
+
+**验证**：
+- `tests/test_nhwc_native.py`：两种布局的输入 / 输出变换渲染断言（`base`、
+  `obase` 的下标与内核名），显式 winograd 的布局透传与 bias，几何 / f16 /
+  groups 三条拒绝，NHWC 白名单拒绝改用 `winograd_fused`。
+- `tests/test_cuda_backend.py`：新增 `TestCudaConvWinograd`，真机上比较
+  Winograd NHWC 与 NCHW（要求逐位相等，含 bias）以及与参考实现的对拍；
+  本地无 GPU 按既有口径跳过。
+- 全量回归 `3999 tests / OK / 499 skipped`；ruff 通过。
+
+**明确没做**：融合版 `winograd_fused` 仍只有 NCHW；NHWC 的 auto 不选
+Winograd；HIP 仍未开放 winograd 实现。
+
+
 
 

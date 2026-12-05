@@ -2977,18 +2977,22 @@ def winograd_weight_source() -> Kernel:
     return winograd_weight_transform()
 
 
-def winograd_input_source() -> Kernel:
-    """Winograd F(2x2,3x3) 的输入变换 ``V = B^T d B``（生产路径）。"""
-    return winograd_input_transform()
+def winograd_input_source(layout: str = "nchw") -> Kernel:
+    """Winograd F(2x2,3x3) 的输入变换 ``V = B^T d B``（生产路径）。
+
+    ``layout="nhwc"``（5.45）只换读 ``x`` 的寻址；``V`` 仍是内部布局。
+    """
+    return winograd_input_transform(layout=layout)
 
 
-def winograd_output_source(epilogue=None, extra=()) -> Kernel:
+def winograd_output_source(epilogue=None, extra=(), layout: str = "nchw") -> Kernel:
     """Winograd F(2x2,3x3) 的输出变换 ``Y = A^T M A`` + bias（生产路径）。
 
     ``epilogue`` 非空时把后继逐元素链（BN / 激活）内联进写回点：``Y`` 不再
     落一次全局内存再被链读回来。默认 ``None`` 生成的源码逐字不变。
+    ``layout="nhwc"``（5.45）只换写 ``y`` 的寻址。
     """
-    return winograd_output_transform(epilogue=epilogue, extra=extra)
+    return winograd_output_transform(epilogue=epilogue, extra=extra, layout=layout)
 
 
 def winograd_fused_source(epilogue=None, extra=()) -> Kernel:

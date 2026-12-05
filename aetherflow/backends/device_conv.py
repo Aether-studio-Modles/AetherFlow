@@ -324,7 +324,7 @@ class _ConvMixin:
         ``conv2d_grouped(layout="nhwc")`` 生成；分块路径的累加顺序与 NCHW
         版逐字相同。
 
-        三条实现路径：
+        四条实现路径：
 
         - ``tiled``：groups=1 且 K 不大、输出够大时的默认选择，判据复用
           NCHW 版的 ``_use_tiled_conv``（含 shared 预算检查）；
@@ -335,10 +335,12 @@ class _ConvMixin:
           auto 在 f32 分组时默认用它——NHWC 下同组通道相邻，直算核既省掉
           列矩阵，也避免逐组切片时物化 ``ascontiguousarray`` 的拷贝。f16
           默认逐组走 im2col（hgemm 更成熟），显式 ``grouped`` 时从 5.43 起
-          也走直算核（存储按 f16 宽度，累加仍是 float）。
+          也走直算核（存储按 f16 宽度，累加仍是 float）；
+        - ``winograd``（5.45）：3x3 / stride=1 / dilation=1、groups=1 的 f32，
+          仅显式指定时使用（auto 仍是分块 / im2col 二选一）。四段版
+          与 NCHW 共用同一组系数，只换输入读与输出写的寻址。
 
-        隐式 GEMM、Winograd 与 cuDNN 没有 NHWC 内核，显式指定时明确失败，
-        不静默换布局或换实现。
+        cuDNN 没有 NHWC 内核，显式指定时明确失败，不静默换布局或换实现。
         """
         cp = self.cp
         if x.ndim != 4 or weight.ndim != 4:
@@ -361,11 +363,12 @@ class _ConvMixin:
             dtype=x.dtype,
             layout="nhwc",
         )
-        if impl not in ("auto", "tiled", "im2col", "grouped", "implicit"):
+        if impl not in ("auto", "tiled", "im2col", "grouped", "implicit", "winograd"):
             raise BackendCapabilityError(
-                "conv2d 的 NHWC 内核只有分块直算、im2col、分组直算与隐式 GEMM"
-                "（conv_impl='tiled' / 'im2col' / 'grouped' / 'implicit' / 'auto'），"
-                f"收到 conv_impl={impl!r}；请改用 layout='nchw'"
+                "conv2d 的 NHWC 内核只有分块直算、im2col、分组直算、隐式 GEMM "
+                "与 Winograd（conv_impl='tiled' / 'im2col' / 'grouped' / "
+                "'implicit' / 'winograd' / 'auto'），"
+                f"收到 conv_impl={impl!r}"
             )
         x = self._contig(x)
         weight = self._contig(weight)
@@ -419,6 +422,11 @@ class _ConvMixin:
                     "conv2d 的 NHWC 分块核只支持 groups=1；"
                     "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
                 )
+            if impl == "winograd":
+                raise BackendCapabilityError(
+                    "conv2d 的 NHWC Winograd 只支持 groups=1；"
+                    "分组卷积请用 conv_impl='auto'、'grouped'、'implicit' 或 'im2col'"
+                )
             if impl == "grouped" or (x.dtype != cp.float16 and impl == "auto"):
                 # f32 的 auto / grouped 与 f16 的显式 grouped：一次内核覆盖
                 # 全部组，写回融 bias（5.43 起直算核按存储宽度生成，f16 可用）
@@ -452,12 +460,23 @@ class _ConvMixin:
                     )
         elif x.dtype == cp.float16:
             # 分块核与隐式核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
-            if impl in ("tiled", "implicit"):
+            if impl in ("tiled", "implicit", "winograd"):
                 raise BackendCapabilityError(
                     f"conv2d 的 NHWC {impl} 内核只支持 float32；"
                     "f16 请用 conv_impl='auto' 或 'im2col'"
                 )
             out = self._conv2d_im2col_nhwc(x, weight, **dims)
+        elif impl == "winograd":
+            # 5.45：Winograd 的系数只对 3x3 / stride=1 / dilation=1 成立，
+            # 显式指定且不满足时明确失败（与 NCHW 版同一口径）。
+            if not conv_winograd_supported(kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw):
+                raise BackendCapabilityError(
+                    "conv2d 的 NHWC winograd 内核只支持 3x3、stride=1、dilation=1，"
+                    f"收到核 {kh}x{kw}、stride {(sh, sw)}、dilation {(dh, dw)}；"
+                    "请用 conv_impl='auto' 或 'im2col'"
+                )
+            out = self._conv2d_winograd(x, weight, bias, layout="nhwc", **dims)
+            bias = None
         elif impl == "implicit":
             # 5.44：显式指定才走隐式 GEMM；auto 不赌未做 NHWC A/B 的选择
             out = self._conv2d_implicit(x, weight, bias, layout="nhwc", **dims)
@@ -747,6 +766,7 @@ class _ConvMixin:
         epilogue=None,
         extra=(),
         extra_args=(),
+        layout: str = "nchw",
     ):
         """Winograd F(2x2,3x3)：用 16 个小 GEMM 换掉 9 倍的乘法。
 
@@ -766,6 +786,10 @@ class _ConvMixin:
         ``kh`` / ``kw`` / ``sh`` / ``sw`` / ``dh`` / ``dw`` 只用来断言——
         调用方已在派发处拒绝非 3x3 stride=1 dilation=1 的形状，这里不重复
         写判据，但保留参数是为了与其它卷积入口同签名。
+
+        ``layout="nhwc"``（5.45）只改三处：``out`` 的形状是 ``(N,HO,WO,O)``、
+        输入变换读 ``x`` 的寻址、输出变换写 ``out`` 的寻址。``U`` / ``V`` /
+        ``M`` 都是内部缓冲，布局与调用方无关。
         """
         cp = self.cp
         th = cdiv(ho, 2)
@@ -774,27 +798,43 @@ class _ConvMixin:
         u = cp.empty((16, o, c), dtype=x.dtype)
         v = cp.empty((16, c, nt), dtype=x.dtype)
         m = cp.empty((16, o, nt), dtype=x.dtype)
-        out = cp.empty((n, o, ho, wo), dtype=x.dtype)
+        out = cp.empty(
+            (n, ho, wo, o) if layout == "nhwc" else (n, o, ho, wo),
+            dtype=x.dtype,
+        )
         dtype_key = self._kind(x)
 
-        def launch(name: str, total: int, args, epi=None, epi_extra=()) -> None:
+        def launch(
+            name: str, total: int, args, epi=None, epi_extra=(), src_layout=None
+        ) -> None:
             block, grid = self._grid("conv2d", total)
             # epilogue 改变了输出变换的源码与参数表，内核缓存键必须带上它，
             # 否则同一张图里"带 BN 的 conv"与"不带 BN 的 conv"会共用内核。
+            # 布局同理：NHWC 与 NCHW 的输入/输出变换源码不同。
             key = (name, dtype_key)
+            if src_layout is not None:
+                key += (("layout", src_layout),)
             if epi is not None:
                 key += ((tuple(epi_extra),),)
+
+            def build():
+                factory = getattr(self.codegen, f"{name}_source")
+                kwargs = {}
+                if src_layout is not None:
+                    kwargs["layout"] = src_layout
+                if epi is not None:
+                    kwargs["epilogue"] = epi
+                    kwargs["extra"] = epi_extra
+                return factory(**kwargs) if kwargs else factory()
+
             kernel = self._kernel(
                 key,
-                lambda: self.codegen.render(
-                    getattr(self.codegen, f"{name}_source")(epilogue=epi, extra=epi_extra)
-                    if epi is not None
-                    else getattr(self.codegen, f"{name}_source")(),
-                    x.dtype,
-                ),
+                lambda: self.codegen.render(build(), x.dtype),
                 name,
             )
             kernel((grid,), (block,), args)
+
+        src_layout = None if layout == "nchw" else layout
 
         # ---- 权重变换：U[p][o][c] = (G g G^T)[p] ----
         total = o * c
@@ -821,6 +861,7 @@ class _ConvMixin:
                 np.int32(pw),
                 np.int64(total),
             ),
+            src_layout=src_layout,
         )
         # ---- 逐元素乘并沿输入通道求和：16 个 (O, C) x (C, NT) ----
         blas = self._cublas()
@@ -857,6 +898,7 @@ class _ConvMixin:
             + tuple(extra_args),
             epi=epilogue,
             epi_extra=extra,
+            src_layout=src_layout,
         )
         return out
 
