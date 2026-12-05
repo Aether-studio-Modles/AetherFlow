@@ -502,6 +502,9 @@ UNARY_EXPR = {
     # 反向规则只用这些基本语义组合，所以反向图不需要单独的 kernel。
     "exp": "expf(x)",
     "log": "logf(x)",
+    "log1p": "log1pf(x)",
+    "log2": "log2f(x)",
+    "log10": "log10f(x)",
     "sqrt": "sqrtf(x)",
     "sin": "sinf(x)",
     "cos": "cosf(x)",

@@ -3896,3 +3896,29 @@ align/recompute 分支不变。AA 的 tap 数由 `k=max(s,1)` 决定，out==in �
 - 明确没做：真机执行（本机无 GPU）；复数 `abs`（项目无复数 IR）。
 - 全量回归 `4062 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
   通过。
+
+### 5.57 log1p / log2 / log10 一元算子（2026-12-05）
+
+**语义**：
+- 参考 `np.log1p` / `np.log2` / `np.log10`。`log1p` 在 x 接近 0 时保持
+  相对精度（`log(1+x)` 会把 1e-8 以下的增量吃成 0），定义域 x > -1，
+  越界按 numpy 返回 NaN。
+- 反向分别是 `1/(1+x)`、`1/(x·ln2)`、`1/(x·ln10)`；换底常数用 f64 字面量
+  写进 `constant`，再按输出 dtype 降精度，不新增常量节点类型。
+
+**改动面**：与 5.56 同一条登记面——`ir/ops.py` 一元表、`ir/grad_rules.py`
+的 `@vjp`、`lower/kernels/elementwise.py` 与 `backends/cuda/codegen.py`
+两处 `UNARY_EXPR`、`device_elementwise.py` 的 `_op_*` 与 `device_backend.py`
+注册、`GPU_OPS` / `_ELEMENTWISE_TUNABLE_OPS` / `BF16_OPS` /
+`_ELEMENTWISE_OPS`。conformance 加 3 条；输入取正，避开 `log1p(x < -1)`
+的 NaN——确定性检查用 `np.array_equal`，NaN 会被误判成"两次结果不同"。
+
+**验证**：
+- `TestLogFamily` 3 条：`log2` / `log10` 前向对拍；`log1p` 在 `±1e-12`
+  处与 `np.log1p` 逐位相同且不为 0；三个反向与解析式、数值梯度对拍。
+- `TestDeviceLogFamilyKernel` 2 条：f32 / f16 / HIP 渲染含 `log1pf` /
+  `log2f` / `log10f` 且无占位符残留、f16 走 `af_ld_h`、HIP 用
+  `_Float16`；三张精度表与可调优表都登记。
+- 明确没做：真机执行（本机无 GPU）。
+- 全量回归 `4067 tests / OK / 499 skipped`（新增 5 条），ruff 0.17.6
+  通过。

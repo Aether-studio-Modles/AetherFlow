@@ -144,6 +144,9 @@ UNARY_EXPR = {
     ),
     "exp": lambda x: Call("expf", (x,)),
     "log": lambda x: Call("logf", (x,)),
+    "log1p": lambda x: Call("log1pf", (x,)),
+    "log2": lambda x: Call("log2f", (x,)),
+    "log10": lambda x: Call("log10f", (x,)),
     "sqrt": lambda x: Call("sqrtf", (x,)),
     # 三角族：RoPE 的 sin / cos 表由这两个算子按位置生成。
     "sin": lambda x: Call("sinf", (x,)),

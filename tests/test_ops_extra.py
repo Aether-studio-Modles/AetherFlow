@@ -1553,6 +1553,46 @@ class TestAbs(unittest.TestCase):
         np.testing.assert_array_equal(got, np.zeros(3))
 
 
+class TestLogFamily(unittest.TestCase):
+    """``log1p`` / ``log2`` / ``log10``：参考语义与换底后的反向。"""
+
+    def test_forward_matches_numpy(self):
+        rng = np.random.default_rng(21)
+        xs = np.abs(rng.standard_normal((4, 6))) + 0.25
+        for name, fn in (("log2", np.log2), ("log10", np.log10)):
+            g = Graph(name + "_fwd")
+            x = g.input("x", f64[4, 6])
+            g.output(g.add_node(name, [x]), "y")
+            out = _run(g, {"x": xs})["y"]
+            np.testing.assert_allclose(out, fn(xs), rtol=1e-15, atol=1e-15)
+
+    def test_log1p_keeps_precision_near_zero(self):
+        """``log(1+x)`` 会把 1e-12 吃成 0，log1p 必须原样保留。"""
+        xs = np.array([0.0, 1e-12, -1e-12, 1e-8, 0.5, -0.5])
+        g = Graph("log1p_precision")
+        x = g.input("x", f64[6])
+        g.output(g.add_node("log1p", [x]), "y")
+        out = _run(g, {"x": xs})["y"]
+        np.testing.assert_array_equal(out, np.log1p(xs))
+        self.assertNotEqual(float(out[1]), 0.0)
+
+    def test_backward_matches_analytic(self):
+        xs = np.array([0.25, 0.5, 1.0, 2.0])
+        cases = (
+            ("log2", lambda v: 1.0 / (v * np.log(2.0))),
+            ("log10", lambda v: 1.0 / (v * np.log(10.0))),
+            ("log1p", lambda v: 1.0 / (1.0 + v)),
+        )
+        for name, expected in cases:
+            g = Graph(name + "_grad")
+            x = g.input("x", f64[4])
+            g.output(g.add_node(name, [x]), "y")
+            analytic = _analytic_grad(g, {"x": xs.copy()}, ["x"])[0]
+            np.testing.assert_allclose(analytic, expected(xs), rtol=1e-12, atol=1e-12)
+            numeric = _numeric_grad(g, {"x": xs.copy()}, "x")
+            np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-8)
+
+
 class TestArgMin(unittest.TestCase):
     """``argmin``：输出 i32，并列取第一次出现，不可导。"""
 

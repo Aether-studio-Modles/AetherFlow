@@ -4077,6 +4077,39 @@ class TestDeviceAbsKernel(unittest.TestCase):
             self.assertIn("abs", ops)
 
 
+class TestDeviceLogFamilyKernel(unittest.TestCase):
+    """设备端 log1p / log2 / log10：渲染与精度登记。不需要 GPU。"""
+
+    def test_renders_expected_intrinsics_for_f32_f16_and_hip(self):
+        from aetherflow.backends.cuda import codegen
+        from aetherflow.backends.hip import codegen as hip_codegen
+
+        cases = (
+            ("log1p", "log1pf"),
+            ("log2", "log2f"),
+            ("log10", "log10f"),
+        )
+        for kind, symbol in cases:
+            f32 = codegen.render(codegen.unary_source(kind), np.float32)
+            self.assertIn(symbol, f32)
+            for leftover in ("%T%", "%LD%", "%ST%", "%PRELUDE%"):
+                self.assertNotIn(leftover, f32)
+            f16 = codegen.render(codegen.unary_source(kind), np.float16)
+            self.assertIn("af_ld_h", f16)
+            self.assertTrue(f16.isascii())
+            hip = hip_codegen.render(hip_codegen.unary_source(kind), np.float16)
+            self.assertIn(symbol, hip)
+            self.assertIn("_Float16", hip)
+
+    def test_registered_for_f32_f16_and_bf16(self):
+        from aetherflow.backends.device_shared import GPU_OPS, _ELEMENTWISE_TUNABLE_OPS
+        from aetherflow.backends.cuda.backend import BF16_OPS, CUDA_OPS
+
+        for name in ("log1p", "log2", "log10"):
+            for ops in (GPU_OPS, CUDA_OPS, BF16_OPS, _ELEMENTWISE_TUNABLE_OPS):
+                self.assertIn(name, ops)
+
+
 class TestDeviceArgsortKernel(unittest.TestCase):
     """设备端 argsort 的静态约束，不需要 GPU：渲染 + 共享内存预算。
 

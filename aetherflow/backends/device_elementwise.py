@@ -298,6 +298,16 @@ class _ElementwiseMixin:
     def _op_log(self, node, args, attrs):
         return self._unary("log", args)
 
+    def _op_log1p(self, node, args, attrs):
+        """log(1+x)：``log1pf`` 在 x 接近 0 时不会把增量吃进 1.0 里。"""
+        return self._unary("log1p", args)
+
+    def _op_log2(self, node, args, attrs):
+        return self._unary("log2", args)
+
+    def _op_log10(self, node, args, attrs):
+        return self._unary("log10", args)
+
     def _op_sqrt(self, node, args, attrs):
         return self._unary("sqrt", args)
 

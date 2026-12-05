@@ -754,6 +754,12 @@ def _ieee_math(fn):
 for _name, _ref, _doc in (
     ("exp", _ieee_math(np.exp), "自然指数 e^x"),
     ("log", _ieee_math(np.log), "自然对数 ln(x)"),
+    # 对数族。``log1p`` 在 x 接近 0 时保持相对精度（``log(1+x)`` 会把
+    # 1e-8 以下的增量吃掉），是交叉熵 / 计数特征的标准入口；``log2`` 与
+    # ``log10`` 分别用于信息量与数量级换算，设备端都有单指令实现。
+    ("log1p", _ieee_math(np.log1p), "log(1+x)，x 接近 0 时保持相对精度"),
+    ("log2", _ieee_math(np.log2), "以 2 为底的对数"),
+    ("log10", _ieee_math(np.log10), "以 10 为底的对数"),
     ("sqrt", _ieee_math(np.sqrt), "平方根"),
     # 三角族。RoPE 的位置编码要按位置算 sin / cos，缺了它构建 Llama / Qwen
     # 的前向就得把整张表退化成"主机算好再喂常量"，图就无法按 seq_len 重建。

@@ -397,6 +397,30 @@ def _log(ctx):
     return (ctx.b.add_node("div", [ctx.g, ctx.input(0)]),)
 
 
+@vjp("log1p")
+def _log1p(ctx):
+    """d/dx log1p(x) = 1/(1+x)。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    one = _const(b, 1.0, ctx.output.type.dtype)
+    return (b.add_node("div", [g, b.add_node("add", [one, x])]),)
+
+
+@vjp("log2")
+def _log2(ctx):
+    """d/dx log2(x) = 1/(x·ln2)。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    ln2 = _const(b, 0.6931471805599453, ctx.output.type.dtype)
+    return (b.add_node("div", [g, b.add_node("mul", [x, ln2])]),)
+
+
+@vjp("log10")
+def _log10(ctx):
+    """d/dx log10(x) = 1/(x·ln10)。"""
+    b, g, x = ctx.b, ctx.g, ctx.input(0)
+    ln10 = _const(b, 2.302585092994046, ctx.output.type.dtype)
+    return (b.add_node("div", [g, b.add_node("mul", [x, ln10])]),)
+
+
 @vjp("sin")
 def _sin(ctx):
     """d/dx sin(x) = cos(x)。"""
