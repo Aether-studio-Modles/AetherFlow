@@ -828,15 +828,54 @@ class TestTorchExport(unittest.TestCase):
                 # 非 constant 模式在 torch 里不接受一维张量，用 (B, L) 覆盖单维填充。
                 self._roundtrip(M1d().eval(), torch.randn(2, 6), atol=0.0)
 
-    def test_pad_nonzero_value_is_rejected(self):
-        from aetherflow.frontend import UnsupportedOperatorError
+    def test_pad_nonzero_value(self):
+        """constant 模式的非零 value：标量常量块 + broadcast_to + concat 展开，
+        结果与 torch 逐位相同（纯搬运 + 已知常量，atol=0）。"""
+
+        for value in (1.0, -2.5):
+            with self.subTest(value=value, rank=1):
+
+                class M1d(nn.Module):
+                    def forward(self, x):
+                        return F.pad(x, (2, 1), value=value)
+
+                imported = self._roundtrip(M1d().eval(), torch.randn(5), atol=0.0)
+                ops = [n.op.name for n in imported.graph.nodes]
+                self.assertNotIn("pad", ops)
+                self.assertIn("concat", ops)
+                self.assertIn("constant", ops)
+
+            with self.subTest(value=value, rank=4):
+
+                class M4d(nn.Module):
+                    def forward(self, x):
+                        return F.pad(x, (1, 2, 0, 1, 2, 0), value=value)
+
+                self._roundtrip(M4d().eval(), torch.randn(2, 3, 4, 5), atol=0.0)
+
+        with self.subTest(dtype="int32"):
+            # 整型 value 要按 i32 承载（IR 没有 i64），常量构造不能落到浮点。
+            class MInt(nn.Module):
+                def forward(self, x):
+                    return F.pad(x, (1, 2), value=3)
+
+            self._roundtrip(
+                MInt().eval(),
+                torch.arange(6, dtype=torch.int32).reshape(2, 3),
+                atol=0.0,
+            )
+
+    def test_pad_zero_value_keeps_pad_node(self):
+        """value=0 仍走 ``pad`` 节点：不为了统一路径白造 constant / concat。"""
 
         class M(nn.Module):
             def forward(self, x):
-                return F.pad(x, (1, 1), value=1.0)
+                return F.pad(x, (1, 1), value=0.0)
 
-        with self.assertRaisesRegex(UnsupportedOperatorError, "value"):
-            self.import_exported(torch.export.export(M().eval(), (torch.randn(1, 1, 3, 3),)))
+        imported = self._roundtrip(M().eval(), torch.randn(1, 1, 3, 3), atol=0.0)
+        ops = [n.op.name for n in imported.graph.nodes]
+        self.assertEqual(ops.count("pad"), 1)
+        self.assertNotIn("constant", ops)
 
     def test_expand_as_stack_and_split(self):
         class M(nn.Module):

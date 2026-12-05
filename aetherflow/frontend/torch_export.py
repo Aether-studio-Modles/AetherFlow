@@ -268,6 +268,54 @@ def _nonconstant_pad_axis(
     return g.concat(*parts, axis=dim)
 
 
+def _constant_pad_axis(
+    g: Graph, x: Value, dim: int, before: int, after: int, fill: Value, node_name: str
+) -> Value:
+    """constant 模式且 value != 0：把标量常量广播成两端块再拼接。
+
+    等价于"先补零、再把新增区域换成 value"，但不需要 mask / where 这类中间
+    张量：新增区域在每一维都是两个连续块，形状由 ``x`` 的静态维直接给出。
+    逐维处理与 torch 的定义一致（每维的下标映射互不影响）。
+    """
+    if not isinstance(x.type.shape[dim], int):
+        raise UnsupportedOperatorError(
+            f"节点 {node_name} 的 constant pad 落在符号维 {x.type.shape[dim]!r} 上；"
+            "concat 需要拼接维是静态量，请先固定该维"
+        )
+    shape = list(x.type.shape)
+    parts: List[Value] = []
+    if before:
+        head_shape = list(shape)
+        head_shape[dim] = before
+        parts.append(g.broadcast_to(fill, shape=tuple(head_shape)))
+    parts.append(x)
+    if after:
+        tail_shape = list(shape)
+        tail_shape[dim] = after
+        parts.append(g.broadcast_to(fill, shape=tuple(tail_shape)))
+    return g.concat(*parts, axis=dim)
+
+
+def _constant_fill_value(dtype: DType, value: Any, node_name: str) -> float:
+    """把 pad 的 value 规范成 ``constant`` 节点可承载的标量。
+
+    ``constant`` 的 ``value`` 属性按 float 存储，再由参考语义转换为目标 dtype；
+    对整型 / bool 做一次显式校验，避免 1.5 被 numpy 静默截断成 1 这种"看起来
+    能跑、语义却和 torch 不同"的情况。
+    """
+    raw = float(value)
+    if dtype is boolean:
+        return 1.0 if raw != 0.0 else 0.0
+    if dtype is i32:
+        if raw != int(raw):
+            raise UnsupportedOperatorError(
+                f"节点 {node_name} 的 pad value={value} 不是整数，"
+                f"但输入 dtype 是 {dtype.value}；torch 在这里会报错"
+            )
+        return float(int(raw))
+    return raw
+
+
 def import_exported(
     exported_program: Any, name: str = "imported", param_prefix: str = "p_"
 ) -> ImportedModel:
@@ -1459,13 +1507,18 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 f"节点 {node.name} 的 pad mode={mode!r}；"
                 "支持 constant / reflect / replicate / circular"
             )
-        if mode == "constant" and value is not None and float(value) != 0.0:
-            raise UnsupportedOperatorError(
-                f"节点 {node.name} 的 pad value={value}；IR 的 pad 只补零"
+        pairs = [(int(pad[2 * i]), int(pad[2 * i + 1])) for i in range(len(pad) // 2)]
+        nonzero_value = mode == "constant" and value is not None and float(value) != 0.0
+        fill = None
+        if nonzero_value and any(before or after for before, after in pairs):
+            # value=0（或全零 pad）仍走 ``pad`` 节点；非零时用标量常量块拼两端，
+            # 因为 IR 的 pad 只补零。
+            fill = g.constant(
+                _constant_fill_value(x.type.dtype, value, node.name),
+                dtype=x.type.dtype,
             )
         y = x
-        for pair_index in range(len(pad) // 2):
-            before, after = int(pad[2 * pair_index]), int(pad[2 * pair_index + 1])
+        for pair_index, (before, after) in enumerate(pairs):
             if before < 0 or after < 0:
                 raise UnsupportedOperatorError(
                     f"节点 {node.name} 的负 pad（裁剪）={(before, after)}；"
@@ -1479,7 +1532,10 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                     f"节点 {node.name} 的 pad 指定了比输入秩更多的维度"
                 )
             if mode == "constant":
-                y = g.pad(y, dim=dim, before=before, after=after)
+                if fill is None:
+                    y = g.pad(y, dim=dim, before=before, after=after)
+                else:
+                    y = _constant_pad_axis(g, y, dim, before, after, fill, node.name)
             else:
                 y = _nonconstant_pad_axis(g, y, dim, before, after, mode, node.name)
         return y

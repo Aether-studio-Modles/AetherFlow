@@ -2989,4 +2989,43 @@ reflect 的 `pad`、非整数 `pow` 指数仍显式拒绝；没有为 `clamp` �
 这里跟随同一约束、不加特殊处理；没有为这三种模式新增设备内核（`flip` /
 `slice` / `concat` / `broadcast_to` 的既有设备路径直接复用）。
 
+## 5.36 前端支持 constant pad 的非零 value
+
+**问题**：IR 的 `pad` 只补零，`aten.pad.default` 对 `mode="constant"` 且
+`value != 0` 一律拒绝（5.35 的「明确没做」）。`F.pad(value=...)` 在卷积 /
+Transformer 的 attention bias、VAE 的边缘填充里很常见，拒绝意味着整个模型
+无法导入。
+
+**做法**：
+
+- **不新增内核**：非零 constant 填充等价于"把每一维两端的新增区域换成
+  value"。新增 `_constant_pad_axis`：建一个 0 维 `constant` 节点，按当前维
+  用 `broadcast_to` 摊成 `before` / `after` 长度的块，再与原张量在该维
+  `concat`。块形状由 `x` 的静态维直接推出，非拼接维沿用原形状（符号维可
+  保留，`concat` 只要求拼接维静态）。
+- **零值不换路**：`value` 为 0（或 pad 全零）仍走原来的单个 `pad` 节点，
+  不为统一路径白造常量 / concat；非零时才建常量节点，全零 pad 不产生死节点。
+- **标量归一**：`constant` 的 `value` 按 float 存、参考语义再转 dtype。bool
+  归一成 0/1；i32 要求整数值（`value=1.5` 显式拒绝，避免 numpy 静默截断成
+  1）；其余 dtype 原样透传。
+- 负 pad（裁剪）仍统一拒绝并指向 `slice`，与 5.35 一致。
+
+**验证**：
+
+- `tests/test_frontend.py`：旧的 `test_pad_nonzero_value_is_rejected` 换成
+  `test_pad_nonzero_value`：`value=1.0` / `-2.5` 各在 1D `(2,1)` 与 4D
+  `(1,2,0,1,2,0)` 上填充，另加 i32 输入 `value=3` 的 2D case，共 5 个
+  subTest，与 torch eager 逐位对拍（`atol=0.0`）；1D case 断言图里不含
+  `pad`、含 `constant` 与 `concat`。新增
+  `test_pad_zero_value_keeps_pad_node` 固定"零值仍只有一个 pad、不产生
+  constant 节点"的回归。全文件 `99 passed / 2 skipped`。
+- 全量回归：`3424 passed / 495 skipped / 583 subtests`，0 失败。
+- `README.md` 生态段：非零 `value` 移出拒绝清单，写明拼接方式与"`value=0`
+  仍走单个 `pad` 节点"。
+
+**明确没做**：负 pad（裁剪）仍要求显式 `slice`；value 不做跨 dtype 提升
+（输入 dtype 决定常量 dtype，i32 只校验整值）；没有新增设备内核
+（`constant` / `broadcast_to` / `concat` 的既有设备路径直接复用）。
+
+
 

@@ -517,8 +517,10 @@ TVM 的主要差距：
   图内 `clamp` 边界（张量 min / max）落成广播比较 + `where`，NaN 原样透传；
   `pad` 的 `reflect` / `replicate` / `circular` 三种模式落成 `slice` + `flip` +
   `concat`（逐维独立展开，reflect 要求填充量 < 维长、circular <= 维长，与
-  torch 的上限一致），不需要新的设备内核；
-  但 `copy_`、非零 `pad` 的 value、非整数 `pow` 指数都**显式拒绝**，
+  torch 的上限一致）；`constant` 模式的非零 `value` 用标量常量块拼接
+  （`broadcast_to` + `concat`，`value=0` 仍走单个 `pad` 节点），都不需要新的
+  设备内核；
+  但 `copy_`、非整数 `pow` 指数都**显式拒绝**，
   不会退化成近似实现；
 - **硬件**：NVIDIA sm_75 与 AMD gfx1100 / gfx1102 各一张卡，无 Intel / Apple / 移动端。
   WSL 上的 HIP 需要 `HSA_ENABLE_DXG_DETECTION=1`，否则 `hsa_init` 失败、设备数报 0。
