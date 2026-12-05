@@ -2094,4 +2094,39 @@ reduce_sum→reduce_sum 36（第二个是长度 1 轴的 no-op）。
 - 注意：`TelemetryRecorder` 的逐节点 GPU ms 在 WSL 上严重失真，只能看 op 计数与形状；
   大档单次 20 步波动可达 ±15%，必须 3 轮取最小值。
 
+**Adam 更新段优化（2026-12-05）**：
+
+`--micro` 细分把"单次 Adam 调用 41µs"这个旧结论推翻了：真正的
+`hipModuleLaunchKernel` 只有 **3.7µs**，其余 **18.7µs 全在 Python 侧**——
+每次调用重算源码摘要查表、重建 12 个 ctypes 实参对象。旧数字是计时干扰。
+
+两处改动：
+
+1. `backends/hip/runtime.py`：`HipFunction.plan()` + `_CallPlan`——指针实参
+   打包一次，之后 `launch(*scalars)` 只写标量槽位再 launch；Adam 内核模块级
+   缓存，`adam_update` 按 `(param, grad, m, v 指针, 元素数)` 缓存计划。
+   单次调用 22.8 → **4.3µs**。缓存命中即代表实参指向同一块内存；是否连续
+   仍由 `Adam._update` 的 `_fused_adam_ok` 把关，所以视图不会走错。
+2. `train/optim.py`：`Adam` 缓存 `array_module` 结果与"param/m/v 已验证可融合"
+   结论（grad 每步是新数组，布局每步照查）；新增 `_invalidate_caches()`，
+   由 `rebind` 与 `_commit_state` 调用，换参数表/换槽位时作废。
+
+分段实测（大档 E=192 L=4 B=8 T=64，10 步）：
+
+| 段 | 优化前 | 优化后 |
+|---|---|---|
+| update（host 派发） | 1.863 ms | **0.74 ms** |
+| update_wait | 0.091 ms | 0.09–0.28 ms |
+
+同会话总步 20 步 × 3 轮取最小 27.5 → 26.7 ms；loss **5.493780** 与基线逐位
+一致（5 步单轮对拍）。结论：设备态的优化器更新瓶颈在 Python/ctypes 单次
+调用成本，不在 GPU；压掉"每参数一次调用"的固定开销即可，不必做扁平单内核。
+
+**`_band` 改 gather：语义正确但更慢，已回退**
+
+把 `pad + W 次 slice + concat` 换成常量下标 `gather`（单次内核、反向单次
+散射）：节点 502→383、loss 完全一致（5.493780），但 5 步实测
+30.55 → **33.71 ms**（慢 ~10%）。原因是 gather 内核逐元素做整数 div/mod、
+读 3.1MB 下标表，反向还要原子累加争用，比连续 concat 拷贝更贵。已完整回退。
+
 **注意**：`g:\Cloumi\Nucleus` 里有用户自己未提交的改动，不要提交、不要 reset，只放临时脚本。

@@ -28,6 +28,11 @@ def _host_copy(arr) -> np.ndarray:
     return np.array(to_host(arr), copy=True)
 
 
+def _contiguous_f32(arr) -> bool:
+    """单个数组是否可当融合内核的扁平实参：f32 且连续。"""
+    return np.dtype(arr.dtype) == np.dtype(np.float32) and arr.flags.c_contiguous
+
+
 def _fused_adam_ok(param, grad, m, v) -> bool:
     """融合内核的前提：四者是同一种 f32 连续数组。
 
@@ -82,6 +87,14 @@ class Optimizer:
                 xp = array_module(params[name])
                 if array_module(arr) is not xp:
                     slot[name] = xp.asarray(arr)
+        self._invalidate_caches()
+
+    def _invalidate_caches(self) -> None:
+        """丢弃与参数/槽位身份相关的缓存（子类按需覆写）。
+
+        ``rebind`` 会换掉整张参数表，``_commit_state`` 会换掉整批槽位；
+        任何"这个参数已经验证过布局"之类的结论都必须跟着作废。
+        """
 
     # -- 子类实现 -----------------------------------------------------
 
@@ -297,6 +310,7 @@ class Optimizer:
         self.step_count = step
         if restored_lr is not None:
             self.lr = restored_lr
+        self._invalidate_caches()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(lr={self.lr:g}, steps={self.step_count})"
@@ -402,6 +416,15 @@ class Adam(Optimizer):
         self.weight_decay = float(weight_decay)
         self._m: Dict[str, np.ndarray] = {}
         self._v: Dict[str, np.ndarray] = {}
+        # 每参数的后端模块与"融合可用"结论：设备态下每步都要用，重复探测
+        # （``array_module`` 的类型链 + 四次连续性检查）在 60 个参数上能占
+        # 更新段的两成。参数表或槽位一换就由 ``_invalidate_caches`` 作废。
+        self._xp_cache: Dict[str, object] = {}
+        self._fused: Dict[str, tuple] = {}
+
+    def _invalidate_caches(self) -> None:
+        self._xp_cache.clear()
+        self._fused.clear()
 
     def _slots(self) -> Mapping[str, MutableMapping[str, np.ndarray]]:
         return {"m": self._m, "v": self._v}
@@ -417,7 +440,10 @@ class Adam(Optimizer):
         }
 
     def _update(self, name: str, param: np.ndarray, grad: np.ndarray) -> None:
-        xp = array_module(param)
+        xp = self._xp_cache.get(name)
+        if xp is None:
+            xp = array_module(param)
+            self._xp_cache[name] = xp
 
         m = self._m.get(name)
         v = self._v.get(name)
@@ -433,16 +459,32 @@ class Adam(Optimizer):
         # weight decay，所以这里传**原始**梯度——先做 `g + wd*p` 等于让每个
         # 参数白白多发两次内核，融合的收益当场少一大截。
         fused = getattr(xp, "adam_update", None)
-        if fused is not None and _fused_adam_ok(param, grad, m, v):
-            t = self.step_count + 1
-            fused(
-                param, grad, m, v,
-                float(self.lr), float(self.beta1), float(self.beta2),
-                float(self.eps), float(self.weight_decay),
-                float(1.0 - math.pow(self.beta1, t)),
-                float(1.0 - math.pow(self.beta2, t)),
-            )
-            return
+        if fused is not None:
+            # 参数与两个矩都常驻，身份不变；梯度每步是新数组，布局必须
+            # 每步单独查。只省掉前三个的重复探测。
+            known = self._fused.get(name)
+            if (
+                known is not None
+                and known[0] is param
+                and known[1] is m
+                and known[2] is v
+                and _contiguous_f32(grad)
+            ):
+                ok = True
+            else:
+                ok = _fused_adam_ok(param, grad, m, v)
+                if ok:
+                    self._fused[name] = (param, m, v)
+            if ok:
+                t = self.step_count + 1
+                fused(
+                    param, grad, m, v,
+                    float(self.lr), float(self.beta1), float(self.beta2),
+                    float(self.eps), float(self.weight_decay),
+                    float(1.0 - math.pow(self.beta1, t)),
+                    float(1.0 - math.pow(self.beta2, t)),
+                )
+                return
 
         g = grad
         if self.weight_decay:
