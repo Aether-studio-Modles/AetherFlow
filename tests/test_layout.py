@@ -451,6 +451,92 @@ class TestHipNativeNHWC(unittest.TestCase):
             np.transpose(got, (0, 3, 1, 2)), want, rtol=2e-2, atol=2e-2
         )
 
+    def test_nhwc_grouped_conv_matches_nchw(self):
+        """5.42：f32 分组走 NHWC 直算核，与 NCHW 分组一致（含 bias）。"""
+        data = _RNG.standard_normal((2, 4, 8, 8)).astype(np.float32)
+        weight = _RNG.standard_normal((6, 2, 3, 3)).astype(np.float32)
+        bias = _RNG.standard_normal((6,)).astype(np.float32)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (2, 8, 8, 4) if layout == "nhwc" else (2, 4, 8, 8)
+            x = g.input("x", f32[shape])
+            w = g.input("w", f32[6, 2, 3, 3])
+            b = g.input("b", f32[6])
+            attrs = {"stride": 1, "padding": 1, "groups": 2}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, b, **attrs), "y")
+            return g
+
+        backend = HipBackend()
+        want = backend.execute(build(), {"x": data, "w": weight, "b": bias})["y"]
+        got = backend.execute(
+            build("nhwc"),
+            {
+                "x": np.transpose(data, (0, 2, 3, 1)),
+                "w": weight,
+                "b": bias,
+            },
+        )["y"]
+        self.assertEqual(got.shape, (2, 8, 8, 6))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
+        )
+
+    def test_nhwc_depthwise_conv_matches_nchw(self):
+        """depthwise 是 groups==C==O 的特例，NHWC 直算核一次覆盖全部组。"""
+        data = _RNG.standard_normal((1, 4, 7, 7)).astype(np.float32)
+        weight = _RNG.standard_normal((4, 1, 3, 3)).astype(np.float32)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (1, 7, 7, 4) if layout == "nhwc" else (1, 4, 7, 7)
+            x = g.input("x", f32[shape])
+            w = g.input("w", f32[4, 1, 3, 3])
+            attrs = {"stride": 1, "padding": 1, "groups": 4}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, **attrs), "y")
+            return g
+
+        backend = HipBackend()
+        want = backend.execute(build(), {"x": data, "w": weight})["y"]
+        got = backend.execute(
+            build("nhwc"), {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight}
+        )["y"]
+        self.assertEqual(got.shape, (1, 7, 7, 4))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=1e-5, atol=1e-5
+        )
+
+    def test_nhwc_grouped_float16_falls_back_to_im2col(self):
+        """f16 分组逐组走 im2col，与 NCHW 的逐组 f16 结果一致。"""
+        data = _RNG.standard_normal((2, 4, 8, 8)).astype(np.float16)
+        weight = (_RNG.standard_normal((6, 2, 3, 3)) * 0.3).astype(np.float16)
+
+        def build(layout=None):
+            g = Graph()
+            shape = (2, 8, 8, 4) if layout == "nhwc" else (2, 4, 8, 8)
+            x = g.input("x", f16[shape])
+            w = g.input("w", f16[6, 2, 3, 3])
+            attrs = {"stride": 1, "padding": 1, "groups": 2}
+            if layout is not None:
+                attrs["layout"] = layout
+            g.output(g.conv2d(x, w, **attrs), "y")
+            return g
+
+        backend = HipBackend()
+        want = backend.execute(build(), {"x": data, "w": weight})["y"]
+        got = backend.execute(
+            build("nhwc"), {"x": np.transpose(data, (0, 2, 3, 1)), "w": weight}
+        )["y"]
+        self.assertEqual(got.dtype, np.float16)
+        self.assertEqual(got.shape, (2, 8, 8, 6))
+        np.testing.assert_allclose(
+            np.transpose(got, (0, 3, 1, 2)), want, rtol=2e-2, atol=2e-2
+        )
+
     def test_nhwc_maxpool_matches_nchw(self):
         g_nchw = Graph()
         x = g_nchw.input("x", f32[2, 3, 8, 8])

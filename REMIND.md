@@ -3271,5 +3271,54 @@ Winograd 的变换域）累加顺序不同，`apply_and_verify` 的逐位对拍�
 不检查性能回退（那是搜索的职责，验收只看结果对不对）；配置库仍不参与编译
 流水线；真机上的 impl 搜索未复跑。
 
+## 5.42 NHWC 分组卷积前向：f32 直算，f16 逐组 im2col
+
+**问题**：`LayoutPropagation` 的翻转判据只看"空间算子 + 激活秩 4"，不看
+`groups`；而设备端入口自 5.334 起一律拒绝 `groups != 1`。于是 depthwise /
+分组卷积所在的连通区域会被整段翻成 NHWC，执行期却在 conv2d 节点上按契约报
+"NHWC 只支持 groups=1"——能翻、不能跑。要绕开只能让 pass 在这类区域中间
+切两刀转置，等于白丢整段收益。
+
+**做法**：
+
+- `lower/kernels/conv.py`：`conv2d_grouped(layout=...)`，`nhwc` 版只换三处：
+  展平下标的分解顺序（`idx % C` 先得输出通道）、输入像素的步长
+  （`GROUPS * CG` 个通道相邻）、分组循环里的偏移（`cstart + cg` 不变）；
+  写回仍是 `out[idx]`，权重布局与分组语义不变。输入像素步长刻意不用参数
+  `C`——那是**输出**总通道数，非 depthwise 分组下与输入通道数不相等。
+  内核名带 `_nhwc` 后缀，缓存与日志据此分开。
+- `backends/cuda/codegen.py`：`conv2d_grouped_source(layout="nchw")` 透传；
+  HIP 侧经 `__getattr__` 复用同一份描述，不加显式方法。
+- `backends/device_conv.py`：
+  - `_conv2d_nhwc` 放开分组，校验 `c % groups == 0`、`o % groups == 0`、
+    权重第 2 维等于组内输入通道 `c / groups`；`dims` 里的 `c` / `o` / `k`
+    统一改成**组内**口径，逐组调用与直算核共用。
+  - 分派：f32 的 `auto` / `grouped` 走一次覆盖全部组的直算核，bias 在核内
+    融合；f32 显式 `im2col` 与全部 f16 走逐组切片（`x[..., gi*cg:(gi+1)*cg]`
+    先 `ascontiguousarray`）+ im2col，再沿通道拼回。f32 分组在 `auto` 下
+    选直算而不是逐组 im2col：NHWC 下每组通道相邻，直算核既省列矩阵，也省
+    逐组切片那次物化拷贝。
+  - `tiled` + `groups > 1` 仍显式拒绝（分块核的 shared staging 假设每个
+    输出通道看全部输入通道）；f16 + 显式 `grouped` 拒绝（直算核全程 float）。
+  - `_conv2d_grouped` 加 `layout` 参数：NHWC 输出 `(N, HO, WO, O)`，其余
+    几何与 launch 参数不变。
+
+**验证**：
+
+- `tests/test_nhwc_native.py` 13 → 23 条：分组核 NHWC 版的分解顺序 / 像素
+  步长 / `out[idx]` 写回；入口分派（f32 auto 直算、f32 im2col 逐组、f16 auto
+  逐组、tiled 与 f16-grouped 拒绝、通道不整除与组内通道不一致拒绝）。
+- `tests/test_layout.py::TestHipNativeNHWC` 新增 3 条真机用例：f32 分组（含
+  bias）、depthwise（groups == C == O）、f16 分组逐组 im2col，均与 NCHW 同
+  数据对拍；本地无 GPU 按既有口径跳过。
+- 全量回归 `3980 tests / OK / 494 skipped`；ruff 通过。本轮不动 NCHW 内核
+  描述，未在 ROCm 真机上复跑。
+
+**明确没做**：f16 分组仍没有直算核（要新增 f16 的 `conv2d_grouped`，本轮
+只保证能跑）；NHWC 分块核仍不支持分组；隐式 / Winograd / cuDNN 的 NHWC
+没有补；池化反向的原生 NHWC 早已在 5.29 落地，README 里"池化反向仍只有
+NCHW"是陈旧描述，本轮一并订正。
+
+
 
 

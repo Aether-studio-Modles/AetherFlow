@@ -299,25 +299,29 @@ class _ConvMixin:
         return out
 
     def _conv2d_nhwc(self, x, weight, bias, attrs):
-        """NHWC conv2d（5.334 / 5.335）：输入 ``(N,H,W,C)``。
+        """NHWC conv2d（5.334 / 5.335 / 5.42）：输入 ``(N,H,W,C)``。
 
         NHWC 的收益来自"同一像素的通道连续"：分块核的内层沿输入通道走，
         NCHW 下每步跳 ``H*W`` 个元素，NHWC 下是相邻地址。所以这里不需要新
         算法，只需换寻址——内核描述在 ``lower/kernels/conv.py`` 里由
-        ``conv2d_tiled(layout="nhwc")`` / ``im2col(layout="nhwc")`` 生成；
-        分块路径的累加顺序与 NCHW 版逐字相同。
+        ``conv2d_tiled(layout="nhwc")`` / ``im2col(layout="nhwc")`` /
+        ``conv2d_grouped(layout="nhwc")`` 生成；分块路径的累加顺序与 NCHW
+        版逐字相同。
 
-        两条实现路径：
+        三条实现路径：
 
-        - ``tiled``：K 不大、输出够大时的默认选择，判据复用 NCHW 版的
-          ``_use_tiled_conv``（含 shared 预算检查）；
+        - ``tiled``：groups=1 且 K 不大、输出够大时的默认选择，判据复用
+          NCHW 版的 ``_use_tiled_conv``（含 shared 预算检查）；
         - ``im2col``：f16、K 超过 ``CONV_TILED_MAX_K`` 或输出太小时的回退，
           逐 batch 做 ``(HO*WO, K) @ (K, O)`` 的 GEMM，f16 走 GemmEx，
-          内部仍是 f32 累加。
+          内部仍是 f32 累加；
+        - ``grouped``（5.42）：groups>1 的 f32 直算核，一次覆盖全部组。
+          auto 在 f32 分组时默认用它——NHWC 下同组通道相邻，直算核既省掉
+          列矩阵，也避免逐组切片时物化 ``ascontiguousarray`` 的拷贝。f16
+          仍逐组走 im2col（直算核全程 float），显式 ``grouped`` 时明确失败。
 
-        覆盖面刻意收窄：分组卷积（shared staging 假设"每个输出通道看全部
-        输入通道"）、隐式 GEMM、Winograd 与 cuDNN 都没有 NHWC 内核，显式
-        指定时明确失败，不静默换布局或换实现。
+        隐式 GEMM、Winograd 与 cuDNN 没有 NHWC 内核，显式指定时明确失败，
+        不静默换布局或换实现。
         """
         cp = self.cp
         if x.ndim != 4 or weight.ndim != 4:
@@ -325,11 +329,8 @@ class _ConvMixin:
                 f"{self._LABEL}的 NHWC conv2d 要求 x/weight 都是秩 4，收到 {x.shape} 与 {weight.shape}"
             )
         groups = int(attrs.get("groups", 1))
-        if groups != 1:
-            raise BackendCapabilityError(
-                f"conv2d 的 NHWC 内核只支持 groups=1，收到 groups={groups}；"
-                "分组卷积请用 layout='nchw'"
-            )
+        if groups < 1:
+            raise BackendCapabilityError(f"conv2d 的 groups 必须是正整数，收到 {groups}")
         sh, sw = _pair(attrs.get("stride", (1, 1)))
         ph, pw = _pair(attrs.get("padding", (0, 0)))
         dh, dw = _pair(attrs.get("dilation", (1, 1)))
@@ -343,19 +344,26 @@ class _ConvMixin:
             dtype=x.dtype,
             layout="nhwc",
         )
-        if impl not in ("auto", "tiled", "im2col"):
+        if impl not in ("auto", "tiled", "im2col", "grouped"):
             raise BackendCapabilityError(
-                "conv2d 的 NHWC 内核只有分块直算与 im2col"
-                "（conv_impl='tiled' / 'im2col' / 'auto'），"
+                "conv2d 的 NHWC 内核只有分块直算、im2col 与分组直算"
+                "（conv_impl='tiled' / 'im2col' / 'grouped' / 'auto'），"
                 f"收到 conv_impl={impl!r}；请改用 layout='nchw'"
             )
         x = self._contig(x)
         weight = self._contig(weight)
         n, h, w, c = (int(v) for v in x.shape)
         o, cw, kh, kw = (int(v) for v in weight.shape)
-        if cw != c:
+        if c % groups != 0 or o % groups != 0:
             raise BackendCapabilityError(
-                f"conv2d 的 NHWC 输入通道 {c} 与权重通道 {cw} 不一致"
+                f"conv2d 的 NHWC 分组不整除：输入通道 {c}、输出通道 {o}、"
+                f"groups={groups}；要求两者都能被 groups 整除"
+            )
+        cg, og = c // groups, o // groups
+        if cw != cg:
+            raise BackendCapabilityError(
+                f"conv2d 的 NHWC 权重通道 {cw} 与组内输入通道 {cg} 不一致"
+                f"（输入 {c} 通道 / groups={groups}）"
             )
         ho = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
         wo = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
@@ -368,12 +376,14 @@ class _ConvMixin:
             raise BackendCapabilityError(f"conv2d 的 bias 必须是 ({o},)，收到 {bias.shape}")
         if n * o * ho * wo == 0:
             return cp.empty((n, ho, wo, o), dtype=x.dtype)
+        # ``dims`` 里的 ``c`` / ``o`` / ``k`` 一律是**组内**口径：tiled / im2col
+        # 在 groups=1 时与总量相同，分组时供逐组调用与直算核共用。
         dims = dict(
             n=n,
-            c=c,
+            c=cg,
             h=h,
             w=w,
-            o=o,
+            o=og,
             kh=kh,
             kw=kw,
             ho=ho,
@@ -384,9 +394,35 @@ class _ConvMixin:
             pw=pw,
             dh=dh,
             dw=dw,
-            k=c * kh * kw,
+            k=cg * kh * kw,
         )
-        if x.dtype == cp.float16:
+        if groups > 1:
+            if impl == "tiled":
+                raise BackendCapabilityError(
+                    "conv2d 的 NHWC 分块核只支持 groups=1；"
+                    "分组卷积请用 conv_impl='auto'、'grouped' 或 'im2col'"
+                )
+            if x.dtype == cp.float16 and impl == "grouped":
+                raise BackendCapabilityError(
+                    "conv2d 的 NHWC 分组直算核只支持 float32；"
+                    "f16 请用 conv_impl='auto' 或 'im2col'"
+                )
+            if x.dtype != cp.float16 and impl != "im2col":
+                # f32 的 auto / grouped：一次内核覆盖全部组，写回融 bias
+                out = self._conv2d_grouped(
+                    x, weight, bias, groups=groups, layout="nhwc", **dims
+                )
+                bias = None
+            else:
+                # f16 或显式 im2col：逐组 GEMM，再沿通道拼回（同 NCHW 的做法）
+                out = cp.empty((n, ho, wo, o), dtype=x.dtype)
+                for gi in range(groups):
+                    xs = cp.ascontiguousarray(x[..., gi * cg : (gi + 1) * cg])
+                    ws = weight[gi * og : (gi + 1) * og]
+                    out[..., gi * og : (gi + 1) * og] = self._conv2d_im2col_nhwc(
+                        xs, ws, **dims
+                    )
+        elif x.dtype == cp.float16:
             # 分块核的累加器是 float，只覆盖 f32；f16 走 im2col + GemmEx。
             if impl == "tiled":
                 raise BackendCapabilityError(
@@ -879,7 +915,29 @@ class _ConvMixin:
         return out
 
     def _conv2d_grouped(
-        self, x, weight, bias, *, n, c, h, w, o, kh, kw, ho, wo, sh, sw, ph, pw, dh, dw, k, groups
+        self,
+        x,
+        weight,
+        bias,
+        *,
+        n,
+        c,
+        h,
+        w,
+        o,
+        kh,
+        kw,
+        ho,
+        wo,
+        sh,
+        sw,
+        ph,
+        pw,
+        dh,
+        dw,
+        k,
+        groups,
+        layout="nchw",
     ):
         """分组 / depthwise 直算：一个线程一个输出元素（5.165）。
 
@@ -888,18 +946,26 @@ class _ConvMixin:
         ``GROUPS`` 还原总通道数。
 
         不物化列矩阵、也不按组分次 launch：一次内核覆盖全部组，输出直接
-        按 ``(n, o, ho, wo)`` 写回。f16 不走这里（内核全程 float），
-        调用方已在派发处把它留给 im2col。
+        按 ``(n, o, ho, wo)`` 写回。``layout="nhwc"``（5.42）只换输出张量的
+        形状（``(n, ho, wo, O)``）与内核的展平分解顺序，几何与参数不变。
+        f16 不走这里（内核全程 float），调用方已在派发处把它留给 im2col。
         """
         cp = self.cp
+        nhwc = layout == "nhwc"
         total_out = o * groups
-        out = cp.empty((n, total_out, ho, wo), dtype=x.dtype)
+        out = cp.empty(
+            (n, ho, wo, total_out) if nhwc else (n, total_out, ho, wo),
+            dtype=x.dtype,
+        )
         total = int(out.size)
         block, grid = self._grid("conv2d", total)
+        kernel_name = "conv2d_grouped_nhwc" if nhwc else "conv2d_grouped"
         kernel = self._kernel(
-            ("conv2d_grouped", self._kind(x)),
-            lambda: self.codegen.render(self.codegen.conv2d_grouped_source(), x.dtype),
-            "conv2d_grouped",
+            (kernel_name, self._kind(x)),
+            lambda: self.codegen.render(
+                self.codegen.conv2d_grouped_source(layout=layout), x.dtype
+            ),
+            kernel_name,
         )
         bp = x if bias is None else self._contig(bias)
         kernel(

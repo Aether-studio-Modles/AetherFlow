@@ -231,7 +231,7 @@ python -m benchmarks.run --backend ref      # 性能基准（另有 hip / cuda�
 python -m benchmarks.framework_compare --device cuda   # 与 torch eager / compile 的同机对照（单算子 + 整图）
 ```
 
-当前基线：**3800 个用例**，本地 464 跳过（Python 3.14 + torch 2.13）全绿；
+当前基线：**3980 个用例**，本地 494 跳过（Python 3.14 + torch 2.13）全绿；
 V100 真机 3683 个用例 / 81 跳过 / OK；WSL HIP（RX 7650 GRE）3659 个用例 / 468 跳过 /
 OK。后两个数取自更早一轮，之后的数据管道、内核缓存与弹性容错用例未在真机上复跑
 （RoPE 缩放在 V100 + transformers 4.46.3 上做过专项对拍，worst rel 2.2e-7；
@@ -263,7 +263,7 @@ fp8 QAT 的 conformance 与 QAT 小图前向 / 反向也在 V100 上对拍过，
 | 多卡 | 设备枚举 / 切换、跨卡拷贝、NCCL / RCCL 设备侧集合通信绑定（AllReduce / AllGather / ReduceScatter / Broadcast）、数据并行（5.331 起库可加载时**默认设备侧归约**：单进程多卡自动 `ncclCommInitAll`、每进程一卡自动 `ncclCommInitRank`；库缺失或显式 `collective="host"` 才经主机中转）、ZeRO-1/2/3 分片、GPipe / 1F1B 流水、张量并行（列 / 行并行 + attention 头切分，仅前向） |
 | 推理 | 固定块预填充、跨请求图缓存与权重驻留、前缀缓存、批量解码、**设备态解码**（`LMRunner(device_state=True)` / `ServingEngine(device_state=True)`：decode 状态常驻显存、每步只取回 logits，DESIGN 5.279～5.281；空闲 A800 24 层 81.2 → 8.2 ms/token，连续批处理 cap=8 时 66.1 → 491.6 tok/s）、束搜索、连续批处理、分块预填充（`ServingEngine(chunked_prefill=True)`：长 prompt 拆到多个解码步推进，已就绪的请求照常出 token，5.344）、采样面（top-p / 重复惩罚）、分页 KV cache + 增量注意力解码（含换出 / 换入、LRU 调度与共享前缀 `fork` / 写时复制：`PagedCacheManager` / `PagedDecodeScheduler`）、分页 KV 上的贪心生成闭环与自动前缀缓存（`PagedGenerator`：token 进 token 出，5.310 / 5.335）、落盘 / 跨进程前缀缓存（`DiskPrefixCache`，5.337/5.339）、贪心投机解码、OpenAI 兼容 HTTP 接口（`aetherflow.serve`：`/v1/completions`、`/v1/chat/completions`、SSE 流式） |
 | 调优 | 与后端无关的参数空间 / 搜索 / 配置库；逐元素 block、归约 block、conv2d 的 tile/roc/cb 与实现选择（tiled / im2col / implicit / winograd / grouped，5.37，实现并作为候选进离线搜索空间 5.41）、matmul 的批量维展开方式（strided / loop，5.38，并作为候选进离线搜索空间 5.39）；roofline 式成本模型（六项分解 + 可行性剪枝）先算再测，按估算排序只测前 N 个；配置库经 `SchedulePolicy` 在**执行期按形状签名命中**（显式 `set_tuning` → 构造参数 → 库 → 自动，5.333）；离线调优脚本与执行期共用 `signature.py` 的同一签名入口（5.40），写进去的键运行时能命中；实现类旋钮按容差对拍（换内核只差舍入，逐位比会误报，5.41） |
-| 工程 | conformance 套件、模糊测试、边界值用例、趋势聚合、Chrome Trace 导出（`python -m aetherflow.runtime.trace telemetry.json`）、NHWC 布局传播（`LayoutPropagation`）与设备端原生 NHWC 内核（conv2d 分块直算 + 池化前向，5.334）、CI 四作业（含 wheel 构建与安装冒烟）、部署包、zip 硬件包 |
+| 工程 | conformance 套件、模糊测试、边界值用例、趋势聚合、Chrome Trace 导出（`python -m aetherflow.runtime.trace telemetry.json`）、NHWC 布局传播（`LayoutPropagation`）与设备端原生 NHWC 内核（conv2d 分块直算 + 5.42 分组直算 + 池化前向 / 反向，5.334）、CI 四作业（含 wheel 构建与安装冒烟）、部署包、zip 硬件包 |
 
 ## 5. 性能现状（同机口径，不跨机外推）
 
@@ -425,9 +425,11 @@ TVM 的主要差距：
   整体仍不参与编译流水线），
   融合是规则表而非通用策略；
 - **布局**：有 NHWC 传播 pass（conv / pool 的 `layout` 属性 + 区域边界转置）与后端布局声明；
-  设备端自 5.334 起有原生 NHWC 内核（conv2d 只走分块直算，maxpool2d / avgpool2d
-  只覆盖前向；f32、groups=1）。im2col / 隐式 / Winograd / 分组 / cuDNN 与池化反向
-  仍只有 NCHW，越界请求在算子入口显式报错；也没有 GEMM epilogue；
+  设备端自 5.334 起有原生 NHWC 内核（conv2d 分块直算，5.42 起分组 / depthwise
+  也有 f32 直算核；池化前向与反向均走 5.29 的原生 NHWC；f16 统一走 im2col）。
+  NHWC 的 im2col 是逐 batch GEMM，隐式 / Winograd / cuDNN 与 NHWC 分块核的分组
+  形态仍只有 NCHW；池化反向的原子累加不保证顺序。越界请求在算子入口显式报错，
+  也没有 GEMM epilogue；
 - **国产卡后端**：天数（Iluvatar CoreX）与沐曦（MetaX C500）两个硬件包已各自
   在真机跑通，实现在独立仓库（`aetherflow_iluvatar` / `aetherflow_metax`），
   不在本仓发布、也不在本仓 CI 里；主仓侧只保证契约——`install_hardware` 能装、
@@ -543,7 +545,7 @@ aetherflow/           包本体
   models/             MLP / CNN / RNN / Transformer / Mamba / SNN / Llama 构件
   frontend/           torch.export 适配
 benchmarks/           固定用例、基线、趋势
-tests/                3800 个用例
+tests/                3980 个用例
 DESIGN.md             唯一规范与全部实验结论（含 250 余节实验记录）
 REMIND.md             发布说明、环境要求与已知限制
 QUICKSTART.md         十分钟上手：安装 → 预训练 → SFT/LoRA → 导出

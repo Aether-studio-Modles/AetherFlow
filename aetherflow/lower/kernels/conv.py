@@ -1324,7 +1324,7 @@ def conv2d_tiled(*, layout: str = "nchw") -> Kernel:
     )
 
 
-def conv2d_grouped() -> Kernel:
+def conv2d_grouped(*, layout: str = "nchw") -> Kernel:
     """分组卷积（含 depthwise）：一个线程一个输出元素，权重直接从全局读。
 
     5.165 之前 groups>1 是"逐组切片 + im2col + GEMM"：每个组物化一份
@@ -1344,9 +1344,119 @@ def conv2d_grouped() -> Kernel:
     bias 同样在写回时融合；没有 bias 时传任意有效指针并把 ``has_bias`` 置 0。
 
     全程 ``float``：f16 仍走 im2col + hgemm（与分块核、隐式核的边界一致）。
+
+    ``layout="nhwc"``（5.42）只换三处：展平下标的分解顺序（``idx % C`` 先得
+    输出通道，再拆 ``wo`` / ``ho`` / ``n``）、输入像素的步长（每组
+    ``GROUPS * CG`` 个通道相邻）与分组循环里的通道偏移；写回仍是 ``out[idx]``，
+    权重布局与分组语义完全不变。注意输入像素步长用 ``GROUPS * CG`` 而不是
+    参数 ``C``——``C`` 是输出总通道数，两者在非 depthwise 分组下不相等。
     """
+    if layout not in ("nchw", "nhwc"):
+        raise ValueError(f"layout 只能是 'nchw' 或 'nhwc'，收到 {layout!r}")
+    nhwc = layout == "nhwc"
+    cin = Bin("*", Var("GROUPS"), Var("CG"))
+
+    if nhwc:
+        # ``idx = ((n * HO + ho) * WO + wo) * C + o``
+        index_init = (
+            Let(
+                "int",
+                "o",
+                Cast("int", Paren(Bin("%", Var("idx"), Var("C")))),
+            ),
+            Let("long long", "t", Bin("/", Var("idx"), Var("C"))),
+            Let(
+                "int",
+                "wo",
+                Cast(
+                    "int",
+                    Paren(Bin("%", Var("t"), Var("WO"))),
+                ),
+            ),
+            AugAssign(Var("t"), "/", Var("WO")),
+            Let(
+                "int",
+                "ho",
+                Cast(
+                    "int",
+                    Paren(Bin("%", Var("t"), Var("HO"))),
+                ),
+            ),
+            Let("long long", "n", Bin("/", Var("t"), Var("HO"))),
+        )
+        base_expr = Bin(
+            "+",
+            Bin(
+                "*",
+                Cast("long long", Var("n")),
+                Bin("*", Bin("*", Var("H"), Var("W")), cin),
+            ),
+            Bin("+", Var("cstart"), Var("cg")),
+        )
+        tap = Index(
+            "base",
+            Bin(
+                "*",
+                Paren(
+                    Bin(
+                        "+",
+                        Bin("*", Cast("long long", Var("ih")), Var("W")),
+                        Var("iw"),
+                    )
+                ),
+                cin,
+            ),
+        )
+    else:
+        index_init = (
+            Let(
+                "int",
+                "wo",
+                Cast(
+                    "int",
+                    Paren(Bin("%", Var("idx"), Var("WO"))),
+                ),
+            ),
+            Let("long long", "t", Bin("/", Var("idx"), Var("WO"))),
+            Let(
+                "int",
+                "ho",
+                Cast(
+                    "int",
+                    Paren(Bin("%", Var("t"), Var("HO"))),
+                ),
+            ),
+            AugAssign(Var("t"), "/", Var("HO")),
+            Let(
+                "int",
+                "o",
+                Cast(
+                    "int",
+                    Paren(Bin("%", Var("t"), Var("C"))),
+                ),
+            ),
+            Let("long long", "n", Bin("/", Var("t"), Var("C"))),
+        )
+        # ``(n * GROUPS * CG + cstart + cg) * H * W``
+        base_expr = Bin(
+            "*",
+            Paren(
+                Bin(
+                    "+",
+                    Bin(
+                        "*",
+                        Cast("long long", Var("n")),
+                        Bin("*", Var("GROUPS"), Var("CG")),
+                    ),
+                    Bin("+", Var("cstart"), Var("cg")),
+                )
+            ),
+            Bin("*", Cast("long long", Var("H")), Var("W")),
+        )
+        tap = _tap()
+
     return Kernel(
-        name="conv2d_grouped",
+        name="conv2d_grouped_nhwc" if nhwc else "conv2d_grouped",
         params=(
             Tensor("x", type_name="float"),
             Tensor("w", type_name="float"),
@@ -1372,34 +1482,8 @@ def conv2d_grouped() -> Kernel:
             Scalar("long long", "total"),
         ),
         body=_flat_loop(
-            (
-                Let(
-                    "int",
-                    "wo",
-                    Cast(
-                        "int",
-                        Paren(Bin("%", Var("idx"), Var("WO"))),
-                    ),
-                ),
-                Let("long long", "t", Bin("/", Var("idx"), Var("WO"))),
-                Let(
-                    "int",
-                    "ho",
-                    Cast(
-                        "int",
-                        Paren(Bin("%", Var("t"), Var("HO"))),
-                    ),
-                ),
-                AugAssign(Var("t"), "/", Var("HO")),
-                Let(
-                    "int",
-                    "o",
-                    Cast(
-                        "int",
-                        Paren(Bin("%", Var("t"), Var("C"))),
-                    ),
-                ),
-                Let("long long", "n", Bin("/", Var("t"), Var("C"))),
+            index_init
+            + (
                 Let("int", "g", Bin("/", Var("o"), Var("OG"))),
                 Let("int", "cstart", Bin("*", Var("g"), Var("CG"))),
                 Let(
@@ -1420,21 +1504,7 @@ def conv2d_grouped() -> Kernel:
                         Ptr(
                             "base",
                             "x",
-                            Bin(
-                                "*",
-                                Paren(
-                                    Bin(
-                                        "+",
-                                        Bin(
-                                            "*",
-                                            Cast("long long", Var("n")),
-                                            Bin("*", Var("GROUPS"), Var("CG")),
-                                        ),
-                                        Bin("+", Var("cstart"), Var("cg")),
-                                    )
-                                ),
-                                Bin("*", Cast("long long", Var("H")), Var("W")),
-                            ),
+                            base_expr,
                         ),
                         Ptr(
                             "wb",
@@ -1520,7 +1590,7 @@ def conv2d_grouped() -> Kernel:
                                         Let(
                                             "float",
                                             "v",
-                                            Load("base", _tap().index),
+                                            Load("base", tap.index),
                                         ),
                                         AugAssign(
                                             Var("acc"),

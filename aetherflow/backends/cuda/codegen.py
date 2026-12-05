@@ -2947,12 +2947,14 @@ def conv2d_tiled_template() -> str:
     return CONV2D_TILED_SRC
 
 
-def conv2d_grouped_source() -> Kernel:
+def conv2d_grouped_source(layout: str = "nchw") -> Kernel:
     """分组 / depthwise 卷积的 L2 描述（生产路径，5.165）。
 
     与分块核、隐式核一样不做 dtype 参数化：全程 ``float``，f16 走 im2col。
+    ``layout="nhwc"``（5.42）只改输出展平的分解顺序与输入像素步长，分组与
+    权重语义不变。
     """
-    return conv2d_grouped()
+    return conv2d_grouped(layout=layout)
 
 
 def conv2d_implicit_source() -> Kernel:
