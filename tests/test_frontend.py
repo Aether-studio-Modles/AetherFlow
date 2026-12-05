@@ -2853,6 +2853,52 @@ class TestTorchExport(unittest.TestCase):
                     got, expected, rtol=1e-5, atol=1e-6, equal_nan=True
                 )
 
+    def test_instance_norm_upsample_nearest_fmod(self):
+        """5.73：instance_norm、最近邻插值、fmod（含 inf 掩码）。"""
+        x = torch.randn(2, 3, 4, 5)
+        for name, model, inputs in (
+            ("in_2d_affine", nn.InstanceNorm2d(3, affine=True), (x,)),
+            ("in_2d_plain", nn.InstanceNorm2d(3), (x,)),
+            ("in_1d", nn.InstanceNorm1d(3), (torch.randn(2, 3, 7),)),
+            ("in_3d", nn.InstanceNorm3d(3), (torch.randn(2, 3, 3, 4, 2),)),
+        ):
+            with self.subTest(op=name):
+                _, expected, got = self._import_and_run(model.eval(), inputs)
+                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+
+        cases = (
+            ("size", lambda a: F.interpolate(a, size=(8, 10), mode="nearest")),
+            ("scale", lambda a: F.interpolate(a, scale_factor=2, mode="nearest")),
+            ("scale_tuple", lambda a: F.interpolate(a, scale_factor=(2, 3), mode="nearest")),
+        )
+        for name, fn in cases:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, a):
+                        return fn(a)
+
+                _, expected, got = self._import_and_run(M().eval(), (x,))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        a = torch.tensor([[[-5.5, 5.5, -4.0, 4.0]], [[float("inf"), -float("inf"), 0.0, 7.0]]])
+        divisors = (
+            ("finite", torch.tensor([[[2.0, 2.0, 3.0, -3.0]]])),
+            ("inf", torch.tensor([[[float("inf"), -float("inf"), 1.0, 1.0]]])),
+            ("zero", torch.tensor([[[0.0, 0.0, 1.0, 1.0]]])),
+        )
+        for name, b in divisors:
+            with self.subTest(op=name):
+
+                class M(nn.Module):
+                    def forward(self, left, right):
+                        return torch.fmod(left, right)
+
+                _, expected, got = self._import_and_run(M().eval(), (a, b))
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-6, atol=1e-6, equal_nan=True
+                )
+
     def test_kthvalue_median_match_torch(self):
         """kthvalue / median 的多输出：升序下标与 NaN 传播都要与 torch 一致。"""
         x = torch.randn(3, 5)

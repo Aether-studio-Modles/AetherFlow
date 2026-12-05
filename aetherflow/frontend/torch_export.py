@@ -2113,6 +2113,33 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
             y = t(1, "other")
         return g.sub(x, g.mul(g.floor(g.div(x, y)), y))
 
+    if target == "aten.fmod.Tensor":
+        # fmod 是"向零截断"的余数：x - trunc(x/y) * y。与 remainder（floor）
+        # 的差别只在异号时的符号。y=±inf 时 x/y=0、0*inf=NaN，组合式会污染
+        # 结果，但 torch 对有限 x 返回 x，所以用 isinf 掩码回填。
+        x = t(0, "self")
+        y = t(1, "other")
+        if x is None or y is None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 fmod 需要两个张量输入"
+            )
+        if x.type.dtype != y.type.dtype:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 fmod 两侧 dtype 不同（{x.type.dtype.value} / "
+                f"{y.type.dtype.value}）；IR 不做隐式提升，请先显式 cast"
+            )
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 fmod 只承接浮点输入，得到 {x.type.dtype.value}"
+            )
+        raw = g.sub(x, g.mul(_trunc(g, g.div(x, y)), y))
+        inf = _scalar(g, float("inf"), x.type.dtype)
+        # 只有"有限 x、无穷 y"才回填 x；x 自身是 ±inf 时 torch 仍给 NaN。
+        keep = g.logical_and(
+            g.eq(g.abs(y), inf), g.logical_not(g.eq(g.abs(x), inf))
+        )
+        return g.where(keep, x, raw)
+
     if target == "aten.sinc.default":
         x = a(0)
         pi = _scalar(g, math.pi, x.type.dtype)
@@ -4136,6 +4163,99 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
 
     if target in ("aten.adaptive_avg_pool2d.default", "aten._adaptive_avg_pool2d.default"):
         return _adaptive_avg_pool2d(g, node, args, a, n, kwargs)
+
+    if target in ("aten.upsample_nearest2d.vec", "aten.upsample_nearest2d.default"):
+        # 只承接"纯最近邻放大"：IR 的 interpolate(mode="nearest") 与 torch 的
+        # upsample_nearest2d 是同一口径（输出尺寸 floor(in*scale)，坐标取整）。
+        x = a(0)
+        size = _aten_arg(args, kwargs, 1, "output_size", None)
+        scale = _aten_arg(args, kwargs, 2, "scale_factors", None)
+        if (size is None) == (scale is None):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 upsample_nearest2d 必须且只能给 output_size "
+                "或 scale_factor 之一"
+            )
+        if size is not None:
+            for dim in size:
+                if not isinstance(dim, int):
+                    raise UnsupportedOperatorError(
+                        f"节点 {node.name} 的 output_size 含非静态值 {dim!r}；"
+                        "插值目标尺寸必须静态"
+                    )
+            return g.interpolate(
+                x, size=tuple(int(d) for d in size), mode="nearest"
+            )
+        return g.interpolate(
+            x,
+            scale_factor=tuple(float(s) for s in scale),
+            mode="nearest",
+        )
+
+    if target == "aten.instance_norm.default":
+        # InstanceNorm = 每个 (N, C) 样本沿空间维自己做 BN。IR 的 batch_norm
+        # 通道维固定为 axis=1，而这里统计的是 (N,C) 组；直接展开成
+        # mean / var / 仿射比 reshape 成 (1, N*C, ...) 再拼 weight 更短，
+        # 也不依赖 batch_norm 对通道数的静态约束。
+        x = t(0, "input")
+        weight = t(1, "weight")
+        bias = t(2, "bias")
+        running_mean = t(3, "running_mean")
+        running_var = t(4, "running_var")
+        if x is None:
+            raise UnsupportedOperatorError(f"节点 {node.name} 的 instance_norm 缺少 input")
+        if running_mean is not None or running_var is not None:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 instance_norm 带 running stats；IR 只承接"
+                "按当前输入统计的 instance norm（use_input_stats=True 且无 running stats）"
+            )
+        if not bool(_aten_arg(args, kwargs, 5, "use_input_stats", True)):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 instance_norm use_input_stats=False 需要"
+                "running stats，IR 不支持"
+            )
+        if (weight is None) != (bias is None):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 instance_norm 只给了一侧仿射参数；"
+                "weight / bias 必须同时给或同时为空"
+            )
+        if x.type.rank < 3:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 instance_norm 需要至少 3 维（N, C, spatial...），"
+                f"得到 {x.type.shape}"
+            )
+        if not x.type.dtype.is_float:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 instance_norm 需要浮点输入，"
+                f"得到 {x.type.dtype.value}"
+            )
+        eps = float(_aten_arg(args, kwargs, 7, "eps", 1e-5))
+        dtype = x.type.dtype
+        axes = tuple(range(2, x.type.rank))
+        mean = g.reduce_mean(x, axis=axes, keepdims=True)
+        centered = g.sub(x, mean)
+        var = g.reduce_mean(g.mul(centered, centered), axis=axes, keepdims=True)
+        # torch 的 instance norm 用有偏方差（除以 N），与 IR 的 reduce_mean 一致。
+        inv = g.div(
+            _scalar(g, 1.0, dtype),
+            g.sqrt(g.add(var, _scalar(g, eps, dtype))),
+        )
+        out = g.mul(centered, inv)
+        if weight is not None and bias is not None:
+            channels = x.type.shape[1]
+            if (
+                weight.type.rank != 1
+                or weight.type.shape[0] != channels
+                or bias.type.shape != weight.type.shape
+            ):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 instance_norm 仿射参数应为 ({channels},)，"
+                    f"得到 weight {weight.type.shape} / bias {bias.type.shape}"
+                )
+            out = g.add(
+                g.mul(out, _channel_reshape(g, weight, x.type.rank)),
+                _channel_reshape(g, bias, x.type.rank),
+            )
+        return out
 
     if target == "aten.layer_norm.default":
         # eps 是第 5 个**位置**参数（kw-only 只有 None）；只读 kwargs 会让

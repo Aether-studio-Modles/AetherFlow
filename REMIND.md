@@ -4585,6 +4585,33 @@ indices 覆盖成 `argmax(isnan)`（第一个 NaN），与 torch CPU 一致。`m
 ruff 通过。
 
 
+## 5.73 实现记录
+
+**instance_norm**：torch 的实例统计是每个 `(N, C)` 样本沿空间维的均值 / 有偏方差。
+IR 的 `batch_norm` 通道维固定 axis=1，如果 reshape 成 `(1, N*C, ...)` 还要拼
+`weight`，节点更多；直接展开成 `reduce_mean` → 中心化 → 平方均值 → `1/sqrt(var+eps)`
+→ 通道仿射（`_channel_reshape` 把 `(C,)` 变成 `(1,C,1,...)`）更短，也不受 batch_norm
+对通道数静态性的约束。只承接无 running stats 且 `use_input_stats=True` 的形态
+（`InstanceNorm*d` 默认即是）；rank < 3、非浮点、只给一侧仿射参数都显式拒绝。
+
+**upsample_nearest2d**：`output_size` 与 `scale_factor` 必须二选一；尺寸必须静态，
+scale 转 float 后原样交给 IR 的 `interpolate(mode="nearest")`（输出 `floor(in*scale)`、
+坐标取整，与 torch 同口径）。IR 的 `interpolate` 只接受「size 或 scale 其一」，
+所以两条分支只写各自的那个属性，不传 `None` 占位。
+
+**fmod**：`x - trunc(x/y) * y`。IR 没有 `trunc` 算子，复用前端的 `_trunc`
+（非负 floor、负 ceil）。`y=±inf` 时 `x/y=0`、`0*inf=NaN`，但 torch 对**有限** x
+返回 x 本身；`x` 自己也是 ±inf 时 torch 给 NaN。所以掩码是
+`isinf(y) && !isinf(x)` 才回填 x，不能只看 y。两侧 dtype 必须一致（IR 不做隐式提升）。
+
+**踩坑**：`g.trunc` 不存在（IR 只有 floor/ceil），前端已有 `_trunc` 辅助函数；
+`g.interpolate(size=None, scale_factor=...)` 会被 IR 校验拒绝，必须省略 size 键。
+
+**验证**：`test_instance_norm_upsample_nearest_fmod` 覆盖 InstanceNorm 1/2/3 维、
+仿射 / 非仿射、三种插值形态、fmod 的有限 / inf / 0 除数；全量
+`4120 tests / OK / 499 skipped`；ruff 通过。
+
+
 
 
 
