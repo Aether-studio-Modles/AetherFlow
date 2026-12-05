@@ -49,11 +49,11 @@ def _prod(xs) -> int:
 
 
 def _static(value, what: str) -> Tuple[int, ...]:
-    """取静态形状；含符号维时明确报错。
+    """取整张量的静态形状；含符号维时明确报错。
 
-    为什么要求静态：这些规则要靠 ``reshape`` 把若干维合并/拆开，而合并符号维
-    需要一套运行期形状表达式，IR 现在没有。只靠转置 + ``keepdims`` 就能完成
-    的求和已经放开（见 :func:`sum_to`），其余仍在构图期拒绝。
+    留给"每一维都要写进图里"的规则（扫描/累积的时间维、embedding 的行数、
+    gather 的输出形状等）。只需要某一轴长度的地方用 :func:`_static_axis`，
+    不要把符号 batch 一起拦掉。
     """
     if not value.type.is_static:
         raise NoGradientError(
@@ -61,6 +61,22 @@ def _static(value, what: str) -> Tuple[int, ...]:
             "含符号维的广播/归约反向需要运行期形状表达式，第一版不支持"
         )
     return tuple(int(d) for d in value.type.shape)
+
+
+def _static_axis(value, axis: int, what: str) -> int:
+    """取**单个**轴的长度；其余轴可以是符号维。
+
+    反向里只有少数几处真的需要某个轴的具体长度（切分/拼接/补零的轴、
+    归一化轴上的元素数）。要求整张量静态会把"符号 batch + 静态特征维"
+    这类最常见的动态形状挡在门外，这里把约束收窄到真正用到的那个轴。
+    """
+    d = tuple(value.type.shape)[axis]
+    if not isinstance(d, int):
+        raise NoGradientError(
+            f"{what} 的反向需要第 {axis} 维静态，但 %{value.name} 的类型是 "
+            f"{value.type}；该维的长度要写进图里，符号维表达不了"
+        )
+    return int(d)
 
 
 def _sum_axis_keep(b, g, axis: int):
@@ -75,8 +91,7 @@ def _sum_axis_keep(b, g, axis: int):
 
 def sum_axes(b, g, axes: Sequence[int]):
     """沿 ``axes`` 求和并**去掉**这些维。"""
-    shape = _static(g, "归约")
-    r = len(shape)
+    r = g.type.rank
     norm = tuple(sorted({int(a) % r for a in axes}))
     if not norm:
         return g
@@ -86,6 +101,14 @@ def sum_axes(b, g, axes: Sequence[int]):
         return b.add_node(
             "reduce_sum", [g], {"axis": norm[0], "keepdims": False}
         )
+    if not g.type.is_static:
+        # 含符号维时不合并维（合并后的长度要运行期算，IR 里没有这种表达式），
+        # 改成从大到小逐轴归约：先删高轴，低轴的下标就不会被前面的删除挪动。
+        # 求和顺序与"转置 + 二维化 + 末维归约"不同，数值是末位级的等价。
+        for axis in reversed(norm):
+            g = b.add_node("reduce_sum", [g], {"axis": axis, "keepdims": False})
+        return g
+    shape = _static(g, "归约")
     keep = [i for i in range(r) if i not in norm]
     perm = keep + list(norm)
     if perm != list(range(r)):
@@ -1443,9 +1466,16 @@ def _layernorm(ctx):
     axes = (raw_axes,) if isinstance(raw_axes, int) else tuple(raw_axes)
     eps = float(ctx.attrs.get("eps", 1e-5))
 
-    shape = _static(x, "layernorm")
+    shape = tuple(x.type.shape)
     r = len(shape)
     norm = tuple(a % r for a in axes)
+    # 只有归一化轴上的元素数要写进图里；batch / 序列维可以是符号，反向图里
+    # 它们的长度不参与任何常量计算。
+    if any(not isinstance(shape[a], int) for a in norm):
+        raise NoGradientError(
+            f"layernorm 的反向需要归一化轴静态（每行元素数要写进图里），"
+            f"但 %{x.name} 的类型是 {x.type}"
+        )
     count = _prod(shape[a] for a in norm)
     inv_n = _const(b, 1.0 / count, x.type.dtype)
     one = _const(b, 1.0, x.type.dtype)
@@ -1585,9 +1615,14 @@ def _rmsnorm(ctx):
     axes = (raw_axes,) if isinstance(raw_axes, int) else tuple(raw_axes)
     eps = float(ctx.attrs.get("eps", 1e-6))
 
-    shape = _static(x, "rmsnorm")
+    shape = tuple(x.type.shape)
     r = len(shape)
     norm = tuple(a % r for a in axes)
+    if any(not isinstance(shape[a], int) for a in norm):
+        raise NoGradientError(
+            f"rmsnorm 的反向需要归一化轴静态（每行元素数要写进图里），"
+            f"但 %{x.name} 的类型是 {x.type}"
+        )
     count = _prod(shape[a] for a in norm)
     dt = x.type.dtype
     one = _const(b, 1.0, dt)
@@ -1765,16 +1800,16 @@ def _cast(ctx):
 def _slice(ctx):
     b = ctx.b
     x = ctx.input(0)
-    shape = _static(x, "slice")
-    dim = int(ctx.attrs["dim"]) % len(shape)
+    dim = int(ctx.attrs["dim"]) % x.type.rank
+    dim_len = _static_axis(x, dim, "slice")
     start = int(ctx.attrs.get("start", 0))
     stop = ctx.attrs.get("stop")
-    stop = shape[dim] if stop is None else int(stop)
+    stop = dim_len if stop is None else int(stop)
     return (
         b.add_node(
             "pad",
             [ctx.g],
-            {"dim": dim, "before": start, "after": shape[dim] - stop},
+            {"dim": dim, "before": start, "after": dim_len - stop},
         ),
     )
 
@@ -1783,11 +1818,11 @@ def _slice(ctx):
 def _pad(ctx):
     b = ctx.b
     g = ctx.g
-    shape = _static(g, "pad")
-    dim = int(ctx.attrs["dim"]) % len(shape)
+    dim = int(ctx.attrs["dim"]) % g.type.rank
+    dim_len = _static_axis(g, dim, "pad")
     before = int(ctx.attrs.get("before", 0))
     after = int(ctx.attrs.get("after", 0))
-    stop = shape[dim] - after
+    stop = dim_len - after
     return (
         b.add_node("slice", [g], {"dim": dim, "start": before, "stop": stop}),
     )
@@ -1801,12 +1836,11 @@ def _concat(ctx):
     静态），``slice`` 恰好是它的逆运算，两个方向都已经是 PORTABLE 语义。
     """
     b = ctx.b
-    shape = _static(ctx.output, "concat")
-    ax = int(ctx.attrs.get("axis", 0)) % len(shape)
+    ax = int(ctx.attrs.get("axis", 0)) % ctx.output.type.rank
     grads = []
     start = 0
     for i in range(len(ctx.node.inputs)):
-        size = int(ctx.input(i).type.shape[ax])
+        size = _static_axis(ctx.input(i), ax, "concat")
         grads.append(
             b.add_node("slice", [ctx.g], {"dim": ax, "start": start, "stop": start + size})
         )
@@ -1823,10 +1857,11 @@ def _repeat_interleave(ctx):
     这由 ``repeat_interleave`` 的 infer 在构图期保证，所以这里直接按形状拆。
     """
     b = ctx.b
-    shape = _static(ctx.input(0), "repeat_interleave")
-    axis = int(ctx.attrs.get("axis", -1)) % len(shape)
+    x = ctx.input(0)
+    axis = int(ctx.attrs.get("axis", -1)) % x.type.rank
     repeats = int(ctx.attrs["repeats"])
-    split = list(shape[:axis]) + [shape[axis], repeats] + list(shape[axis + 1 :])
+    axis_len = _static_axis(x, axis, "repeat_interleave")
+    split = list(x.type.shape[:axis]) + [axis_len, repeats] + list(x.type.shape[axis + 1 :])
     grouped = b.add_node("reshape", [ctx.g], {"shape": split})
     return (
         b.add_node("reduce_sum", [grouped], {"axis": axis + 1, "keepdims": False}),

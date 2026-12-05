@@ -21,6 +21,7 @@ from aetherflow.deploy import BundleError, load_bundle, save_bundle
 from aetherflow.frontend.torch_export import UnsupportedOperatorError, _shape_of
 from aetherflow.ir import (
     DYNAMIC_SHAPE_SUPPORT,
+    NoGradientError,
     require_static_shapes,
     support_for,
     symbolic_inputs,
@@ -247,6 +248,154 @@ class TestDeclaredSupport(unittest.TestCase):
             data = np.ones((batch, 4), dtype=np.float32)
             grads = backend.execute(bwd, {"x": data, "dy": np.ones((batch,), np.float32)})
             np.testing.assert_array_equal(grads["dx"], np.ones((batch, 4), dtype=np.float32))
+
+    def test_symbolic_multi_axis_reduction_backward(self):
+        """3D 输入的权重梯度要沿 (0,1) 求和：符号批维走逐轴归约。"""
+        g = Graph("dyn-mm3")
+        x = g.input("x", f32["B", 2, 4])
+        w = g.input("w", f32[4, 3])
+        g.output(g.matmul(x, w), "y")
+        bwd = backward(g, wrt=[w])
+        backend = ReferenceBackend()
+        rng = np.random.default_rng(0)
+        for batch in (1, 3, 7):
+            data = rng.standard_normal((batch, 2, 4)).astype(np.float32)
+            weight = rng.standard_normal((4, 3)).astype(np.float32)
+            dy = rng.standard_normal((batch, 2, 3)).astype(np.float32)
+            dw = backend.execute(bwd, {"x": data, "w": weight, "dy": dy})["dw"]
+            np.testing.assert_allclose(
+                dw, np.einsum("bmk,bmn->kn", data, dy), rtol=1e-5, atol=1e-5
+            )
+
+    def test_symbolic_layernorm_and_rmsnorm_backward(self):
+        """归一化轴静态、batch 符号：反向两条路径逐位一致。
+
+        规则里唯一需要具体数字的是归一化轴上的元素数；batch 维不参与任何
+        常量计算，所以同一个反向图可以服务不同 batch。
+        """
+        backend = ReferenceBackend()
+        rng = np.random.default_rng(1)
+
+        def build(kind, batch, symbolic, feeds):
+            g = Graph(kind)
+            x = g.input("x", f32["B", 4] if symbolic else f32[batch, 4])
+            gamma = g.input("gamma", f32[4])
+            if kind == "layernorm":
+                beta = g.input("beta", f32[4])
+                y = g.add_node("layernorm", [x, gamma, beta], {"axes": (-1,)})
+                wrt = [x, gamma, beta]
+            else:
+                y = g.add_node("rmsnorm", [x, gamma], {"axes": (-1,)})
+                wrt = [x, gamma]
+            g.output(y, "y")
+            return backend.execute(backward(g, wrt=wrt), feeds)
+
+        for kind in ("layernorm", "rmsnorm"):
+            for batch in (1, 3, 7):
+                feeds = {
+                    "x": rng.standard_normal((batch, 4)).astype(np.float32),
+                    "gamma": rng.standard_normal(4).astype(np.float32),
+                    "dy": rng.standard_normal((batch, 4)).astype(np.float32),
+                }
+                if kind == "layernorm":
+                    feeds["beta"] = rng.standard_normal(4).astype(np.float32)
+                got = build(kind, batch, True, feeds)
+                want = build(kind, batch, False, feeds)
+                for name, value in got.items():
+                    np.testing.assert_array_equal(value, want[name])
+
+    def test_symbolic_layernorm_scalar_gamma_keeps_shape(self):
+        g = Graph("dyn-ln-scalar")
+        x = g.input("x", f32["B", 4])
+        gamma = g.input("gamma", f32[()])
+        beta = g.input("beta", f32[()])
+        y = g.add_node("layernorm", [x, gamma, beta], {"axes": (-1,)})
+        g.output(y, "y")
+        bwd = backward(g, wrt=[x, gamma, beta])
+        grads = ReferenceBackend().execute(
+            bwd,
+            {
+                "x": np.ones((3, 4), dtype=np.float32),
+                "gamma": np.float32(1.0),
+                "beta": np.float32(0.0),
+                "dy": np.ones((3, 4), dtype=np.float32),
+            },
+        )
+        self.assertEqual(grads["dgamma"].shape, ())
+        self.assertEqual(grads["dbeta"].shape, ())
+
+    def test_symbolic_norm_rejects_symbolic_feature_axis(self):
+        """归一化轴本身是符号时仍然拒绝：每行元素数要写进图里。"""
+        for kind in ("layernorm", "rmsnorm"):
+            g = Graph(kind)
+            x = g.input("x", f32[2, "D"])
+            gamma = g.input("gamma", f32["D"])
+            if kind == "layernorm":
+                beta = g.input("beta", f32["D"])
+                y = g.add_node("layernorm", [x, gamma, beta], {"axes": (-1,)})
+                wrt = [x, gamma]
+            else:
+                y = g.add_node("rmsnorm", [x, gamma], {"axes": (-1,)})
+                wrt = [x, gamma]
+            g.output(y, "y")
+            with self.assertRaises(NoGradientError) as ctx:
+                backward(g, wrt=wrt)
+            self.assertIn("归一化轴静态", str(ctx.exception))
+
+    def test_symbolic_slice_pad_concat_backward(self):
+        backend = ReferenceBackend()
+        dy_full = np.arange(15, dtype=np.float32).reshape(3, 5)
+
+        g = Graph("dyn-slice")
+        x = g.input("x", f32["B", 6])
+        g.output(g.add_node("slice", [x], {"dim": 1, "start": 1, "stop": 4}), "y")
+        dx = backend.execute(
+            backward(g, wrt=[x]),
+            {"x": np.zeros((3, 6), np.float32), "dy": np.ones((3, 3), np.float32)},
+        )["dx"]
+        self.assertEqual(dx.shape, (3, 6))
+        np.testing.assert_array_equal(dx[0], np.array([0, 1, 1, 1, 0, 0], np.float32))
+
+        g = Graph("dyn-pad")
+        x = g.input("x", f32["B", 3])
+        g.output(g.add_node("pad", [x], {"dim": 1, "before": 1, "after": 2}), "y")
+        dx = backend.execute(
+            backward(g, wrt=[x]),
+            {"x": np.zeros((3, 3), np.float32), "dy": np.ones((3, 6), np.float32)},
+        )["dx"]
+        np.testing.assert_array_equal(dx, np.ones((3, 3), np.float32))
+
+        g = Graph("dyn-concat")
+        a = g.input("a", f32["B", 2])
+        b = g.input("b", f32["B", 3])
+        g.output(g.add_node("concat", [a, b], {"axis": -1}), "y")
+        grads = backend.execute(
+            backward(g, wrt=[a, b]),
+            {"a": np.zeros((3, 2), np.float32), "b": np.zeros((3, 3), np.float32),
+             "dy": dy_full},
+        )
+        np.testing.assert_array_equal(grads["da"], dy_full[:, :2])
+        np.testing.assert_array_equal(grads["db"], dy_full[:, 2:])
+
+    def test_symbolic_repeat_interleave_backward(self):
+        g = Graph("dyn-repeat")
+        x = g.input("x", f32["B", 2])
+        g.output(g.add_node("repeat_interleave", [x], {"axis": 1, "repeats": 2}), "y")
+        dy = np.arange(12, dtype=np.float32).reshape(3, 4)
+        dx = ReferenceBackend().execute(
+            backward(g, wrt=[x]),
+            {"x": np.zeros((3, 2), np.float32), "dy": dy},
+        )["dx"]
+        np.testing.assert_array_equal(dx, dy.reshape(3, 2, 2).sum(-1))
+
+    def test_symbolic_slice_rejects_symbolic_cut_axis(self):
+        """切分轴本身是符号时拒绝：补零长度要写进图里。"""
+        g = Graph("dyn-slice-bad")
+        x = g.input("x", f32["B", 6])
+        g.output(g.add_node("slice", [x], {"dim": 0, "start": 0, "stop": 2}), "y")
+        with self.assertRaises(NoGradientError) as ctx:
+            backward(g, wrt=[x])
+        self.assertIn("第 0 维静态", str(ctx.exception))
 
     def test_torch_import_rejects_dynamic_dims(self):
         """torch 的动态维不能靠 int() 静默具体化。"""

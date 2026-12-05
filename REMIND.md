@@ -2866,3 +2866,43 @@ causal，后端连"这是因果注意力"都无从得知。
 **明确没做**：不按 causal 跳过上三角块——前向仍逐块算完再用 -1e9 禁止，
 跳过块需要分块内核知道全局行列位置，收益留到有实测需求时再谈；CUDA 侧
 `cuda/codegen.py` 的 `ATTENTION_SRC` 只做同步，不在生产路径。
+
+## 5.33 符号批维下的归一化与切分反向：只要求真正用到的轴静态
+
+**问题**：5.217 的动态形状契约里，自动微分是 per-op——执行器能按实际形状绑定
+符号维，但反向规则大量调用 `_static()` 拿整张量形状，符号批维一进来就在构图期
+抛 `NoGradientError`。最典型的是两条主干：`sum_axes` 的多轴归约（3D matmul 的
+`db` 要沿 `(0,1)` 求和）与 LayerNorm / RMSNorm 的 `count`（每行元素数）。结果是
+"batch 维符号、特征维静态"这种最常见的动态形状，连一层归一化 + 权重梯度都建不
+出反向图；slice / pad / concat / repeat_interleave 同样因为整张量静态的要求被挡。
+
+**做法**：
+
+- **只收窄到用到的轴**：新增 `_static_axis(value, axis, what)`，只取一维长度，
+  含符号时给出"第 N 维静态"的清晰错误。`slice` / `pad` / `concat` /
+  `repeat_interleave` 改用它的切分轴 / 拼接轴 / 重复轴，其余轴（包括 batch）
+  可以是符号维。
+- **`sum_axes` 的符号回退**：多轴归约原路径要"保留维转置 + 合并成二维 + 沿末维
+  归约"，合并后的长度需要运行期表达式。含符号维时改为**从大到小逐轴**
+  `reduce_sum`（先删高轴，低轴下标不会被挪动），只依赖秩；求和顺序与二维化
+  不同，是末位级等价。全静态输入仍走原路径，数值逐位不变。
+- **归一化**：LayerNorm / RMSNorm 只要求归一化轴静态，`count` 仍是构图期常量；
+  batch / 序列维不参与任何常量计算。归一化轴本身是符号时保留显式拒绝。
+- 动态形状契约表里 `autodiff` 的说明同步改写（不再说 `sum_axes` 要求具体形状）。
+
+**验证**：
+
+- `tests/test_shape_contract.py` 新增 6 条：3D matmul 的 `db` 与 einsum 对拍
+  （batch 1/3/7）；LayerNorm / RMSNorm 的符号图与静态图在**同一份输入**上逐位
+  相等（`assert_array_equal`，batch 1/3/7）；标量 gamma/beta 的梯度形状仍是
+  `()`；归一化轴含符号、切分轴含符号两条明确拒绝。全文件 `26 passed`。
+- 相关子集（shape_contract / autodiff / train / train_loop / llama / dynamic）
+  `250 passed / 49 subtests`。
+- 全量 `3421 passed / 495 skipped / 570 subtests`，0 失败。
+
+**明确没做**：`batch_norm` 的逐通道计数仍要求整张量静态（`(N,C,H,W)` 的
+`N*H*W` 要写进图）；`embedding` / `gather` 的输出形状仍要求静态；设备态捕获
+计划的形状复用没有动——CUDA Graph 的 grid 与缓冲在捕获时固定，换形状仍要
+重捕获，这一条是硬边界；分段重算的入口守卫（`recompute` 仍是 `rejected`）
+也保持不变。本轮只把"构图期能建出反向图"这条打通，数值验收覆盖主机参考后端。
+

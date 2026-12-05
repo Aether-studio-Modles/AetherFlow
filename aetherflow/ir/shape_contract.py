@@ -68,10 +68,11 @@ DYNAMIC_SHAPE_SUPPORT: Mapping[str, StageSupport] = MappingProxyType(
                 "autodiff",
                 "自动微分",
                 PER_OP,
-                "反向按算子逐个判定：elementwise、attention 与 reshape 可带符号批维，"
-                "reduce_sum / reduce_mean 的归约计数与广播反向的求和都在执行期按"
-                "实际形状算；需要合并若干维的规则（sum_axes 等）仍要求具体形状，"
-                "在构图期拒绝",
+                "反向按算子逐个判定：elementwise、attention、reshape、归一化与"
+                "归约的计数/广播反向都可带符号批维（归一化轴本身要静态——每行"
+                "元素数写进图里；多轴求和改为逐轴归约，不再要求合并维）；只有"
+                "确实要把某一轴长度写进图的规则（slice / pad / concat 的切分轴、"
+                "batch_norm 的逐通道元素数等）在构图期拒绝",
             ),
             StageSupport(
                 "trainer",
