@@ -11,9 +11,16 @@
 import json
 import unittest
 
+import numpy as np
+
 from aetherflow.backends.device_backend import DeviceBackend
+from aetherflow.backends.device_linear import _LinearMixin
 from aetherflow.tuning import ConfigStore, SchedulePolicy, TuningRecord
-from aetherflow.tuning.signature import block_signature, conv2d_signature
+from aetherflow.tuning.signature import (
+    block_signature,
+    conv2d_signature,
+    matmul_signature,
+)
 
 
 class _FakeDevice:
@@ -67,6 +74,7 @@ def _bare_backend(store=None, *, block=None, name="cuda"):
     backend._graph_plans = {}
     backend._graph_failures = {}
     backend._schedule_policy = None
+    backend.matmul_mode = "auto"
     backend.device_info = lambda: _FakeDevice("RTX 2080 Ti")
     if store is not None:
         backend.set_schedule(store)
@@ -104,6 +112,23 @@ class TestSignatures(unittest.TestCase):
             conv2d_signature((2, 3, 8, 8), (4, 3, 3, 3), stride=(2,))
         with self.assertRaises(ValueError):
             conv2d_signature((2, 3, 8, 8), (4, 3, 3, 3), groups=0)
+
+    def test_matmul_signature_keeps_batch_shape(self):
+        left = matmul_signature((2, 1, 4, 5), [2, 3, 5, 6], dtype="float32")
+        right = matmul_signature((6, 4, 5), (6, 5, 6), dtype="float32")
+        self.assertEqual(left, {"dtype": "float32", "a": [2, 1, 4, 5], "b": [2, 3, 5, 6]})
+        # 同样的 M/N/K 与 batch 元素数，批量维结构不同就是不同签名：
+        # (2,3) 与 (6,) 的广播语义不一样，测出来的配置不能互相命中。
+        self.assertNotEqual(left, right)
+        self.assertEqual(json.loads(json.dumps(left)), left)
+
+    def test_matmul_signature_rejects_bad_shapes(self):
+        with self.assertRaises(ValueError):
+            matmul_signature((4,), (4, 6))
+        with self.assertRaises(ValueError):
+            matmul_signature((4, 5), (5,))
+        with self.assertRaises(ValueError):
+            matmul_signature((4, 5), (6, 7))
 
 
 class TestSchedulePolicy(unittest.TestCase):
@@ -427,6 +452,184 @@ class TestConvImplFromStore(unittest.TestCase):
         backend = self._backend(store=store)
         self.assertEqual(self._resolve(backend), "auto")
         self.assertEqual(self._resolve(backend, groups=2), "im2col")
+
+
+class TestMatmulModeFromStore(unittest.TestCase):
+    """matmul 的批量维展开方式也能由配置库覆盖（5.38）。
+
+    优先级与 conv2d 的实现选择一致：显式 ``matmul_mode`` → 库 → ``auto``。
+    签名带两侧完整形状（含批量维）与 dtype：同样的 M/N/K、同样的 batch
+    元素数，批量维结构不同（``(2,3)`` 对 ``(6,)``）不能互相命中。
+    """
+
+    A = (2, 3, 4, 5)
+    B = (2, 5, 6)
+
+    def _backend(self, mode="auto", store=None):
+        backend = _bare_backend(store)
+        backend.matmul_mode = mode
+        return backend
+
+    def _resolve(self, backend, a_shape=None, b_shape=None, dtype="float32"):
+        return backend._resolve_matmul_mode(
+            self.A if a_shape is None else a_shape,
+            self.B if b_shape is None else b_shape,
+            dtype=dtype,
+        )
+
+    def _store(self, config, **signature_overrides):
+        store = ConfigStore()
+        store.put(
+            _record(
+                "matmul",
+                matmul_signature(self.A, self.B, dtype="float32", **signature_overrides),
+                config,
+            )
+        )
+        return store
+
+    def test_no_policy_returns_auto(self):
+        self.assertEqual(self._resolve(self._backend()), "auto")
+
+    def test_library_mode_is_used(self):
+        backend = self._backend(store=self._store({"mode": "loop"}))
+        self.assertEqual(self._resolve(backend), "loop")
+        self.assertEqual(backend.schedule_policy().stats()["hit"], 1)
+
+    def test_library_none_means_auto(self):
+        backend = self._backend(store=self._store({"mode": None}))
+        self.assertEqual(self._resolve(backend), "auto")
+
+    def test_explicit_mode_wins_and_skips_lookup(self):
+        backend = self._backend("strided", self._store({"mode": "loop"}))
+        self.assertEqual(self._resolve(backend), "strided")
+        self.assertEqual(backend.schedule_policy().stats()["lookup"], 0)
+
+    def test_library_mode_must_be_known(self):
+        backend = self._backend(store=self._store({"mode": "bogus"}))
+        with self.assertRaises(ValueError):
+            self._resolve(backend)
+
+    def test_library_rejects_auto(self):
+        # ``auto`` 不是一种实现：写进库等于没说，静默接受会让人以为调优生效
+        backend = self._backend(store=self._store({"mode": "auto"}))
+        with self.assertRaises(ValueError):
+            self._resolve(backend)
+
+    def test_batch_structure_part_of_lookup(self):
+        store = self._store({"mode": "loop"})
+        backend = self._backend(store=store)
+        # 同样的 M/N/K 与 batch 元素数，但批量维是 (6,) 而不是 (2,3)
+        self.assertEqual(self._resolve(backend, a_shape=(6, 4, 5), b_shape=(6, 5, 6)), "auto")
+        self.assertEqual(self._resolve(backend), "loop")
+
+    def test_dtype_part_of_lookup(self):
+        store = self._store({"mode": "strided"})
+        backend = self._backend(store=store)
+        self.assertEqual(self._resolve(backend, dtype="float16"), "auto")
+        self.assertEqual(self._resolve(backend), "strided")
+
+
+class _FakeBlas:
+    """按 ``(指针, stride)`` 的语义用 numpy 实现 sgemm / strided batched。"""
+
+    def __init__(self):
+        self.calls = []
+        self.stream = None
+
+    def set_stream(self, ptr):
+        self.stream = ptr
+
+    def sgemm(self, a, b, out):
+        self.calls.append(("sgemm", int(a.shape[-2]), int(a.shape[-1]), int(b.shape[-1])))
+        out[...] = np.matmul(a, b)
+
+    def sgemm_batched(self, a, b, out, batch, stride_a, stride_b, stride_c):
+        self.calls.append(("batched", batch))
+        m, k = int(a.shape[-2]), int(a.shape[-1])
+        n = int(b.shape[-1])
+        flat_a, flat_b, flat_out = a.reshape(-1), b.reshape(-1), out.reshape(-1)
+        for i in range(batch):
+            av = flat_a[i * stride_a : i * stride_a + m * k].reshape(m, k)
+            bv = flat_b[i * stride_b : i * stride_b + k * n].reshape(k, n)
+            ov = flat_out[i * stride_c : i * stride_c + m * n].reshape(m, n)
+            ov[...] = np.matmul(av, bv)
+
+
+class _MatmulBackend(_LinearMixin):
+    """只有 ``_op_matmul`` 用到的成员；``cp`` 换成 numpy，便于在 CPU 上对拍。"""
+
+    _LABEL = "假后端"
+    MATMUL_MODES = ("auto", "strided", "loop")
+
+    def __init__(self, mode="auto"):
+        self.cp = np
+        self.matmul_mode = mode
+        self._schedule_policy = None
+        self.blas = _FakeBlas()
+
+    def _contig(self, arr):
+        return np.ascontiguousarray(arr)
+
+    def _cublas(self):
+        return self.blas
+
+    def current_stream_ptr(self):
+        return 0
+
+    def matmul(self, a, b):
+        return self._op_matmul(None, (a, b), {})
+
+
+class TestMatmulModeEquivalence(unittest.TestCase):
+    """``auto`` / ``strided`` / ``loop`` 三条展开方式必须逐位相同。"""
+
+    def _run(self, a_shape, b_shape, mode, seed=0):
+        rng = np.random.default_rng(seed)
+        a = rng.standard_normal(a_shape).astype(np.float32)
+        b = rng.standard_normal(b_shape).astype(np.float32)
+        backend = _MatmulBackend(mode)
+        out = backend.matmul(a, b)
+        return out, backend
+
+    def _check(self, a_shape, b_shape):
+        base, auto = self._run(a_shape, b_shape, "auto")
+        strided, _ = self._run(a_shape, b_shape, "strided")
+        looped, _ = self._run(a_shape, b_shape, "loop")
+        np.testing.assert_array_equal(base, strided)
+        np.testing.assert_array_equal(base, looped)
+        return base, auto
+
+    def test_plain_2d(self):
+        out, auto = self._check((4, 5), (5, 6))
+        self.assertEqual(out.shape, (4, 6))
+        # 没有批量维时 strided / loop 都退化成一次二维 GEMM
+        self.assertEqual(auto.blas.calls, [("sgemm", 4, 5, 6)])
+        self.assertFalse(any(call[0] == "batched" for call in auto.blas.calls))
+
+    def test_unit_batch_stays_2d_under_auto(self):
+        out, auto = self._check((1, 4, 5), (1, 5, 6))
+        self.assertEqual(out.shape, (1, 4, 6))
+        self.assertEqual(auto.blas.calls, [("sgemm", 4, 5, 6)])
+
+    def test_strided_forces_batched_for_unit_batch(self):
+        _, backend = self._run((1, 4, 6), (1, 6, 8), "strided")
+        self.assertEqual(backend.blas.calls, [("batched", 1)])
+
+    def test_dense_batch(self):
+        self._check((2, 4, 5), (2, 5, 6))
+
+    def test_partial_broadcast(self):
+        # (2,1) 对 (2,3)：auto 物化侧边权重，loop 复用同一块视图
+        self._check((2, 1, 4, 5), (2, 3, 5, 6))
+
+    def test_one_side_without_batch(self):
+        self._check((2, 4, 5), (5, 6))
+
+    def test_loop_calls_once_per_batch_without_materializing(self):
+        _, backend = self._run((2, 3, 4, 5), (2, 1, 5, 6), "loop")
+        self.assertEqual(backend.blas.calls, [("sgemm", 4, 5, 6)] * 6)
+        self.assertFalse(any(call[0] == "batched" for call in backend.blas.calls))
 
 
 if __name__ == "__main__":

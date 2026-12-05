@@ -182,6 +182,13 @@ class DeviceBackend(
     CONV_TILED_MIN_K = 1
     # sparse_linear 的实现选择。子类可以扩展（CUDA 多一个 "cusparse"）。
     SPARSE_IMPLS: Tuple[str, ...] = _SPARSE_IMPLS
+    #: matmul 的批量维展开方式。``auto`` 保持既有判据（unit batch 走二维
+    #: 单次 GEMM，其余 strided batched、部分广播先物化）；``strided`` 强制
+    #: 走 StridedBatched（含 unit batch，用于在不同卡上复验 5.79 的结论）；
+    #: ``loop`` 逐 batch 调二维 GEMM、不做广播物化（部分广播且权重较大时省
+    #: 一份拷贝，代价是 batch 次 launch）。两条显式路径与 auto 数值一致，
+    #: 差别只在调用次数与临时内存。
+    MATMUL_MODES: Tuple[str, ...] = ("auto", "strided", "loop")
 
     cp: Any
     codegen: Any
@@ -198,11 +205,16 @@ class DeviceBackend(
         chunked_scan: Optional[int] = None,
         memory_mode: str = "container",
         sparse_impl: str = "custom",
+        matmul_mode: str = "auto",
     ) -> None:
         if conv_impl not in self.CONV_IMPLS:
             raise ValueError(f"conv_impl 只能是 {self.CONV_IMPLS} 之一，收到 {conv_impl!r}")
         if sparse_impl not in self.SPARSE_IMPLS:
             raise ValueError(f"sparse_impl 只能是 {self.SPARSE_IMPLS} 之一，收到 {sparse_impl!r}")
+        if matmul_mode not in self.MATMUL_MODES:
+            raise ValueError(
+                f"matmul_mode 只能是 {self.MATMUL_MODES} 之一，收到 {matmul_mode!r}"
+            )
         if graph_mode not in _GRAPH_MODES:
             raise ValueError(f"graph_mode 只能是 {_GRAPH_MODES} 之一，收到 {graph_mode!r}")
         if max_graph_plans < 1:
@@ -227,6 +239,9 @@ class DeviceBackend(
         self.max_blocks = max_blocks
         self.conv_impl = conv_impl
         self.sparse_impl = sparse_impl
+        # 批量维展开方式。``auto`` 与 5.38 之前逐位一致；另外两个值是显式
+        # 对照实验用的，优先级见 ``_resolve_matmul_mode``。
+        self.matmul_mode = matmul_mode
         # 执行期内存策略：``container`` = 容器自己的池（默认，行为与之前一致）；
         # ``tiered`` = 子类提供的分层分配器（小对象池 / 中块 best-fit / 大块
         # 直调），并在执行结束后写入 ``memory_stats()``。
@@ -1139,6 +1154,7 @@ class DeviceBackend(
 
         conv2d 只在三个旋钮都为 ``None`` 时查库：手动调过其中任意一项，
         说明调用方正在做 A/B，此时混入库里的值会让"这次改了什么"说不清。
+        matmul 同一口径：显式 ``matmul_mode`` 时不再查库。
 
         本方法只换策略对象并作废派生缓存，不校验库里的几何约束——那些要在
         真正 launch 前结合形状判断（见 ``plan_conv_tiled``）。

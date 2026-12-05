@@ -56,7 +56,7 @@ from .search import (
     measure_configs,
     tune,
 )
-from .signature import block_signature, conv2d_signature
+from .signature import block_signature, conv2d_signature, matmul_signature
 from .space import TuningSpace, canonical_signature
 from .store import STORE_VERSION, ConfigStore, TuningRecord
 
@@ -83,6 +83,7 @@ __all__ = [
     "block_signature",
     "canonical_signature",
     "conv2d_signature",
+    "matmul_signature",
     "conv_tile_cost",
     "cost_ranked_tune",
     "elementwise_cost",

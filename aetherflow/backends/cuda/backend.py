@@ -100,6 +100,7 @@ class CudaBackend(DeviceBackend):
         chunked_scan: Optional[int] = None,
         memory_mode: str = "container",
         sparse_impl: str = "custom",
+        matmul_mode: str = "auto",
         device: int = 0,
     ) -> None:
         import cupy as cp  # 延迟导入：没有 CUDA 的机器上仍可 import 本模块
@@ -153,6 +154,7 @@ class CudaBackend(DeviceBackend):
             chunked_scan=chunked_scan,
             memory_mode=memory_mode,
             sparse_impl=sparse_impl,
+            matmul_mode=matmul_mode,
         )
 
     def _memory_scope(self):

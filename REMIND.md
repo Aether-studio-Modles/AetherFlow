@@ -3074,5 +3074,54 @@ tiled 的三个旋钮）；不支持库指定 `cudnn`；执行计划的 `_winogr
 仍按构造参数预解析（库覆盖只在执行期生效）；matmul 与 NHWC 分组 / f16 的
 实现选择未接库。
 
+## 5.38 matmul 的批量维展开方式接入配置库
+
+**问题**：5.37 把 conv2d 的实现选择接进了配置库，matmul 仍只有一条路——
+批量维全 1 时走二维 GEMM，否则走 StridedBatched，部分广播时先把批量维
+物化成密集数组。这三件事都是 `auto` 里的固定判据：某张卡上 unit batch
+走 StridedBatched 更快、或某个形状下部分广播物化的拷贝比多几次 launch
+更贵，都没有路径把测量结果落到执行期。
+
+**做法**：
+
+- `tuning/signature.py` 新增 `matmul_signature(a_shape, b_shape, dtype=)`：
+  两侧**完整形状**（含批量维）+ dtype。不折成 `M/N/K/batch`：同样的
+  `batch=6`，`(2,3)` 与 `(6,)` 的展开方式与广播结构不同，测出来的配置
+  不该互相命中。只校验秩 ≥ 2 与内维相等，广播留给执行期。
+- `DeviceBackend` 增加 `MATMUL_MODES = ("auto", "strided", "loop")` 与
+  构造参数 `matmul_mode`（CUDA / HIP 透传）。语义：
+  `auto` 保持既有判据；`strided` 只要真有批量维就走 StridedBatched
+  （unit batch 也走，用于在别的卡上复验 5.79 的结论）；`loop` 逐 batch
+  调二维 GEMM。
+- `_resolve_matmul_mode` 沿用 conv2d 的优先级：显式 `matmul_mode` →
+  配置库 → `auto`。库里的键是 `mode`，`overlay(..., kinds={"mode": str})`；
+  值必须是两条显式实现之一，`auto` 或未知值当场报错（写 `auto` 等于没说，
+  静默接受会让人以为调优生效）。
+- `loop` 对部分广播不再物化：`_align_batch` 给批量维补前导 1，按 out 的
+  索引切片，广播维取 0 复用同一块视图，代价是 `prod(batch_shape)` 次
+  launch。`auto` 的物化逻辑一行未动。
+- 没有批量维、或批量维为空时，`strided` / `loop` 都退化成一次二维 GEMM
+  ——此时三种模式逐位相同，不必报错。
+
+**验证**：
+
+- `tests/test_schedule_policy.py` 新增 17 条：`matmul_signature` 的批量维
+  结构 / JSON 往返 / 两类坏形状；库命中 `loop`、值为 `None` 回 auto、
+  显式 `matmul_mode` 覆盖且 `lookup=0`、未知值与 `auto` 报错、批量维结构与
+  dtype 参与命中；以及 `auto` / `strided` / `loop` 的数值对拍（二维、
+  unit batch、密集批量、部分广播、单侧无批量）逐位相同，并断言 loop 在
+  `(2,3)` 批量下是 6 次 `sgemm`、没有 `batched`。单文件 `56 passed`。
+- WSL HIP（RX 7650 GRE / gfx1100）冒烟：`(2,1,4,5) @ (2,3,5,6)`，库里写
+  `{"mode": "loop"}`，`stats {'lookup': 1, 'hit': 1, 'miss': 0, 'cached': 0,
+  'unknown': 0}`，与 auto / 显式 strided 输出 `array_equal`，max diff 0.0。
+  真机上 HipBackend 的容器**不支持整数索引**（会降维），首版 `a[index]`
+  直接报错；改成「长度为 1 的切片 + reshape」后通过。
+- 全量回归：`3949 tests / OK / 491 skipped`，0 失败。
+- `README.md` 调优段与差距段同步：matmul 的批量维展开方式已接库。
+
+**明确没做**：不新增自研 GEMM / split-k 内核，选型只覆盖现有 cuBLAS /
+hipBLAS 调用的组织方式；不把 `mode` 放进 `tuning/cost.py` 的搜索空间；
+不改离线搜索脚本的默认空间（库里写什么由调用方决定）。
+
 
 

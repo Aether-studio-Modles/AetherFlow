@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .base import BackendCapabilityError
 import numpy as np
+from ..tuning.signature import matmul_signature
 from .device_shared import (
     _DEQUANTIZE_FP8_GROUP_SRC,
     _DEQUANTIZE_I8_GROUP_SRC,
@@ -66,6 +67,8 @@ class _LinearMixin:
         blas = self._cublas()
         blas.set_stream(self.current_stream_ptr())
 
+        mode = self._resolve_matmul_mode(a.shape, b.shape, dtype=a.dtype)
+
         # f16 / bf16 走 GemmEx（f32 累加），f32 走 Sgemm：三条路径的累加
         # 精度一致，差别只在输入输出的存储宽度。bf16 的存储是 uint16 位模式，
         # cuBLAS 按 CUDA_R_16BF 解释同一段内存，因此在 A800/sm_80 上会落到
@@ -76,7 +79,19 @@ class _LinearMixin:
         # 另一套算法选择，实测比二维 Sgemm 慢；更要紧的是三维视角会让反向的
         # 转置无法被 GEMM 的转置位吸收，只能物化一份拷贝。
         unit_batch = bool(batch_shape) and all(int(d) == 1 for d in batch_shape)
-        if not batch_shape or unit_batch:
+
+        if mode == "loop" and batch_shape:
+            self._matmul_loop(
+                blas, a, b, out, batch_shape, m, k, n, f16=f16, bf16=bf16
+            )
+            return out
+
+        # auto 的既有判据是 unit batch 走二维；显式 strided 只要真有批量维
+        # 就走批量路径（batch=1 也允许，用于在不同卡上复验算法选择）。
+        use_batched = bool(batch_shape) and (
+            mode == "strided" or (mode == "auto" and not unit_batch)
+        )
+        if not use_batched:
             a2 = a if a.ndim == 2 else a.reshape(m, k)
             b2 = b if b.ndim == 2 else b.reshape(k, n)
             out2 = out if not batch_shape else out.reshape(m, n)
@@ -98,6 +113,74 @@ class _LinearMixin:
         else:
             blas.sgemm_batched(a, b, out, batch, stride_a, stride_b, m * n)
         return out
+
+    def _resolve_matmul_mode(self, a_shape, b_shape, *, dtype) -> str:
+        """这次 matmul 的批量维怎么展开：显式构造参数 → 配置库 → ``auto``。
+
+        与 conv2d 的实现选择同一口径：显式 ``matmul_mode`` 说明调用方在做
+        对照实验，再叠库里的值会让"这次改了什么"说不清。
+        """
+        if self.matmul_mode != "auto":
+            return self.matmul_mode
+        # 单测里用 ``object.__new__`` 拼的假后端可能没有这个字段。
+        policy = getattr(self, "_schedule_policy", None)
+        if policy is None or not policy.enabled:
+            return "auto"
+        cfg = self._scheduled_config(
+            "matmul", matmul_signature(a_shape, b_shape, dtype=dtype)
+        )
+        if cfg is None:
+            return "auto"
+        merged = policy.overlay(cfg, {"mode": None}, kinds={"mode": str})
+        value = merged["mode"]
+        if value is None:
+            return "auto"
+        allowed = tuple(name for name in self.MATMUL_MODES if name != "auto")
+        if value not in allowed:
+            raise ValueError(
+                f"配置库中 matmul 的 mode 值 {value!r} 不合法：只能是 {allowed} 之一"
+            )
+        return value
+
+    def _align_batch(self, arr, lead: int):
+        """把批量维补齐到 ``lead`` 位（前导 1），便于按 out 的索引切片。"""
+        extra = lead - (arr.ndim - 2)
+        if extra <= 0:
+            return arr
+        return arr.reshape((1,) * extra + tuple(arr.shape))
+
+    def _matmul_loop(self, blas, a, b, out, batch_shape, m, k, n, *, f16, bf16):
+        """逐 batch 二维 GEMM：不做广播物化，每个 batch 一次调用。
+
+        与 strided batched 只差展开方式：部分广播（``(2,1)`` 对 ``(2,3)``）
+        在这里直接复用同一块视图，不复制 batch 份权重；代价是
+        ``prod(batch_shape)`` 次 launch。默认不走这条，由配置库显式指定。
+        """
+        lead = len(batch_shape)
+        a = self._align_batch(a, lead)
+        b = self._align_batch(b, lead)
+        out3 = out.reshape(batch_shape + (m, n))
+        for index in np.ndindex(*batch_shape):
+            # 设备容器不支持整数索引（会降维），只能用长度为 1 的切片：
+            # 广播维固定取第 0 块，其余维取当前 batch，再 reshape 回二维。
+            ai = tuple(
+                slice(0, 1) if a.shape[i] == 1 else slice(index[i], index[i] + 1)
+                for i in range(lead)
+            )
+            bi = tuple(
+                slice(0, 1) if b.shape[i] == 1 else slice(index[i], index[i] + 1)
+                for i in range(lead)
+            )
+            oi = tuple(slice(i, i + 1) for i in index)
+            a2 = a[ai].reshape(m, k)
+            b2 = b[bi].reshape(k, n)
+            o2 = out3[oi].reshape(m, n)
+            if f16:
+                blas.hgemm(a2, b2, o2)
+            elif bf16:
+                blas.bgemm(a2, b2, o2)
+            else:
+                blas.sgemm(a2, b2, o2)
 
     def _batch_operand(self, arr, out_shape: tuple, rows: int, cols: int):
         """批量 GEMM 的操作数：返回能用一个标量 stride 表达的数组与步长。

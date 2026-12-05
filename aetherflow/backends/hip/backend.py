@@ -79,6 +79,7 @@ class HipBackend(DeviceBackend):
         chunked_scan: Optional[int] = None,
         memory_mode: str = "container",
         sparse_impl: str = "custom",
+        matmul_mode: str = "auto",
         device: int = 0,
     ) -> None:
         # 容器与方言必须在基类构造前就位：``DeviceBackend.__init__`` 要用它们
@@ -100,6 +101,7 @@ class HipBackend(DeviceBackend):
             chunked_scan=chunked_scan,
             memory_mode=memory_mode,
             sparse_impl=sparse_impl,
+            matmul_mode=matmul_mode,
         )
 
     # ------------------------------------------------------------------

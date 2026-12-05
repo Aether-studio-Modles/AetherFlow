@@ -6,6 +6,7 @@
 本模块把签名收敛成唯一入口：
 
 - :func:`conv2d_signature`：输入 / 权重形状、步长、填充、膨胀、分组、dtype；
+- :func:`matmul_signature`：两侧形状（含批量维）与 dtype；
 - :func:`block_signature`：逐元素 / 归约类按 launch 规模选 block 的签名。
 
 字段只包含**影响内核选择或线程铺法**的量：设备指针、随机种子、时间戳这类
@@ -18,7 +19,7 @@ from typing import Any, Dict, Optional, Sequence
 
 from .space import canonical_signature
 
-__all__ = ["conv2d_signature", "block_signature"]
+__all__ = ["conv2d_signature", "matmul_signature", "block_signature"]
 
 
 def _pair(name: str, value: Sequence[int]) -> list:
@@ -66,6 +67,36 @@ def conv2d_signature(
         dilation=_pair("dilation", dilation),
         groups=groups,
         layout=None if layout in (None, "nchw") else layout,
+    )
+
+
+def matmul_signature(
+    a_shape: Sequence[int],
+    b_shape: Sequence[int],
+    *,
+    dtype: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """矩阵乘的规范签名：两侧完整形状 + dtype。
+
+    批量维原样进签名，不折成 ``M/N/K/batch`` 三元组：同样是 ``batch=6``，
+    ``(2,3)`` 与 ``(6,)`` 的批量展开方式（逐 batch 视图 vs 一段连续内存）
+    和广播结构都不同，测出来的配置不该互相命中。
+
+    与 ``conv2d_signature`` 一样只校验"形状本身说得通"：秩至少 2、内维相等。
+    批量维是否可广播留给执行期，签名不替调用方做判断。
+    """
+    a = tuple(int(value) for value in a_shape)
+    b = tuple(int(value) for value in b_shape)
+    if len(a) < 2:
+        raise ValueError(f"matmul 的左侧至少 2 维，收到 {a}")
+    if len(b) < 2:
+        raise ValueError(f"matmul 的右侧至少 2 维，收到 {b}")
+    if a[-1] != b[-2]:
+        raise ValueError(f"matmul 内维不匹配：{a} @ {b}")
+    return canonical_signature(
+        dtype=None if dtype is None else str(dtype),
+        a=list(a),
+        b=list(b),
     )
 
 
