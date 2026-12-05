@@ -2587,3 +2587,81 @@ conv 输出，被消掉后两段卷积连通成一段，中间少了一对边界
 
 **回归**：本机 HIP 全量 `3300 passed / 475 skipped / 504 subtests`，0 失败
 （比 5.25 多 5 个）。
+
+## 5.27 追赶路线与明确不做的范围
+
+**起点**：README 第 6 节列出的差距按"对真实模型接入与训练/推理性能的影响"排
+序，追赶只做三块：
+
+1. **动态形状**：设备态捕获计划、分段重算、广播反向都要求静态形状，换 batch
+   要重建计划。目标是让设备态计划按"形状签名 + 可符号化的批维"复用，运行期
+   按实际形状算 grid 与切片，不再整图重捕获。
+2. **通用融合**：现有融合是规则表，缺归约与 GEMM 的 epilogue。先做归约
+   epilogue（`reduce_*` 后接逐元素），再做 GEMM epilogue（bias / 激活 / 量化
+   在累加后一次写完），最后才考虑按依赖图搜索可融合组。
+3. **内核性能**：卷积把 NHWC 从 conv2d 分块直算扩到 im2col / implicit /
+   Winograd 与池化反向；attention 补 causal / GQA 变体。tensor core 级
+   int8/fp8 内核不在本轮（需要硬件相关的 fragment 编程，收益与风险都在另一
+   量级）。
+
+**明确不做**：
+
+- **推理服务**：不做 vLLM 级的分页注意力设备内核、多副本调度、按密钥计量的
+  集群配额、投机解码的多 beam / 变长扩展。现有 `aetherflow.serve` 的 OpenAI
+  兼容子集、`LMRunner(device_state=True)`、`PagedGenerator` 保持现状，只做
+  回归维护，不再作为功能面扩展。
+- **前端 / 生态**：不引入 define-by-run、JIT fallback 或 ONNX 导入；仍只吃
+  `torch.export` 的 aten 子集，遇到不能精确表达的算子显式拒绝。
+- **硬件**：不新增 Intel / Apple / 移动端后端；国产卡仍在独立仓库。
+
+每一项按既有流程推进：改代码 → 单测 → 单跑相关文件 → 全量回归 → 同机 HIP
+A/B → 本节追加子章节 → 只 add 真实改动文件提交 → 删除临时脚本。
+
+## 5.28 归约 epilogue：`reduce_*` 后接标量乘 / 除融合进归约内核
+
+**问题**：`sum(x, -1) * s`、`mean(x, -1) / s`（归约 VJP、损失按 batch 归一化、
+各类"先求和再缩放"的写法）在图上先物化 `(rows,)` 的归约结果，再起一个逐元素
+内核把它读回来乘 / 除一次。中间块很小，但每次多一次内核启动、一次写回 + 一次
+读入；这也是 5.27 通用融合清单里"归约 epilogue"的第一项。
+
+**顺序是硬约束**：缩放必须排在块归约（以及 `mean` 的除以列数）**之后**。先乘
+再归约会改变浮点求和顺序，结果不再逐位一致，所以不能这样改写。
+
+**做法**：
+
+- `_reduce_last` 增加 `post_scale`（`"mul"` / `"div"`），在块归约结果上直接
+  乘 / 除；缩放值以**设备指针**传入（内核里取 `scale[0]`），而不是主机 float
+  参数——否则每次执行都要 D2H 取一次值，既是一次同步，也会让整张图无法被
+  CUDA Graph 捕获（与 `ew_binary` 的约定一致，见 5.313）。
+- 新增 `reduce_scale_last(mean, divide)` 工厂与四个模板方法
+  `reduce_{sum,mean}_{mul,div}_source`；HIP codegen 通过 `__getattr__` 复用
+  CUDA 模板，不需要单独实现。
+- `device_plan` 新增 `_merge_reduce_scale`：相邻 `[reduce_sum|reduce_mean]` 与
+  `[mul|div]` 在"归约输出只被它使用、不是图输出、类型静态"时并成一组；能否
+  真正融合由 `_planned_reduce_scale` 定型，失败只退回逐节点执行。
+- 融合范围：末维、`cols > 32`（窄末维走打包多行的 `reduce_sum_rows`，没有
+  缩放位）、f32、缩放侧为单元素静态张量；`div` 只认"归约结果 / 标量"，
+  反过来 `s / reduce` 的舍入顺序不同，不改写。`keepdims` 只影响输出形状，
+  内核照常写 `(rows,)` 再 reshape 回目标。
+
+**单测**（`TestHipReduceScaleFusion`，8 个）：sum / mean × mul / div 四种组合
+与 `keepdims` 的逐位对拍（关闭融合的同一后端 + 主机参考三层对比）、常量缩放侧、
+`keepdims=True` 形状还原、`cols <= 32` 回落、非末维回落、f16 回落、
+`s / reduce` 不融合、归约输出被多处使用时不融合。
+
+**收益**（本机 HIP / gfx1102，同进程交错、40 轮取中位数，`(8192,512) f32`
+常驻设备、`graph_mode=off`，`execute_device` 端到端）：
+
+| 组合 | 融合后 | 融合前 | 差值 |
+| --- | --- | --- | --- |
+| `sum(x,-1) * s` | 0.447 ms | 0.790 ms | −0.342 ms（−43.4%） |
+| `sum(x,-1) / s` | 0.304 ms | 0.705 ms | −0.401 ms（−56.9%） |
+| `mean(x,-1) * s` | 0.363 ms | 0.955 ms | −0.592 ms（−62.0%） |
+| `mean(x,-1) / s` | 0.311 ms | 0.547 ms | −0.236 ms（−43.2%） |
+
+省下的是多出来的一次内核启动与中间块的写回 / 读入；归约本体不变。
+
+**回归**：本机 HIP 全量 `3300 passed / 483 skipped / 504 subtests`，0 失败。
+新增的 8 个用例在全量跑里被 SKIPPED（单跑 `tests/test_hip_backend.py` 时
+PASSED），与 5.25 记录的既有环境问题同一个（`HIP_AVAILABLE` 在 import 时
+求值）；单跑该文件仍只有那 2 个既有失败。

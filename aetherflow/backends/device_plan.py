@@ -253,6 +253,12 @@ class _PlanMixin:
                         group.fused = self._planned_mul_reduce(group)
                         if group.fused is None:
                             group.chain = self._planned_chain(group)
+                    elif group.nodes[0].op.name in ("reduce_sum", "reduce_mean"):
+                        # reduce_* + 标量 mul/div：缩并进归约内核的写回点，
+                        # 省掉中间结果的写回与再读入（见 ``_planned_reduce_scale``）。
+                        group.fused = self._planned_reduce_scale(group)
+                        if group.fused is None:
+                            group.chain = self._planned_chain(group)
                     else:
                         group.chain = self._planned_chain(group)
 
@@ -662,7 +668,8 @@ class _PlanMixin:
         groups = self._merge_conv_epilogue(graph, _group_elementwise(graph))
         groups = self._merge_transpose_matmul(graph, groups)
         groups = self._merge_pad_add(graph, groups)
-        return self._merge_mul_reduce(graph, groups)
+        groups = self._merge_mul_reduce(graph, groups)
+        return self._merge_reduce_scale(graph, groups)
 
     def _merge_pad_add(self, graph, groups):
         """把 ``pad`` 与紧随其后的同形 ``add`` 合成一组。
@@ -868,6 +875,48 @@ class _PlanMixin:
             i += 1
         return merged
 
+    def _merge_reduce_scale(self, graph, groups):
+        """把 ``reduce_sum/mean`` 与紧随其后的标量 ``mul`` / ``div`` 合成一组。
+
+        ``sum(x, -1) * s`` 先物化 ``(rows,)`` 的归约结果、再读回来乘一次；
+        合并后归约内核在块归约完成之后直接乘 / 除 ``s``（见 ``reduce_scale_last``），
+        中间结果不再落全局内存。归约 VJP、``mean * 常数`` 之类的形态都命中。
+
+        静态前提与其它 ``_merge_*`` 一致：归约输出只被这个标量运算使用、不是
+        图输出、且两者都静态。能否真正融合由 ``_planned_reduce_scale`` 定型，
+        失败只退回逐节点执行。
+        """
+        users: Dict[int, List[Node]] = {}
+        for node in graph.nodes:
+            for value in node.inputs:
+                users.setdefault(value.id, []).append(node)
+        out_ids = {value.id for value in graph.outputs}
+        merged: List[tuple] = []
+        i = 0
+        while i < len(groups):
+            group = groups[i]
+            if (
+                i + 1 < len(groups)
+                and len(group) == 1
+                and group[0].op.name in ("reduce_sum", "reduce_mean")
+            ):
+                red = group[0]
+                nxt = groups[i + 1]
+                if (
+                    len(nxt) == 1
+                    and nxt[0].op.name in ("mul", "div")
+                    and red.output.id not in out_ids
+                    and users.get(red.output.id) == [nxt[0]]
+                    and red.output.type.is_static
+                    and nxt[0].output.type.is_static
+                ):
+                    merged.append(group + nxt)
+                    i += 2
+                    continue
+            merged.append(group)
+            i += 1
+        return merged
+
     def _planned_mul_reduce(self, group):
         """``mul`` + ``reduce_sum`` 合成一次内核：``reduce_sum(x * y, axis)``。
 
@@ -1032,6 +1081,108 @@ class _PlanMixin:
                 )
             out = self.cp.empty(out_size, dtype=cp_dtype)
             kernel(grid, block, (x, y, out, *launch, *extra))
+            return out.reshape(target)
+
+        return call
+
+    def _planned_reduce_scale(self, group):
+        """``reduce_*`` + 标量 ``mul`` / ``div`` 合成一次内核。
+
+        只认末维归约（``axis`` 归一后等于最后一维）、``cols > 32``（窄末维走
+        打包多行的 ``reduce_sum_rows``，那条路径没有缩放位）、f32。缩放侧必须
+        是单元素静态张量，且 ``div`` 只接受"归约结果除以标量"——反过来
+        ``s / reduce`` 的舍入顺序不同，不能改写。
+
+        运行期只核对数组的形状、dtype 与连续性；任一不符返回 ``None``，调用方
+        回落逐节点执行。
+        """
+        nodes = group.nodes
+        if len(nodes) != 2:
+            return None
+        red, nxt = nodes
+        if red.op.name not in ("reduce_sum", "reduce_mean"):
+            return None
+        if nxt.op.name not in ("mul", "div"):
+            return None
+        x_type = red.inputs[0].type
+        red_type = red.output.type
+        out_type = nxt.output.type
+        if not (x_type.is_static and red_type.is_static and out_type.is_static):
+            return None
+        if x_type.dtype is not DType.F32 or out_type.dtype is not DType.F32:
+            return None
+        shape = tuple(int(d) for d in x_type.shape)
+        rank = len(shape)
+        if rank == 0 or any(d <= 0 for d in shape):
+            return None
+        axis = red.attrs.get("axis", -1)
+        axes = (axis,) if isinstance(axis, int) else tuple(axis)
+        if len(axes) != 1:
+            return None
+        axis = int(axes[0]) % rank
+        if axis != rank - 1:
+            return None
+        keepdims = bool(red.attrs.get("keepdims", False))
+        target = shape[:-1] + ((1,) if keepdims else ())
+        if tuple(int(d) for d in red_type.shape) != target:
+            return None
+        if tuple(int(d) for d in out_type.shape) != target:
+            return None
+        # 缩放侧：恰好一个非归约结果的操作数，且必须是单元素静态 f32 张量。
+        others = [(i, value) for i, value in enumerate(nxt.inputs)
+                  if value.id != red.output.id]
+        if len(others) != 1:
+            return None
+        if nxt.op.name == "div" and nxt.inputs[0].id != red.output.id:
+            return None
+        scale_idx, scale = others[0]
+        s_type = scale.type
+        if not s_type.is_static or s_type.dtype is not DType.F32:
+            return None
+        s_shape = tuple(int(d) for d in s_type.shape)
+        if any(d != 1 for d in s_shape):
+            return None
+        rows = _prod(shape[:-1])
+        cols = shape[-1]
+        if rows <= 0 or cols <= 32:
+            return None
+        kind = "mean" if red.op.name == "reduce_mean" else "sum"
+        op = "div" if nxt.op.name == "div" else "mul"
+        kernel_name = f"reduce_{kind}_{op}_last"
+        source_name = f"reduce_{kind}_{op}_source"
+        cp_dtype = self.cp.float32
+        render_dtype = np.dtype(cp_dtype)
+        grid = (rows,)
+        block = (self._reduce_block(red.op.name, cols),)
+        holder: List[Any] = [None]
+
+        def call(args):
+            red_args = args[0]
+            scale_args = args[1]
+            if len(red_args) < 1 or len(scale_args) <= scale_idx:
+                return None
+            x = red_args[0]
+            s = scale_args[scale_idx]
+            if x is None or s is None:
+                return None
+            if x.dtype != cp_dtype or s.dtype != cp_dtype:
+                return None
+            if tuple(x.shape) != shape or tuple(s.shape) != s_shape:
+                return None
+            if not x.flags.c_contiguous or not s.flags.c_contiguous:
+                return None
+            kernel = holder[0]
+            if kernel is None:
+                kernel = holder[0] = self._kernel(
+                    (kernel_name, "f32"),
+                    lambda: self.codegen.render(
+                        getattr(self.codegen, source_name)(),
+                        render_dtype,
+                    ),
+                    kernel_name,
+                )
+            out = self.cp.empty(rows, dtype=cp_dtype)
+            kernel(grid, block, (x, out, np.int64(rows), np.int64(cols), s))
             return out.reshape(target)
 
         return call
@@ -1254,6 +1405,15 @@ class _PlanMixin:
             ):
                 # mul + reduce_sum：计划期把乘法内联进归约内核。融合不成立
                 # （形状 / 广播 / dtype 不符）时逐节点执行仍是正确回退。
+                fused = plan.fused if plan is not None else None
+                if fused is not None:
+                    out = fused(args)
+                    if out is not None:
+                        return out
+                return super().invoke_group(group, args, attrs, plan=plan)
+            if group[0].op.name in ("reduce_sum", "reduce_mean"):
+                # reduce_* + 标量 mul/div：缩并进归约内核的写回点。融合不成立
+                # （非末维 / 窄末维 / dtype 不符）时逐节点执行仍是正确回退。
                 fused = plan.fused if plan is not None else None
                 if fused is not None:
                     out = fused(args)

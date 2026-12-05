@@ -399,8 +399,11 @@ auto 的实际比值看 `benchmarks.conv_compare`）。
 
 ## 6. 与主流框架的边界
 
-这不是通用训练框架，能力面按"语义 IR + 多后端 + 一致性"这个定位裁剪。相对
-PyTorch / JAX / ONNX Runtime / TVM / vLLM 的主要差距：
+这不是通用训练框架，能力面按"语义 IR + 多后端 + 一致性"这个定位裁剪。追赶
+目标限定在**编译与图优化、动态形状、内核性能**三块；**明确不做推理服务**
+（vLLM 级的分页注意力内核、多副本调度、投机解码扩展）：现有的 OpenAI 兼容
+子集与设备态解码保持现状，不再扩展。相对 PyTorch / JAX / ONNX Runtime /
+TVM 的主要差距：
 
 - **集合通信**：NCCL / RCCL 的 ctypes 绑定已接进数据并行路径（5.331）：单进程多卡
   自动 `ncclCommInitAll`，每进程一卡由 `NcclDeviceCollective.from_env()` 在 rank 0
@@ -483,7 +486,7 @@ PyTorch / JAX / ONNX Runtime / TVM / vLLM 的主要差距：
   其它进程影响（5.281）；束搜索的状态重排已并进 decode 图（5.282 / 5.283，
   A800 同机同口径下 `num_beams=1/2/4` 各快 5.5% / 4.2% / 4.5%；5.282 的 HIP
   `num_beams=4` 打平），投机解码仍走宿主；
-- **服务化**：分页 KV cache 与分页生成闭环（`PagedGenerator`）**未接进 `LMRunner`**
+- **服务化（不追赶，仅保持现状）**：分页 KV cache 与分页生成闭环（`PagedGenerator`）**未接进 `LMRunner`**
   ——主干是 Mamba，没有随上下文增长的 KV；投机解码已接进 `LMRunner`
   （`generate_speculative`，5.303，只做贪心验收与 batch=1）。分页缓存已有换出 /
   换入与 LRU 调度（`PagedCacheManager` 在容量不足时换出最久未使用且未 pin 的序列、

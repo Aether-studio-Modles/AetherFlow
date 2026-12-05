@@ -70,6 +70,7 @@ from ...lower.kernels import (
     reduce_any_last,
     reduce_max_last,
     reduce_mean_last,
+    reduce_scale_last,
     reduce_sum_last,
     reduce_sum_rows,
     mul_reduce_sum_last,
@@ -2219,6 +2220,26 @@ def reduce_max_source() -> Kernel:
 def reduce_mean_source() -> Kernel:
     """末维均值的 L2 描述（生产路径）。"""
     return reduce_mean_last()
+
+
+def reduce_sum_mul_source() -> Kernel:
+    """末维求和后再乘一个标量：融合 ``reduce_sum -> mul``（计划层，见 5.28）。"""
+    return reduce_scale_last()
+
+
+def reduce_sum_div_source() -> Kernel:
+    """末维求和后再除以一个标量：融合 ``reduce_sum -> div``。"""
+    return reduce_scale_last(divide=True)
+
+
+def reduce_mean_mul_source() -> Kernel:
+    """末维均值后再乘一个标量：融合 ``reduce_mean -> mul``。"""
+    return reduce_scale_last(mean=True)
+
+
+def reduce_mean_div_source() -> Kernel:
+    """末维均值后再除以一个标量：融合 ``reduce_mean -> div``。"""
+    return reduce_scale_last(mean=True, divide=True)
 
 
 def reduce_any_source() -> Kernel:

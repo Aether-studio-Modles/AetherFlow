@@ -1418,6 +1418,162 @@ class TestHipMulReduceFusion(unittest.TestCase):
 
 
 @unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
+class TestHipReduceScaleFusion(unittest.TestCase):
+    """``reduce_sum/mean(x, -1) * s`` / ``/ s`` 只落一次内核（5.28）。
+
+    归约结果只为紧随的标量乘 / 除服务时，先物化 ``(rows,)`` 再读回来缩放等于
+    多搬一遍数据；融合后缩放排在块归约（以及 ``mean`` 的除列数）之后做，
+    与"先物化再乘 / 除"的浮点顺序完全一致，因此必须**逐位**相同。
+    """
+
+    @staticmethod
+    def _build(shape, op, reduce_name="sum", keepdims=False, axis=-1,
+               dtype=f32, np_dtype=np.float32, scale_as="input"):
+        g = Graph("reduce_scale")
+        x = g.input("x", dtype[shape])
+        if scale_as == "input":
+            s = g.input("s", dtype[()])
+        else:
+            s = g.constant(1.7, dtype=dtype)
+        if reduce_name == "sum":
+            red = g.reduce_sum(x, axis=axis, keepdims=keepdims)
+        else:
+            red = g.reduce_mean(x, axis=axis, keepdims=keepdims)
+        out = g.mul(red, s) if op == "mul" else g.div(red, s)
+        g.output(out, "out")
+        rng = np.random.default_rng(7)
+        feed = {"x": rng.random(shape, dtype=np.float32).astype(np_dtype)}
+        if scale_as == "input":
+            feed["s"] = np.array(1.7, dtype=np_dtype)
+        return g, feed
+
+    @staticmethod
+    def _fusible():
+        # (形状, 运算, 归约名, keepdims)：sum/mean × mul/div 四种组合。
+        return [
+            ((2, 3, 64), "mul", "sum", False),
+            ((2, 3, 64), "div", "sum", False),
+            ((2, 3, 64), "mul", "mean", False),
+            ((2, 3, 64), "div", "mean", False),
+            ((2, 3, 64), "mul", "sum", True),
+            ((2, 4, 96), "div", "mean", True),
+        ]
+
+    def test_matches_unfused_bitwise(self):
+        for shape, op, reduce_name, keepdims in self._fusible():
+            with self.subTest(shape=shape, op=op, reduce=reduce_name, keepdims=keepdims):
+                g, feed = self._build(shape, op, reduce_name, keepdims)
+                fused = HipBackend()
+                plain = HipBackend()
+                plain._merge_reduce_scale = lambda graph, groups: groups
+
+                plan = fused._plan(g)
+                self.assertEqual([len(p.nodes) for p in plan], [2])
+                got = fused.execute(g, feed)["out"]
+                # 融合闭包在第一次执行时才绑定（``_prepare_plan``）。
+                self.assertTrue(all(p.fused is not None for p in plan))
+                np.testing.assert_array_equal(got, plain.execute(g, feed)["out"])
+                np.testing.assert_allclose(
+                    got,
+                    ReferenceBackend().execute(g, feed)["out"],
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_constant_scale(self):
+        """缩放侧是常量时同样融合，且与主机参考一致。"""
+        g, feed = self._build((2, 3, 64), "mul", "sum", scale_as="constant")
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        merged = [p for p in plan if len(p.nodes) > 1]
+        self.assertEqual(len(merged), 1)
+        self.assertIsNotNone(merged[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_keeps_shape(self):
+        """``keepdims`` 只影响输出形状，融合后仍要还原。"""
+        g, feed = self._build((2, 4, 8, 96), "mul", "mean", keepdims=True)
+        got = HipBackend().execute(g, feed)["out"]
+        self.assertEqual(got.shape, (2, 4, 8, 1))
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_narrow_last_dim_falls_back(self):
+        """``cols <= 32`` 走打包多行的内核，没有缩放位：不融合但算对。"""
+        g, feed = self._build((2, 3, 16), "mul", "sum")
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_non_last_axis_falls_back(self):
+        """非末维归约走另一条路径，暂不融合但结果正确。"""
+        g, feed = self._build((2, 4, 6), "mul", "sum", axis=1)
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_float16_is_not_fused(self):
+        """f16 暂不融合（逐位对拍口径未定），回退后结果仍要对。"""
+        g, feed = self._build(
+            (2, 3, 64), "mul", "sum", dtype=f16, np_dtype=np.float16
+        )
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertIsNone(plan[0].fused)
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=2e-2, atol=2e-2
+        )
+
+    def test_scalar_over_reduce_is_not_fused(self):
+        """``s / reduce`` 不能改写成 ``reduce / s``：不融合但算对。"""
+        g = Graph("scale_div_reduce")
+        x = g.input("x", f32[2, 3, 64])
+        s = g.input("s", f32[()])
+        red = g.reduce_sum(x, axis=-1)
+        g.output(g.div(s, red), "out")
+        feed = {
+            "x": np.random.default_rng(3).random((2, 3, 64), dtype=np.float32),
+            "s": np.array(2.0, dtype=np.float32),
+        }
+        backend = HipBackend()
+        plan = backend._plan(g)
+        got = backend.execute(g, feed)["out"]
+        self.assertTrue(all(p.fused is None for p in plan))
+        np.testing.assert_allclose(
+            got, ReferenceBackend().execute(g, feed)["out"], rtol=1e-5, atol=1e-6
+        )
+
+    def test_shared_reduce_output_is_not_fused(self):
+        """归约结果同时被别处使用时不能融合（会改掉它的物化点）。"""
+        g = Graph("reduce_scale_shared")
+        x = g.input("x", f32[2, 3, 64])
+        s = g.input("s", f32[()])
+        red = g.reduce_sum(x, axis=-1)
+        g.output(g.mul(red, s), "a")
+        g.output(g.reduce_sum(red, axis=-1), "b")
+        backend = HipBackend()
+        plan = backend._plan(g)
+        backend.execute(g, {
+            "x": np.random.default_rng(4).random((2, 3, 64), dtype=np.float32),
+            "s": np.array(1.5, dtype=np.float32),
+        })
+        self.assertTrue(all(p.fused is None for p in plan))
+
+
+@unittest.skipUnless(HIP_AVAILABLE, "需要 HIP 运行时（ROCm）")
 class TestHipMulReduceTransposeFusion(unittest.TestCase):
     """``reduce_sum(mul(cv, transpose(h)), -1)`` 吸收前置转置（SSM 的 ``hs``）。
 

@@ -43,6 +43,7 @@ def _reduce_last(
     init: str = "0.f",
     combine: str = "add",
     pred: str | None = None,
+    post_scale: str | None = None,
 ) -> Kernel:
     """末维归约内核的骨架：一个 block 负责一行，块内归约。
 
@@ -57,6 +58,11 @@ def _reduce_last(
     判定必须在块内归约**之后**做——逐元素阶段只有"和为 0"能确定全假，
     而"和等于列数"要等全部元素加完才成立。写回仍交给 ``af_st_q`` 归一成
     0/1，因此 ``result`` 这里给 float。
+
+    ``post_scale`` 是归约后的标量 epilogue（``mul`` / ``div``）：写回前乘上
+    或除以 ``scale`` 参数。顺序必须排在块归约（以及 ``mean`` 的除列数）
+    **之后**，这样与"先物化归约结果、再乘/除"的浮点顺序完全一致，结果逐位
+    相同；反过来把缩放挪到累加前会改变舍入。
     """
     load = Load("xr", Var("i"))
     if combine == "add":
@@ -79,14 +85,26 @@ def _reduce_last(
         )
     elif pred is not None:
         raise ValueError(f"未知的 bool 归约判定 {pred!r}；已支持: any / all")
+    if post_scale == "mul":
+        result = Bin("*", result, Load("scale", Num("0")))
+    elif post_scale == "div":
+        result = Bin("/", result, Load("scale", Num("0")))
+    elif post_scale is not None:
+        raise ValueError(f"未知的归约后缩放 {post_scale!r}；已支持: mul / div")
+    params = (
+        Tensor("x"),
+        Tensor("out", read_only=False),
+        Scalar("long long", "rows"),
+        Scalar("long long", "cols"),
+    )
+    if post_scale is not None:
+        # 缩放值走**设备指针**（kernel 内取 ``scale[0]``）：常量在计划期已经
+        # 上传到设备，若这里用主机 float 参数就得先 D2H 取值，既是一次同步，
+        # 也会让整张图无法被 CUDA Graph 捕获（与 ``ew_binary`` 的约定一致）。
+        params += (Tensor("scale"),)
     return Kernel(
         name=name,
-        params=(
-            Tensor("x"),
-            Tensor("out", read_only=False),
-            Scalar("long long", "rows"),
-            Scalar("long long", "cols"),
-        ),
+        params=params,
         body=(
             Let("long long", "row", Axis("bid")),
             If(Bin(">=", Var("row"), Var("rows")), (Return(),)),
@@ -509,6 +527,22 @@ def reduce_mean_last() -> Kernel:
     除法在 float 里做（f16 也先读成 float），只有写回时降回存储类型。
     """
     return _reduce_last("reduce_mean_last", "block_reduce_sum", mean=True)
+
+
+def reduce_scale_last(*, mean: bool = False, divide: bool = False) -> Kernel:
+    """``reduce_sum/mean(x, -1) * s``（或 ``/ s``）：归约与标量缩合成一次内核。
+
+    省掉中间 ``(rows,)`` 结果的写回与再读入。缩放参数由调用方按运行期标量
+    传入（``div`` 直接除，不先取倒数——否则与"先物化再除"的舍入不同）。
+    """
+    kind = "mean" if mean else "sum"
+    op = "div" if divide else "mul"
+    return _reduce_last(
+        f"reduce_{kind}_{op}_last",
+        "block_reduce_sum",
+        mean=mean,
+        post_scale=op,
+    )
 
 
 def reduce_any_last() -> Kernel:
