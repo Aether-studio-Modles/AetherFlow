@@ -1124,7 +1124,17 @@ class Trainer:
 
         shared = {**dev_params, **dev_data}
         fwd = backend.capture(self.graph, shared, shared_buffers=shared)
-        bwd_inputs = {**shared, **dev_seeds}
+        # 反向图是剪枝后的：只出现在前向、不参与任何梯度的输入会被 DCE
+        # 从反向图里删掉。典型例子是 ``gather_backward`` 的 src——它的 VJP
+        # 只依赖 idx。共享缓冲只能给反向图真正声明的输入，多给一个名字
+        # 捕获器就会整张图拒绝（KeyError: shared_buffers 里这些名字不是
+        # 图输入）。缺的部分本来也不需要共享：它们没有梯度可写。
+        bwd_declared = {value.name for value in self._bwd.inputs}
+        bwd_inputs = {
+            name: buf
+            for name, buf in {**shared, **dev_seeds}.items()
+            if name in bwd_declared
+        }
         bwd = backend.capture(self._bwd, bwd_inputs, shared_buffers=bwd_inputs)
 
         self.optimizer.rebind({name: master[name] for name in self._trainable})
@@ -1261,6 +1271,13 @@ class Trainer:
             bwd_shared = dict(fwd_shared)
             for orig, local in segment.outputs:
                 bwd_shared["d" + local] = dev_cots[orig]
+            # 段反向图同样经过 DCE：前向独有、又不在任何梯度路径上的输入
+            # 不会被声明。共享缓冲只给真正声明的名字，否则捕获器整张拒绝
+            # （与 ``_prepare_device`` 同一个原因）。
+            bwd_declared = {value.name for value in segment.backward.inputs}
+            bwd_shared = {
+                name: buf for name, buf in bwd_shared.items() if name in bwd_declared
+            }
             seg_bwd.append(
                 backend.capture(
                     segment.backward, bwd_shared, shared_buffers=bwd_shared, stream=stream

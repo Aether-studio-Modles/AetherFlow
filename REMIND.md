@@ -4677,4 +4677,34 @@ AetherFlow 图上；它卡在三处。
   设备分段 `pred` 与手工期望最大差 `6e-8`。ruff 通过。
 
 
+## 5.76 设备态捕获：shared_buffers 只给反向图真正声明的输入
+
+**现象**：`Trainer(device_state=True)`（HIP 默认）在"某个前向输入不进入反向
+图"时崩溃：`KeyError: shared_buffers 里这些名字不是图输入: ['src']`。
+`device_state=False` 完全正常。
+
+**根因**：反向图在构图后会跑 `backward_pipeline`，DCE 会删掉与任何梯度路径
+无关的节点与输入。`gather_backward` 的 VJP 是 `gather(dout, idx)`，不依赖
+`src`；当它的输出又只是旁路状态（不喂损失）时，`src` 从 `self._bwd.inputs`
+里消失。但 `_prepare_device` 仍把**全部前向输入**塞进
+`backend.capture(..., shared_buffers=...)`；HIP / CUDA 的捕获器要求每个共享
+名字都是图输入，多一个就整张图拒绝（`sample_inputs` 里的多余键则被忽略）。
+
+**修法**（`train/loop.py`）：
+- `_prepare_device`：`bwd_declared = {v.name for v in self._bwd.inputs}`，
+  `bwd_inputs`/`shared_buffers` 只保留交集中的名字。缺的输入本来也没有梯度
+  可写，不需要共享。
+- `_prepare_segments` 同样过滤 `bwd_shared`（段反向图也过 DCE，是同类隐患）。
+
+**测试**：`_FakeDeviceBackend.capture` 补上与真实后端一致的 shared 名校验
+（否则无 GPU 机器测不到这类集成 bug）；新增
+`TestDeviceStatePrunedInputs`：`src` 只喂旁路输出 `mem`，`device_state`
+True/False 各跑两步，损失与参数逐位一致，且 `src` 不在反向捕获计划的缓冲里。
+
+**验证**：`tests.test_train_loop` + `test_ops_extra` + `test_snn` 共
+`355 tests / OK`；ruff 通过；HIP 实机同一构图
+`device loss=1.547197 / host loss=1.547197`、参数 `max|Δ|=0`；用户保留的
+`af_scatter_hip.py` 前向 `max|af-torch|=5.96e-8`、反向 `|Δsrc|=0.1000` 不变。
+
+
 

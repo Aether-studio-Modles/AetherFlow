@@ -463,6 +463,13 @@ class _FakeDeviceBackend(ReferenceBackend):
 
     def capture(self, graph, sample_inputs, reuse_memory=True, shared_buffers=None, stream=None):
         shared = dict(shared_buffers or {})
+        # 与 HIP / CUDA 后端同一条校验：多给一个不存在于图输入的名字，真实
+        # 后端会整张图拒绝。替身也必须挑出来，否则"把全部前向输入都塞进
+        # 反向捕获"这类集成 bug 在无 GPU 的机器上永远测不到。
+        declared = {value.name for value in graph.inputs}
+        unknown = sorted(set(shared) - declared)
+        if unknown:
+            raise KeyError(f"shared_buffers 里这些名字不是图输入: {unknown}")
         buffers = {}
         for value in graph.inputs:
             name = value.name
@@ -501,6 +508,27 @@ def _deep_graph(batch=4):
     h = g.relu(g.add(g.matmul(x, w1), b1))
     h = g.relu(g.add(g.matmul(h, w2), b2))
     g.output(mse(g, g.add(g.matmul(h, w3), b3), t), "loss")
+    return g
+
+
+def _pruned_graph(batch=4):
+    """``src`` 只出现在前向，且它的消费节点不参与损失。
+
+    ``gather_backward`` 的 VJP 不依赖 ``src``；当它的输出又只是"写记忆"
+    这样的旁路输出、不进入损失时，反向图会把整条链连同 ``src`` 一起剪掉。
+    """
+    g = Graph("pruned")
+    x = g.input("x", f32[batch, 3])
+    t = g.input("t", f32[batch, 2])
+    w = g.input("w", f32[3, 2])
+    src = g.input("src", f32[batch, 2])
+    idx = g.input("idx", i32[batch, 2])
+    g.output(mse(g, g.matmul(x, w), t), "loss")
+    # 旁路输出：不喂损失，只作为状态被取回。
+    g.output(
+        g.add_node("gather_backward", [src, idx], {"x_shape": [batch, 2], "dim": 0}),
+        "mem",
+    )
     return g
 
 
@@ -550,6 +578,50 @@ class TestDeviceStateSegments(unittest.TestCase):
         self.assertAlmostEqual(
             losses[-1], float(trainer.backend.to_host(boundary)), places=6
         )
+
+
+class TestDeviceStatePrunedInputs(unittest.TestCase):
+    """前向独有输入不能进反向捕获的 ``shared_buffers``。
+
+    ``gather_backward`` 的 VJP 只依赖 ``idx``（对 ``dy``/``src`` 是
+    ``gather(dout, idx)`` 之外没有别的路径），所以当 ``src`` 不是求导目标时，
+    反向图经 DCE 后不再声明它。设备态却曾把全部前向输入都塞给反向捕获，
+    真实后端因此抛出 ``KeyError: shared_buffers 里这些名字不是图输入``。
+    """
+
+    def _run(self, device_state):
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(4, 3)).astype(np.float32)
+        t = rng.normal(size=(4, 2)).astype(np.float32)
+        src = rng.normal(size=(4, 2)).astype(np.float32)
+        idx = rng.integers(0, 4, size=(4, 2)).astype(np.int32)
+        g = _pruned_graph()
+        store = ParameterStore.from_graph(g, exclude=("x", "t", "src", "idx"), seed=5)
+        backend = _FakeDeviceBackend() if device_state else None
+        cls = _FakeDeviceTrainer if device_state else Trainer
+        trainer = cls(
+            g,
+            store,
+            SGD(store.arrays(), lr=0.05),
+            backend=backend,
+            device_state=device_state,
+        )
+        batch = {"x": x, "t": t, "src": src, "idx": idx}
+        losses = [trainer.step(batch) for _ in range(2)]
+        trainer.sync_to_host()
+        return trainer, losses, {name: store[name].copy() for name in store.names}
+
+    def test_device_state_matches_host_when_an_input_has_no_gradient(self):
+        trainer, device_losses, device_params = self._run(True)
+        _, host_losses, host_params = self._run(False)
+
+        np.testing.assert_allclose(device_losses, host_losses, rtol=1e-6, atol=1e-7)
+        for name, expected in host_params.items():
+            np.testing.assert_allclose(
+                device_params[name], expected, rtol=1e-6, atol=1e-7
+            )
+        # ``src`` 不在反向图里，捕获计划自然也不该为它建缓冲。
+        self.assertNotIn("src", trainer._bwd_plan.buffers)
 
 
 class TestTrainingStateAndSnapshot(unittest.TestCase):
