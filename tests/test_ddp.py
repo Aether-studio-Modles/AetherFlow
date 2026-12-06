@@ -217,6 +217,140 @@ class TestHostRelay(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 HostCollective.from_env(rank=0, world_size=1)
 
+    def test_all_to_all_two_rank(self):
+        relay = _relay(2)
+        clients = []
+        try:
+            clients = [self._connect(relay, rank, 2) for rank in range(2)]
+            got = [None, None]
+
+            def run(rank):
+                base = rank * 10
+                block = np.arange(base, base + 4, dtype=np.float32).reshape(2, 2)
+                got[rank] = clients[rank].all_to_all(block)
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+            # rank0 输入 [[0,1],[2,3]]，rank1 输入 [[10,11],[12,13]]；
+            # 每段 1 行：rank0 收两源的第 0 段，rank1 收两源的第 1 段。
+            np.testing.assert_array_equal(
+                got[0],
+                np.asarray([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32),
+            )
+            np.testing.assert_array_equal(
+                got[1],
+                np.asarray([[2.0, 3.0], [12.0, 13.0]], dtype=np.float32),
+            )
+            for rank in range(2):
+                self.assertEqual(got[rank].dtype, np.float32)
+                self.assertEqual(got[rank].shape, (2, 2))
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+    def test_all_to_all_rejects_bad_input(self):
+        relay = _relay(2)
+        client = self._connect(relay, 0, 2)
+        try:
+            with self.assertRaises(TypeError):
+                client.all_to_all(np.ones((2,), dtype=np.int32))
+            with self.assertRaises(ValueError):
+                client.all_to_all(np.asarray(1.0, dtype=np.float32))
+            with self.assertRaises(ValueError):
+                client.all_to_all(np.ones((3, 2), dtype=np.float32))
+        finally:
+            client.close()
+            relay.close()
+
+    def test_send_recv_round_trip_with_tags(self):
+        relay = _relay(2)
+        clients = []
+        try:
+            clients = [self._connect(relay, rank, 2) for rank in range(2)]
+            got = [None, None]
+
+            def run0():
+                clients[0].send(
+                    np.asarray([0.0, 1.0, 2.0], dtype=np.float32), dst=1, tag=5
+                )
+                got[0] = clients[0].recv(src=1, shape=(2,), tag=7)
+
+            def run1():
+                clients[1].send(
+                    np.asarray([9.0, 8.0], dtype=np.float32), dst=0, tag=7
+                )
+                got[1] = clients[1].recv(src=0, shape=(3,), tag=5)
+
+            _parallel([run0, run1])
+            # tag=5 的那条(3 元素)被对端 tag=5 收走，回程 tag=7 是 2 元素。
+            np.testing.assert_array_equal(
+                got[0], np.asarray([9.0, 8.0], dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                got[1], np.asarray([0.0, 1.0, 2.0], dtype=np.float32)
+            )
+            for rank in range(2):
+                self.assertEqual(got[rank].shape, (2,) if rank == 0 else (3,))
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+    def test_recv_shape_mismatch_is_reported(self):
+        relay = _relay(2)
+        clients = []
+        errors = []
+        try:
+            clients = [self._connect(relay, rank, 2) for rank in range(2)]
+
+            def sender():
+                try:
+                    clients[0].send(
+                        np.ones((3,), dtype=np.float32), dst=1, tag=1
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def receiver():
+                try:
+                    clients[1].recv(src=0, shape=(2,), tag=1)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            _parallel([sender, receiver])
+            self.assertTrue(errors, "shape 与 count 不符必须让接收端失败")
+            self.assertIsNotNone(relay.error)
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+    def test_send_recv_reject_bad_arguments(self):
+        relay = _relay(2)
+        client = self._connect(relay, 0, 2)
+        try:
+            with self.assertRaises(ValueError):
+                client.send(np.ones((2,), dtype=np.float32), dst=0)
+            with self.assertRaises(ValueError):
+                client.send(np.ones((2,), dtype=np.float32), dst=2)
+            with self.assertRaises(TypeError):
+                client.send(np.ones((2,), dtype=np.int32), dst=1)
+            with self.assertRaises(ValueError):
+                client.send(
+                    np.ones((2,), dtype=np.float32), dst=1, tag=-1
+                )
+            with self.assertRaises(ValueError):
+                client.recv(src=0, shape=(2,))
+            with self.assertRaises(TypeError):
+                client.recv(src=1, shape=[2])
+            with self.assertRaises(ValueError):
+                client.recv(src=1, shape=(2, -1))
+            with self.assertRaises(TypeError):
+                client.recv(src=1, shape=(2,), dtype=np.int32)
+        finally:
+            client.close()
+            relay.close()
+
 
 class TestDataInputShapes(unittest.TestCase):
     def test_excludes_params_and_rng_inputs(self):

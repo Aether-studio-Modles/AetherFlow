@@ -15,14 +15,31 @@
 实现一遍，让 :class:`DistributedDataParallel` 的数值判据（与单进程全 batch
 逐步对拍）在没有显卡的机器上也能成立。
 
-**协议。** 客户端先发 1 字节 rank 握手。之后每次集合调用发一帧
-``struct("!QQ8s")`` = (seq, count, dtype 字符串左对齐 8 字节) + ``count`` 个
-元素的裸字节。服务端按 ``seq`` 归组，收齐 ``world_size`` 份后校验 count 与
-dtype 一致，按 rank 顺序求和，把同样的帧回发给每个等待的客户端。
+**协议。** 客户端先发 1 字节 rank 握手。之后每次调用发一帧
+``struct("!BQQ8sB")`` = (kind, seq, count, dtype 字符串左对齐 8 字节, peer) +
+``count`` 个元素的裸字节。``kind`` 区分四条通道：
+
+- ``b"R"`` 归约（``all_reduce``）：收齐 ``world_size`` 份后按 rank 求和，
+  同一份结果回给每个等待者。
+- ``b"A"`` 全交换（``all_to_all``）：收齐后把源 rank ``j`` 的第 ``r`` 段
+  拼给 rank ``r``，每个 rank 拿到的结果不同。
+- ``b"S"`` 点对点发送（``send``）：按 ``(dst, src, tag)`` 放进收件箱，
+  立即回一个空确认帧（count=0），发送方不等接收方开始收。
+- ``b"G"`` 点对点接收（``recv``）：在收件箱里等 ``(rank, src, tag)`` 的
+  消息，校验 count/dtype 后原样取走。
+
+``seq`` 对 R/A 是各 rank 递增的轮次，对 S/G 是 ``tag``。``peer`` 对 S 是
+目的地、对 G 是来源，R/A 填 ``0xFF`` 作为"无对端"哨兵。
 
 **形状不进协议。** 只传元素个数与 dtype：每个 rank 本来就知道自己的形状，
 服务端也不需要 reshape。这让归约退化成"一段字节相加"，校验面反而是明确的
-——count 与 dtype 不一致就当场报错，不做隐式类型提升。
+——count 与 dtype 不一致就当场报错，不做隐式类型提升。``all_to_all`` 也
+只按元素均分，要求第 0 维能被 ``world_size`` 整除；变长分发（专家路由里
+每个专家收到的 token 数不一）需要上层先 pad 到等长。
+
+**tag 配对。** ``send`` 与 ``recv`` 必须成对：同一 ``(src, dst, tag)`` 上
+先到的消息进收件箱，后到的 ``recv`` 取走；``tag`` 不占用集合通信的
+``seq``，所以点对点与集合调用可以交错，只要收发双方对 tag 的约定一致。
 
 **为什么不复用 ``UniqueIdServer``。** 那个是"发一次 128 字节"的一问一答；
 这里需要长期连接与多轮 barrier。硬塞进去只会让它变成一个协议很别扭的通用
@@ -36,7 +53,8 @@ import socket
 import struct
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -44,10 +62,19 @@ from .distributed import env_rank, env_world_size, spawn
 
 __all__ = ["HostRelay", "HostCollective", "launch"]
 
-#: 帧头：seq、元素个数、dtype 字符串（``np.dtype.str`` 最长 8 字节）。
-_HEADER = struct.Struct("!QQ8s")
+#: 帧头：通道类型、轮次/tag、元素个数、dtype 字符串（最长 8 字节）、对端。
+_HEADER = struct.Struct("!BQQ8sB")
 _ADDR_KEY = "AF_MASTER_ADDR"
 _PORT_KEY = "AF_RELAY_PORT"
+
+_KIND_REDUCE = b"R"
+_KIND_ALL_TO_ALL = b"A"
+_KIND_SEND = b"S"
+_KIND_RECV = b"G"
+#: R/A 没有对端，``peer`` 填这个哨兵；它同时让 255 不能当收发目的地。
+_NO_PEER = 0xFF
+#: 空确认帧用的占位 dtype（帧头要求合法浮点，但 count=0 时没有数据）。
+_ACK_DTYPE = np.dtype(np.float32).str
 
 
 def _recv_exact(conn: socket.socket, size: int) -> Optional[bytes]:
@@ -77,6 +104,45 @@ def _dtype_code(raw: bytes) -> str:
         raise TypeError(
             f"集合通信只接受浮点数组，收到 {dtype}（整数求平均会被静默截断）"
         )
+    return code
+
+
+def _pack_header(
+    kind: bytes, seq: int, count: int, dtype: str, peer: int
+) -> bytes:
+    """按帧头格式打包；dtype 字符串超过 8 字节当场报错。"""
+    code = dtype.encode("ascii")
+    if len(code) > 8:
+        raise ValueError(f"dtype 字符串 {dtype!r} 超过帧头的 8 字节")
+    raw_kind = kind[0] if isinstance(kind, bytes) else kind
+    return _HEADER.pack(raw_kind, seq, count, code.ljust(8, b"\x00"), peer)
+
+
+def _recv_frame(
+    conn: socket.socket,
+) -> Optional[Tuple[bytes, int, int, str, int, bytes]]:
+    """收一整帧（头 + 数据）；对端先关闭时返回 ``None``。"""
+    header = _recv_exact(conn, _HEADER.size)
+    if header is None:
+        return None
+    raw_kind, seq, count, raw, peer = _HEADER.unpack(header)
+    dtype = _dtype_code(raw)
+    payload = _recv_exact(conn, count * np.dtype(dtype).itemsize)
+    if payload is None:
+        raise RuntimeError(f"{bytes([raw_kind])!r} 帧 seq {seq} 在数据段前被截断")
+    return bytes([raw_kind]), seq, count, dtype, peer, payload
+
+
+def _float_code(value: np.ndarray) -> str:
+    """校验浮点并返回可放进 8 字节帧头的 dtype 字符串。"""
+    if not np.issubdtype(value.dtype, np.floating):
+        raise TypeError(
+            f"集合通信只接受浮点数组，收到 {value.dtype}"
+            "（整数求平均会被静默截断）"
+        )
+    code = value.dtype.str
+    if len(code) > 8:
+        raise ValueError(f"dtype 字符串 {code!r} 超过帧头的 8 字节")
     return code
 
 
@@ -112,8 +178,15 @@ class HostRelay:
         self._sock.listen(max(1, world_size))
         self.host, self.port = self._sock.getsockname()[:2]
         self._cond = threading.Condition()
-        self._pending: Dict[int, Dict[int, Tuple[int, str, bytes]]] = {}
-        self._results: Dict[int, Tuple[int, str, bytes]] = {}
+        self._pending: Dict[
+            Tuple[bytes, int], Dict[int, Tuple[int, str, bytes]]
+        ] = {}
+        self._results: Dict[
+            Tuple[bytes, int], Dict[int, Tuple[int, str, bytes]]
+        ] = {}
+        self._inboxes: Dict[
+            Tuple[int, int, int], Deque[Tuple[int, str, bytes]]
+        ] = {}
         self._conns: Dict[int, socket.socket] = {}
         self._error: Optional[BaseException] = None
         self._closed = False
@@ -157,8 +230,8 @@ class HostRelay:
     # -- 服务端 -------------------------------------------------------
 
     def _run(self) -> None:
+        conns: Dict[int, socket.socket] = {}
         try:
-            conns: Dict[int, socket.socket] = {}
             for _ in range(self.world_size):
                 conn, _ = self._sock.accept()
                 conn.settimeout(self.timeout)
@@ -193,6 +266,9 @@ class HostRelay:
             self._fail(exc)
         finally:
             _close_quietly(self._sock)
+            # accept 阶段提前退出时连接还没登记进 ``self._conns``，也要关掉。
+            for conn in list(conns.values()):
+                _shutdown(conn)
             for conn in list(self._conns.values()):
                 _shutdown(conn)
 
@@ -202,71 +278,158 @@ class HostRelay:
                 header = _recv_exact(conn, _HEADER.size)
                 if header is None:
                     return
-                seq, count, raw = _HEADER.unpack(header)
+                raw_kind, seq, count, raw, peer = _HEADER.unpack(header)
+                kind = bytes([raw_kind])
                 dtype = _dtype_code(raw)
-                body = _recv_exact(conn, count * np.dtype(dtype).itemsize)
-                if body is None:
-                    raise RuntimeError(
-                        f"rank {rank} 在 seq {seq} 上发完帧头就关闭了连接"
-                    )
-                result = self._submit(seq, rank, count, dtype, body)
-                conn.sendall(_encode(seq, result))
+                if kind == _KIND_RECV:
+                    body = b""
+                else:
+                    body = _recv_exact(conn, count * np.dtype(dtype).itemsize)
+                    if body is None:
+                        raise RuntimeError(
+                            f"rank {rank} 在 {kind!r} seq {seq} 上发完帧头就关闭了连接"
+                        )
+                if kind in (_KIND_REDUCE, _KIND_ALL_TO_ALL):
+                    result = self._submit(kind, seq, rank, count, dtype, body)
+                    conn.sendall(_encode(kind, seq, result, _NO_PEER))
+                elif kind == _KIND_SEND:
+                    self._submit_send(rank, peer, seq, count, dtype, body)
+                    ack = (0, _ACK_DTYPE, b"")
+                    conn.sendall(_encode(kind, seq, ack, _NO_PEER))
+                elif kind == _KIND_RECV:
+                    result = self._serve_recv(rank, peer, seq, count, dtype)
+                    conn.sendall(_encode(kind, seq, result, peer))
+                else:
+                    raise RuntimeError(f"未知的帧类型 {kind!r}")
         except (OSError, RuntimeError) as exc:
             if not self._closed:
                 self._fail(exc)
         except BaseException as exc:
             self._fail(exc)
+        finally:
+            _close_quietly(conn)
 
     def _submit(
-        self, seq: int, rank: int, count: int, dtype: str, body: bytes
+        self, kind: bytes, seq: int, rank: int, count: int, dtype: str, body: bytes
     ) -> Tuple[int, str, bytes]:
-        """把一份数据放进 ``seq`` 的槽位，等齐后求和；每个 rank 只等一次。"""
+        """把一份数据放进 ``(kind, seq)`` 的槽位，等齐后聚合；返回本 rank 的帧。"""
+        key = (kind, seq)
         deadline = time.monotonic() + self.timeout
         with self._cond:
-            batch = self._pending.setdefault(seq, {})
+            batch = self._pending.setdefault(key, {})
             if rank in batch:
-                raise RuntimeError(f"rank {rank} 在 seq {seq} 上发了两次")
+                raise RuntimeError(f"rank {rank} 在 {kind!r} seq {seq} 上发了两次")
             batch[rank] = (count, dtype, body)
-            while seq not in self._results:
+            while key not in self._results:
                 if self._error is not None:
                     raise RuntimeError(f"中继已失败：{self._error}") from self._error
                 if self._closed:
                     raise RuntimeError("中继已关闭")
-                if len(self._pending[seq]) == self.world_size:
-                    self._results[seq] = self._reduce(seq, self._pending.pop(seq))
+                if len(batch) == self.world_size:
+                    self._results[key] = self._aggregate(kind, seq, batch)
+                    self._pending.pop(key, None)
                     self._cond.notify_all()
                     break
                 left = deadline - time.monotonic()
                 if left <= 0 or not self._cond.wait(left):
                     raise RuntimeError(
-                        f"等待 seq {seq} 的其余 rank 超过 {self.timeout}s"
+                        f"等待 {kind!r} seq {seq} 的其余 rank 超过 {self.timeout}s"
                     )
-            return self._results[seq]
+            return self._results[key][rank]
 
-    def _reduce(
-        self, seq: int, batch: Dict[int, Tuple[int, str, bytes]]
-    ) -> Tuple[int, str, bytes]:
-        """校验整组一致后按 rank 顺序相加；形状由各客户端自己还原。"""
+    def _aggregate(
+        self, kind: bytes, seq: int, batch: Dict[int, Tuple[int, str, bytes]]
+    ) -> Dict[int, Tuple[int, str, bytes]]:
+        """校验整组一致后算出**每个 rank 各自**的结果帧。
+
+        归约时各 rank 相同；``all_to_all`` 时 rank ``r`` 拿到每个源的第 ``r``
+        段拼接，所以逐个 rank 单独打包。
+        """
         reference: Optional[Tuple[int, str]] = None
-        parts: List[np.ndarray] = []
+        arrays: List[np.ndarray] = []
         for rank in range(self.world_size):
             if rank not in batch:
                 raise RuntimeError(
-                    f"seq {seq} 收齐了 {len(batch)} 份却缺 rank {rank}"
+                    f"{kind!r} seq {seq} 收齐了 {len(batch)} 份却缺 rank {rank}"
                 )
             count, dtype, body = batch[rank]
             if reference is None:
                 reference = (count, dtype)
             elif (count, dtype) != reference:
                 raise RuntimeError(
-                    f"seq {seq} 上 rank {rank} 的帧是 count={count}/dtype={dtype}，"
-                    f"与 rank 0 的 count={reference[0]}/dtype={reference[1]} 不一致"
+                    f"{kind!r} seq {seq} 上 rank {rank} 的帧是 "
+                    f"count={count}/dtype={dtype}，与 rank 0 的 "
+                    f"count={reference[0]}/dtype={reference[1]} 不一致"
                 )
-            parts.append(np.frombuffer(body, dtype=np.dtype(dtype)))
-        total = np.array(parts[0], copy=True)
-        for part in parts[1:]:
-            total += part
-        return (reference[0], reference[1], total.tobytes())
+            arrays.append(np.frombuffer(body, dtype=np.dtype(dtype)))
+        count, dtype = reference
+        if kind == _KIND_REDUCE:
+            total = np.array(arrays[0], copy=True)
+            for part in arrays[1:]:
+                total += part
+            frame = (count, dtype, total.tobytes())
+            return {rank: frame for rank in range(self.world_size)}
+        if count % self.world_size != 0:
+            raise RuntimeError(
+                f"all_to_all seq {seq} 的元素数 {count} 不能被 "
+                f"world_size={self.world_size} 整除"
+            )
+        segment = count // self.world_size
+        out: Dict[int, Tuple[int, str, bytes]] = {}
+        for target in range(self.world_size):
+            chunks = [
+                arrays[source][target * segment : (target + 1) * segment]
+                for source in range(self.world_size)
+            ]
+            joined = np.concatenate(chunks) if chunks else np.zeros(
+                0, dtype=np.dtype(dtype)
+            )
+            out[target] = (count, dtype, joined.tobytes())
+        return out
+
+    def _submit_send(
+        self, src: int, dst: int, tag: int, count: int, dtype: str, body: bytes
+    ) -> None:
+        """把一份 P2P 消息按 ``(dst, src, tag)`` 放进收件箱，立即返回。"""
+        if not 0 <= dst < self.world_size:
+            raise RuntimeError(
+                f"rank {src} 想发给越界的 rank {dst}：world_size={self.world_size}"
+            )
+        with self._cond:
+            self._inboxes.setdefault((dst, src, tag), deque()).append(
+                (count, dtype, body)
+            )
+            self._cond.notify_all()
+
+    def _serve_recv(
+        self, rank: int, src: int, tag: int, count: int, dtype: str
+    ) -> Tuple[int, str, bytes]:
+        """在自己的收件箱里等 ``(rank, src, tag)``，校验后取走。"""
+        if not 0 <= src < self.world_size:
+            raise RuntimeError(
+                f"rank {rank} 想收越界 rank {src} 的消息：world_size={self.world_size}"
+            )
+        key = (rank, src, tag)
+        deadline = time.monotonic() + self.timeout
+        with self._cond:
+            inbox = self._inboxes.setdefault(key, deque())
+            while not inbox:
+                if self._error is not None:
+                    raise RuntimeError(f"中继已失败：{self._error}") from self._error
+                if self._closed:
+                    raise RuntimeError("中继已关闭")
+                left = deadline - time.monotonic()
+                if left <= 0 or not self._cond.wait(left):
+                    raise RuntimeError(
+                        f"rank {rank} 等 rank {src} 的 tag {tag} 超过 {self.timeout}s"
+                    )
+            got_count, got_dtype, body = inbox.popleft()
+        if (got_count, got_dtype) != (count, dtype):
+            raise RuntimeError(
+                f"rank {rank} 收到的 tag {tag} 帧是 count={got_count}/dtype={got_dtype}，"
+                f"与请求的 count={count}/dtype={dtype} 不一致"
+            )
+        return (got_count, got_dtype, body)
 
     def _fail(self, exc: BaseException) -> None:
         with self._cond:
@@ -370,41 +533,129 @@ class HostCollective:
                 "平均在调用方做（除 world_size），服务端不做第二条归约语义"
             )
         value = np.asarray(array)
-        if not np.issubdtype(value.dtype, np.floating):
-            raise TypeError(
-                f"集合通信只接受浮点数组，收到 {value.dtype}"
-                "（整数求平均会被静默截断）"
-            )
-        code = value.dtype.str
-        if len(code) > 8:
-            raise ValueError(f"dtype 字符串 {code!r} 超过帧头的 8 字节")
+        code = _float_code(value)
         body = np.ascontiguousarray(value).tobytes()
         with self._lock:
             seq = self._seq
             self._seq += 1
-            self._sock.sendall(
-                _HEADER.pack(seq, value.size, code.encode("ascii").ljust(8, b"\x00"))
-                + body
+            self._send_frame(_KIND_REDUCE, seq, value.size, code, _NO_PEER, body)
+            count, got_dtype, _peer, payload = self._recv_reply(
+                _KIND_REDUCE, seq
             )
-            header = _recv_exact(self._sock, _HEADER.size)
-            if header is None:
-                raise RuntimeError(f"中继在 seq {seq} 上关闭了连接")
-            got_seq, count, raw = _HEADER.unpack(header)
-            if got_seq != seq:
-                raise RuntimeError(f"期望 seq {seq} 的回包，收到 {got_seq}")
             if count != value.size:
                 raise RuntimeError(
                     f"seq {seq} 的回包元素数是 {count}，本 rank 发出的是 {value.size}"
                 )
-            if _dtype_code(raw) != code:
+            if got_dtype != code:
                 raise RuntimeError(
-                    f"seq {seq} 的回包 dtype 是 {_dtype_code(raw)}，"
+                    f"seq {seq} 的回包 dtype 是 {got_dtype}，"
                     f"本 rank 发出的是 {code}"
                 )
-            payload = _recv_exact(self._sock, count * value.dtype.itemsize)
-            if payload is None:
-                raise RuntimeError(f"seq {seq} 的回包在数据段前被截断")
         return np.frombuffer(payload, dtype=value.dtype).reshape(value.shape).copy()
+
+    def all_to_all(self, array: Any) -> np.ndarray:
+        """按第 0 维等分后全交换：rank ``r`` 的第 ``j`` 段发给 rank ``j``。
+
+        输入 ``(world_size * seg, ...)``，输出同形状：rank ``r`` 的第 ``j``
+        段来自源 rank ``j`` 的第 ``r`` 段。只在元素数能被 ``world_size``
+        整除时成立；变长分发要上层先 pad。
+        """
+        value = np.asarray(array)
+        code = _float_code(value)
+        if value.ndim < 1:
+            raise ValueError(
+                f"all_to_all 至少需要一维（按第 0 维等分），收到形状 {value.shape}"
+            )
+        if value.shape[0] % self.world_size != 0:
+            raise ValueError(
+                f"all_to_all 的第 0 维 {value.shape[0]} 不能被 "
+                f"world_size={self.world_size} 整除"
+            )
+        body = np.ascontiguousarray(value).tobytes()
+        with self._lock:
+            seq = self._seq
+            self._seq += 1
+            self._send_frame(_KIND_ALL_TO_ALL, seq, value.size, code, _NO_PEER, body)
+            count, got_dtype, _peer, payload = self._recv_reply(
+                _KIND_ALL_TO_ALL, seq
+            )
+            if count != value.size:
+                raise RuntimeError(
+                    f"all_to_all seq {seq} 的回包元素数是 {count}，"
+                    f"本 rank 发出的是 {value.size}"
+                )
+            if got_dtype != code:
+                raise RuntimeError(
+                    f"all_to_all seq {seq} 的回包 dtype 是 {got_dtype}，"
+                    f"本 rank 发出的是 {code}"
+                )
+        return np.frombuffer(payload, dtype=value.dtype).reshape(value.shape).copy()
+
+    def send(self, array: Any, *, dst: int, tag: int = 0) -> None:
+        """把数组发给 ``dst``；服务端入箱即确认，不等对方开始收。"""
+        self._check_peer(dst, "dst")
+        self._check_tag(tag)
+        value = np.asarray(array)
+        code = _float_code(value)
+        body = np.ascontiguousarray(value).tobytes()
+        with self._lock:
+            self._send_frame(_KIND_SEND, tag, value.size, code, dst, body)
+            count, _dtype, _peer, _payload = self._recv_reply(
+                _KIND_SEND, tag
+            )
+            if count != 0:
+                raise RuntimeError(
+                    f"send 的确认帧应无数据，收到 {count} 个元素"
+                )
+
+    def recv(
+        self,
+        *,
+        src: int,
+        shape: Tuple[int, ...],
+        dtype: Any = np.float32,
+        tag: int = 0,
+    ) -> np.ndarray:
+        """从 ``src`` 收一份消息，并按 ``shape``/``dtype`` 还原。
+
+        ``src`` 必填：不支持"任意源"，否则收件箱里多个来源的先后会变得不可
+        预测。``shape`` 之积就是期望的元素个数，与服务端实际收到的 count 不
+        一致会当场报错。
+        """
+        self._check_peer(src, "src")
+        self._check_tag(tag)
+        if not isinstance(shape, tuple) or not shape:
+            raise TypeError(f"shape 必须是非空 tuple，收到 {shape!r}")
+        for dim in shape:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError(f"shape 的每一维必须是正整数，收到 {shape!r}")
+        dt = np.dtype(dtype)
+        if not np.issubdtype(dt, np.floating):
+            raise TypeError(
+                f"点对点接收只接受浮点 dtype，收到 {dt}"
+                "（整数求平均会被静默截断）"
+            )
+        code = dt.str
+        count = int(np.prod(shape))
+        with self._lock:
+            self._send_frame(_KIND_RECV, tag, count, code, src)
+            got_count, got_dtype, peer, payload = self._recv_reply(
+                _KIND_RECV, tag
+            )
+            if peer != src:
+                raise RuntimeError(
+                    f"recv 的回包来源是 rank {peer}，本 rank 等的是 {src}"
+                )
+            if got_count != count:
+                raise RuntimeError(
+                    f"recv 的回包元素数是 {got_count}，"
+                    f"本 rank 期望的 shape {shape} 是 {count}"
+                )
+            if got_dtype != code:
+                raise RuntimeError(
+                    f"recv 的回包 dtype 是 {got_dtype}，本 rank 期望的是 {code}"
+                )
+        return np.frombuffer(payload, dtype=dt).reshape(shape).copy()
 
     def close(self) -> None:
         """断开与中继的连接；重复调用是空操作。"""
@@ -416,6 +667,55 @@ class HostCollective:
         )
 
     # -- 内部 ---------------------------------------------------------
+
+    def _send_frame(
+        self,
+        kind: bytes,
+        seq: int,
+        count: int,
+        code: str,
+        peer: int,
+        body: bytes = b"",
+    ) -> None:
+        self._sock.sendall(_pack_header(kind, seq, count, code, peer) + body)
+
+    def _recv_reply(
+        self, kind: bytes, seq: int
+    ) -> Tuple[int, str, int, bytes]:
+        """收一帧回包，校验通道与轮次；返回 (count, dtype, peer, payload)。"""
+        frame = _recv_frame(self._sock)
+        if frame is None:
+            raise RuntimeError(f"中继在 {kind!r} seq {seq} 上关闭了连接")
+        got_kind, got_seq, count, dtype, peer, payload = frame
+        if got_kind != kind:
+            raise RuntimeError(f"期望 {kind!r} 的回包，收到 {got_kind!r}")
+        if got_seq != seq:
+            raise RuntimeError(f"期望 {kind!r} seq {seq} 的回包，收到 {got_seq}")
+        return count, dtype, peer, payload
+
+    def _check_peer(self, index: Any, name: str) -> None:
+        """``send`` 的 dst / ``recv`` 的 src：合法、非本 rank、可塞进一字节。"""
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError(f"{name} 必须是 int，收到 {index!r}")
+        if not 0 <= index < self.world_size:
+            raise ValueError(
+                f"{name}={index} 越界：world_size={self.world_size}"
+            )
+        if index == self.rank:
+            raise ValueError(
+                f"{name} 不能等于本 rank {self.rank}（自己发给自己没有意义）"
+            )
+        if index == _NO_PEER:
+            raise ValueError(
+                f"{name}={index} 与帧头的无对端哨兵 {_NO_PEER} 冲突"
+            )
+
+    @staticmethod
+    def _check_tag(tag: Any) -> None:
+        if isinstance(tag, bool) or not isinstance(tag, int):
+            raise TypeError(f"tag 必须是 int，收到 {tag!r}")
+        if tag < 0:
+            raise ValueError(f"tag 必须非负，收到 {tag}")
 
     def _connect(self, host: str, port: int) -> socket.socket:
         """连中继；重试到 ``timeout``，与服务端谁先起来无关。"""
@@ -476,9 +776,11 @@ def launch(
     return codes
 
 
-def _encode(seq: int, frame: Tuple[int, str, bytes]) -> bytes:
+def _encode(
+    kind: bytes, seq: int, frame: Tuple[int, str, bytes], peer: int
+) -> bytes:
     count, dtype, body = frame
-    return _HEADER.pack(seq, count, dtype.encode("ascii").ljust(8, b"\x00")) + body
+    return _pack_header(kind, seq, count, dtype, peer) + body
 
 
 def _close_quietly(sock: socket.socket) -> None:

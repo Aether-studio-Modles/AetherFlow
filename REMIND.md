@@ -4915,3 +4915,40 @@ test_parallel_plan` 共 126 tests OK（skip 5）；ruff 通过。
   线程局部——两种改法都未实测，也未接入 conformance。
 - Python GIL 下，收益只在 `execute` 释放 GIL（设备后端 / numpy C 例程）时
   出现；纯 Python 后端上并发只用于验证顺序与异常传播。
+
+## 主机中转 P2P 与 all_to_all（2026-12-06）
+
+**动机**：主机中转此前只会 `all_reduce`。专家并行 / 任意流水切分需要两个更
+底层的动作——点对点收发（把一批 token 指定送给某个 rank）和 all_to_all（按
+rank 等分互发）。没有这两个，主机路径只能做数据并行，无法在没有 NCCL 的
+机器上验证专家路由或自定义切分的通信逻辑。
+
+**协议**（`train/host_collective.py`）：帧头从 `!QQ8s` 扩展为 `!BQQ8sB`：
+`(kind, seq, count, dtype, peer)`。`kind` 四条通道：`R` 归约、`A` 全交换、
+`S` 发送、`G` 接收；`seq` 对 R/A 是轮次、对 S/G 是 `tag`；`peer` 对 S 是
+目的地、对 G 是来源，R/A 填 `0xFF` 哨兵。集合结果按 `(kind, seq)` 分开归组，
+避免同一轮号上的不同通道被错误合并。
+
+**语义**：
+- `all_to_all(array)`：第 0 维按 `world_size` 等分，rank `r` 的第 `j` 段发给
+  rank `j`；输出与输入同形，rank `r` 的第 `j` 段来自源 rank `j` 的第 `r` 段。
+- `send(array, dst=..., tag=0)`：服务端按 `(dst, src, tag)` 入收件箱后**立即
+  回空确认**，发送方不等对方开始收；确认帧 `count=0`。
+- `recv(src=..., shape=..., dtype=..., tag=0)`：在自己的收件箱等
+  `(rank, src, tag)`，校验 count/dtype 与请求一致后取走；`src` 必填，不支持
+  任意源（否则多来源先后不可预测）。
+- tag 不占用集合通信的 `seq`，所以 P2P 与集合调用可以交错；收发双方只要对
+  tag 约定一致即可配对。
+
+**验证**：`tests.test_ddp` 42 tests OK（新增 5 条）：两 rank all_to_all 手算
+对拍、非整除 / 非浮点 / 标量拒绝；两 rank 非对称 send→recv（不同 tag、不同
+形状）对拍；recv shape 与 count 不符由服务端报错；dst 越界 / 自发送 / 负 tag
+拒绝。`tests.test_zero` / `tests.test_zero2` 一起跑共 96 tests OK。
+
+**边界**：
+- `all_to_all` 只支持等分；专家路由里各专家 token 数不等时，上层先 pad 到
+  等长再调用，没有内建变长分段。
+- 只做了传输层，没有在此之上实现专家并行调度 / 门控 / 负载均衡（MoE 上层
+  仍走参考路径）。
+- `peer` 只有一字节，`255` 是广播哨兵，所以 P2P 目的地必须 < 255；握手本身
+  也把 world_size 限制在一字节 rank 之内。
