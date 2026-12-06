@@ -78,7 +78,7 @@ def _check_complete(
     lora: Optional[LoraSpec],
 ) -> Dict[str, Tuple[int, ...]]:
     """校验基座参数都在、形状都对；返回基座形状表。"""
-    base = llama_param_shapes(spec)
+    base = llama_param_shapes(spec, tie_weights="lm_head.weight" not in store)
     problems = []
     for name, want in base.items():
         if name not in store:
@@ -134,6 +134,9 @@ def _is_tied(store) -> bool:
     不读 config 里的 ``tie_word_embeddings``：那个字段可能与实际权重不一致
     （改过一个、忘了另一个），而"两份张量逐位相同"是不会骗人的依据。
     """
+    if "lm_head.weight" not in store:
+        # tied 图训练出来的 store 本来就没有这份参数，缺键本身就是最强证据。
+        return True
     embed = store["model.embed_tokens.weight"]
     head = store["lm_head.weight"]
     if head.shape != (embed.shape[1], embed.shape[0]):
@@ -182,7 +185,7 @@ def llama_hf_tensors(
 
     tied = _is_tied(store) if tie_word_embeddings is None else bool(tie_word_embeddings)
     if tied:
-        out.pop("lm_head.weight")
+        out.pop("lm_head.weight", None)
     return out
 
 

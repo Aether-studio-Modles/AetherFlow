@@ -275,6 +275,73 @@ class TestParamLayout(unittest.TestCase):
         self.assertEqual(set(inputs) - {"tokens"}, set(llama_param_shapes(spec)))
 
 
+class TestTiedWeights(unittest.TestCase):
+    """``tie_weights=True``：输出头复用 ``embed_tokens`` 的转置，只有一份参数。"""
+
+    def test_param_table_drops_lm_head(self):
+        spec = _small()
+        tied = llama_param_shapes(spec, tie_weights=True)
+        untied = llama_param_shapes(spec)
+        self.assertNotIn("lm_head.weight", tied)
+        self.assertEqual(set(untied) - set(tied), {"lm_head.weight"})
+        self.assertEqual(untied["lm_head.weight"], (spec.d_model, spec.vocab_size))
+
+    def test_graph_inputs_and_head_path(self):
+        spec = _small()
+        graph, inputs = build_llama(spec, tie_weights=True)
+        self.assertNotIn("lm_head.weight", inputs)
+        self.assertEqual(
+            set(inputs) - {"tokens"}, set(llama_param_shapes(spec, tie_weights=True))
+        )
+        # 输出头是 embed 的转置视图，而不是第二份参数
+        self.assertIn("transpose", [node.op.name for node in graph.nodes])
+
+    def test_logits_match_untied_with_transposed_head(self):
+        spec = _small()
+        params = _random_params(spec, seed=7)
+        params["lm_head.weight"] = params["model.embed_tokens.weight"].T.copy()
+        tokens = np.random.default_rng(8).integers(
+            0, spec.vocab_size, size=(2, spec.seq)
+        ).astype(np.int32)
+        backend = ReferenceBackend()
+        g_untied, _ = build_llama(spec)
+        g_tied, _ = build_llama(spec, tie_weights=True)
+        untied = backend.execute(g_untied, {**params, "tokens": tokens})["logits"]
+        tied_params = {k: v for k, v in params.items() if k != "lm_head.weight"}
+        tied = backend.execute(g_tied, {**tied_params, "tokens": tokens})["logits"]
+        np.testing.assert_allclose(tied, untied, rtol=1e-5, atol=1e-5)
+
+    def test_load_into_tied_graph_skips_lm_head(self):
+        spec = _small()
+        graph, _ = build_llama(spec, tie_weights=True)
+        store = ParameterStore.from_graph(graph, exclude=("tokens",))
+        rng = np.random.default_rng(10)
+        transposed = llama_param_transposes(spec)
+        tensors = {}
+        for name, shape in llama_param_shapes(spec, tie_weights=True).items():
+            hf_shape = tuple(reversed(shape)) if name in transposed else shape
+            tensors[name] = rng.standard_normal(hf_shape).astype(np.float32)
+        unused = load_llama_weights(spec, store, tensors)
+        self.assertEqual(unused, ())
+        np.testing.assert_array_equal(
+            store["model.embed_tokens.weight"],
+            tensors["model.embed_tokens.weight"],
+        )
+
+    def test_load_tied_graph_reports_file_head_as_unused(self):
+        spec = _small()
+        graph, _ = build_llama(spec, tie_weights=True)
+        store = ParameterStore.from_graph(graph, exclude=("tokens",))
+        rng = np.random.default_rng(11)
+        transposed = llama_param_transposes(spec)
+        tensors = {}
+        for name, shape in llama_param_shapes(spec).items():
+            hf_shape = tuple(reversed(shape)) if name in transposed else shape
+            tensors[name] = rng.standard_normal(hf_shape).astype(np.float32)
+        unused = load_llama_weights(spec, store, tensors)
+        self.assertEqual(unused, ("lm_head.weight",))
+
+
 class TestForward(unittest.TestCase):
     def test_matches_hf_reference(self):
         spec = _small()

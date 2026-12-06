@@ -221,6 +221,23 @@ class TestLlamaExport(unittest.TestCase):
         self.assertIn("model.layers.0.mlp.down_proj.weight", str(ctx.exception))
 
 
+    def test_tied_store_without_lm_head_exports_cleanly(self):
+        """tied 图训练出来的 store 没有 lm_head，导出不该要求它存在。"""
+        spec = _small()
+        rng = np.random.default_rng(20)
+        arrays = {
+            name: (rng.standard_normal(shape) * 0.1).astype(np.float32)
+            for name, shape in llama_param_shapes(spec, tie_weights=True).items()
+        }
+        store = ParameterStore(arrays)
+        out = llama_hf_tensors(spec, store)
+        self.assertNotIn("lm_head.weight", out)
+        self.assertIn("model.embed_tokens.weight", out)
+        np.testing.assert_array_equal(
+            out["model.embed_tokens.weight"], store["model.embed_tokens.weight"]
+        )
+
+
 class TestLoraMerge(unittest.TestCase):
     def _lora_store(self, spec, lora):
         store = _store(spec, lora=lora)

@@ -150,8 +150,10 @@
 - **不做 context parallel（5.373）**：缺 all-to-all / send-recv、IR 里的跨卡
   online softmax 累积状态、以及反向环与通信重叠；"只切块不跨卡"不降显存峰值。
   长上下文目前靠 RoPE 缩放 + 分块 fused attention + 梯度检查点。
-- tied 的 `lm_head` / `embed_tokens` 未共享梯度，参数计数 630.2M 高于官方
-  494M（不影响前向与训练，后续可合并）。
+- tied 权重默认仍是"加载时复制一份转置"（`build_llama(..., tie_weights=False)`），
+  参数计数 630.2M 高于官方 494M；需要语义正确的 tied 训练时显式传
+  `tie_weights=True`（输出头复用 `embed.T`，参数 494.0M、只有一份梯度，
+  代价是前向多一次转置）。
 - `sort` 没有设备内核；HIP 没有 rocFFT 绑定，FFT 在 HIP 上按契约拒绝（7 条）。
 - 内核缓存在 V100 上验证过 CUDA 侧（命中不调 NVRTC、输出逐位相同）；HIP 侧走同一
   套代码，但没有 AMD 机器，未在真机上复验。
@@ -5097,6 +5099,45 @@ rank、算 MLP 并乘 gate 写回同一行。第二趟把结果原样 `all_to_al
 **验证**：`tests.test_ops_extra` 243 tests OK（新增 4 条：`ii->i` 对角、`ii->`
 求迹、非方阵拒绝、VJP 拒绝）；与省略号、3 操作数、conformance 的显式用例一起
 跑 318 passed / 4 skipped。
+
+## tied 权重：`build_llama(tie_weights=True)`（2026-12-06）
+
+**问题**：`build_llama` 一直把 `lm_head` 声明成独立参数，tied 只在**加载时**
+把 `embed_tokens` 转置后复制一份（`load_llama_weights` 的 mapping）。于是
+Qwen2.5-0.5B 的参数计数是 630.2M（官方 494M，多出一份 136M），训练时两份权重
+各自更新、tied 关系在第一步之后就不成立了。
+
+**做法**：`llama_param_shapes(spec, tie_weights=True)` 不再返回
+`lm_head.weight`；`build_llama(..., tie_weights=True)` 的输出头改成
+`transpose(embed_tokens)`，即 `x @ embed.T`。参数 494.0M（实测），梯度只有
+一份，经 transpose 的 VJP 自动累加回 `embed_tokens`。
+
+**加载与导出**：
+- `load_llama_weights` 只在 store 真的有 `lm_head.weight` 时才建立映射；tied
+  图没有这份参数，文件里多出来的 `lm_head` 张量作为 unused 返回，transpose
+  集合也按 store 的实际键过滤。
+- `llama_hf_tensors` 的 `_check_complete` 按 store 是否含 `lm_head` 选形状表；
+  `_is_tied` 把"缺键"直接判为 tied；`out.pop("lm_head.weight", None)` 对没有
+  该键的 tied store 不再 KeyError。
+
+**取舍**：前向多一次 `(V, d) -> (d, V)` 转置。参考后端是零拷贝视图，设备端会
+真的搬 136M 元素，所以**默认关**（`tie_weights=False` 保持现状），按模型是否
+tied 显式打开。
+
+**验证**：
+- `tests.test_llama` 新增 5 条：参数表去掉 lm_head、图输入与 transpose 路径、
+  tied/untied 前向逐点一致（untied 的 lm_head 设为 embed.T）、tied 图加载
+  （tied 文件）、tied 图加载（完整文件时 lm_head 落在 unused）。
+- `tests.test_hf_export` 新增 1 条：tied store 导出不含 lm_head。
+- `test_llama` / `test_hf_export` / `test_llama_lora` / `test_lm` 共
+  170 passed / 20 subtests。
+- 参数计数：`qwen2_5_0_5b` 由 630.2M 降到 494.0M，与官方一致。
+
+**边界**：只覆盖 `llama_param_shapes` / `build_llama` / `load_llama_weights` /
+`llama_hf_tensors` 这条链；训练器的 `Trainer` 与 checkpoint 不需要改（tied 图
+参数少一个键，`ParameterStore.from_graph` 自然按图取）。设备端没有真机验证
+（转置的开销只在设备态才有意义）。
+
 
 
 

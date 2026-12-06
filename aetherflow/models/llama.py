@@ -541,12 +541,21 @@ def _yarn_correction_range(
 
 
 def llama_param_shapes(
-    spec: LlamaSpec, lora: Optional[LoraSpec] = None
+    spec: LlamaSpec,
+    lora: Optional[LoraSpec] = None,
+    tie_weights: bool = False,
 ) -> Dict[str, Tuple[int, ...]]:
     """IR 参数名 → 形状。名字与 HF ``state_dict`` 相同，形状已转置成 IR 约定。
 
     给了 ``lora`` 时把 adapter 的名字一并返回：基座参数与 adapter 在同一个
     ``ParameterStore`` 里，训练器才能把二者一起喂进图。
+
+    ``tie_weights=True`` 时**不返回** ``lm_head.weight``：输出头直接复用
+    ``embed_tokens`` 的转置（见 :func:`build_llama`）。这样参数计数与 HF 的
+    tied 模型一致（Qwen2.5-0.5B 是 494M 而不是多出一份的 630M），训练时也只有
+    一份梯度、不会出现两份权重各自漂移。代价是前向多一次 ``(V, d) -> (d, V)``
+    的转置——参考后端是零拷贝视图，设备端会真的搬一遍，所以默认关，按模型
+    是否 tied 显式打开。
     """
     d = spec.d_model
     hd = spec.head_dim
@@ -572,7 +581,8 @@ def llama_param_shapes(
             shapes[f"{p}.self_attn.k_proj.bias"] = (kv_dim,)
             shapes[f"{p}.self_attn.v_proj.bias"] = (kv_dim,)
     shapes["model.norm.weight"] = (d,)
-    shapes["lm_head.weight"] = (d, vocab)
+    if not tie_weights:
+        shapes["lm_head.weight"] = (d, vocab)
     if lora is not None:
         shapes.update(lora_param_shapes(spec, lora))
     return shapes
@@ -640,6 +650,7 @@ def build_llama(
     name: str = "llama",
     with_logits: bool = True,
     lora: Optional[LoraSpec] = None,
+    tie_weights: bool = False,
 ) -> Tuple[Graph, Dict[str, Value]]:
     """构建一张完整的 Llama / Qwen2 前向图。
 
@@ -652,10 +663,15 @@ def build_llama(
     基座、只更新旁路不是构建器的事：图只是把两者都算进去，训练器靠
     ``trainable`` 指定反向对谁求导（见 ``Trainer``）。
 
+    ``tie_weights=True`` 时输出头不单独声明参数，而是用
+    ``transpose(embed_tokens)`` 算 logits：tied 模型只有一份梯度，参数计数与
+    HF 一致（见 :func:`llama_param_shapes`）。前向多一次 ``(V, d) -> (d, V)``
+    转置，参考后端是零拷贝视图、设备端会真的搬一遍。
+
     图**不 seal**：与仓库里其他构建器一致，调用方要在这张图上继续接
     ``masked_lm_loss_indexed`` 之类的损失节点。需要冻结结构时自己调 ``seal()``。
     """
-    shapes = llama_param_shapes(spec, lora)
+    shapes = llama_param_shapes(spec, lora, tie_weights)
     g = Graph(name)
 
     tokens = g.input("tokens", i32[spec.batch, spec.seq])
@@ -673,7 +689,11 @@ def build_llama(
         x, params["model.norm.weight"], axes=(-1,), eps=spec.norm_eps
     )
     if with_logits:
-        g.output(g.matmul(x, params["lm_head.weight"]), "logits")
+        if tie_weights:
+            head = g.transpose(params["model.embed_tokens.weight"], perm=(1, 0))
+        else:
+            head = params["lm_head.weight"]
+        g.output(g.matmul(x, head), "logits")
     else:
         g.output(x, "hidden")
     return g, {"tokens": tokens, **params}
@@ -701,6 +721,10 @@ def load_llama_weights(
     ``tie_weights=None`` 时按文件内容判断（缺 ``lm_head.weight`` 即视为 tied），
     因为"文件里有什么"是唯一不会骗人的依据；显式传布尔值则覆盖该判断。
 
+    如果 ``store`` 里没有 ``lm_head.weight``（``build_llama(tie_weights=True)``
+    的 tied 图），就不再建立映射：那份权重不存在，文件里多出来的
+    ``lm_head`` 张量会作为未使用项返回。
+
     ``skip`` 传给 ``load_into_store``：LoRA adapter 不在基座权重文件里，但必须
     已经在 store 里，加载基座时既不能要求文件提供它、也不能覆盖它。
     """
@@ -708,18 +732,23 @@ def load_llama_weights(
 
     tied = "lm_head.weight" not in tensors if tie_weights is None else bool(tie_weights)
     mapping: Dict[str, str] = {}
-    if tied:
+    if tied and "lm_head.weight" in store:
         if "model.embed_tokens.weight" not in tensors:
             raise KeyError(
                 "按 tied 权重加载，但张量里既没有 'lm_head.weight' 也没有 "
                 "'model.embed_tokens.weight'：无法确定 lm_head 的来源"
             )
         mapping["lm_head.weight"] = "model.embed_tokens.weight"
+    transposed = llama_param_transposes(spec)
+    if "lm_head.weight" not in store:
+        # tied 图没有这份参数；把它留在 transpose 集合里会让 load_into_store
+        # 报"transpose 里有 store 不认识的参数名"。
+        transposed = transposed.difference({"lm_head.weight"})
     return load_into_store(
         store,
         tensors,
         mapping=mapping,
-        transpose=llama_param_transposes(spec),
+        transpose=transposed,
         strict=strict,
         allow_downcast=allow_downcast,
         skip=skip,
