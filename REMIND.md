@@ -5182,6 +5182,44 @@ transpose（perm）、concat（正轴）、reshape、embedding + reduce、
 - 设备态没有真机验证：批量算子的设备实现（matmul / embedding / reduce）已存在，
   但 vmap 产物在这些后端上的行为未跑过。
 
+## 前向模式 AD：`jvp`（2026-12-06）
+
+**动机**：与 JAX 对比，此前只有反向模式（`backward`），前向模式缺席——"输入
+少、输出多"和"沿某个方向求导"两类需求只能先把输出缩成标量走反向。这是
+README 差距表 vmap/JVP 一格的另一半。
+
+**做法**：与 vmap 同一种做法——图变换，不新增执行机制。原图节点原样重放
+（切线要用前向值），再按规则追加切向量节点；新图同时输出原值与切向量
+（`d<别名>`）。切线输入是新图的输入，执行时与原输入一起喂。
+
+**规则表**（v1，显式支持面）：
+- 线性：`reshape` / `transpose` / `slice` / `pad` / `flip` / `roll` / `tril` /
+  `broadcast_to` / `cast`（切向量过同一算子）；
+- `embedding`（只对 table 线性，ids 离散）；
+- `matmul`（`va @ b + a @ vb`）；
+- 一元：`exp` / `log` / `sqrt` / `tanh` / `sigmoid` / `relu` / `abs` / `neg`；
+- 二元：`add` / `sub` / `mul` / `div`；
+- `reduce_sum` / `reduce_mean` / `softmax`；
+- `concat`（要求所有输入带切线，缺的显式拒绝，不偷偷补零）。
+
+**为什么不能复用 VJP**：一元逐元素算子的 JVP 与 VJP 同形（都是 `f'(x)·v`），
+但二元是 `∂f/∂a·va + ∂f/∂b·vb`，而 VJP 是 `g·∂f/∂a`；线性算子 JVP 是
+`A·v`、VJP 是 `Aᵀ·g`。所以单独维护规则表，按算子类别写。
+
+**验证**：`tests.test_jvp` 10 tests OK，每条都是「解析切向量 == 中心差分」：
+exp、matmul（两输入）、mul、relu、reduce_sum、softmax、transpose；以及
+"输出不依赖被求导输入时不产生 d 项"、不支持算子拒绝、未知切线名 KeyError。
+相关回归（`test_ir` / `test_conformance` / `test_autodiff` / `test_ops_extra` /
+`test_vmap` / `test_llama`）472 passed。
+
+**边界**：
+- 不支持 `rmsnorm` / `layernorm` / `gelu` / `silu` / 卷积 / attention / scan；
+  它们的雅可比不是逐元素形式，需要单独推导（v1 显式拒绝）。
+- `concat` 与 `softmax` 的 scale 输入带切线时拒绝。
+- 只覆盖浮点 dtype（常量按输入 dtype 生成）。
+- 设备态没有真机验证。
+
+
 
 
 

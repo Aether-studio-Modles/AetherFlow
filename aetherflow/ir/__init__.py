@@ -27,6 +27,7 @@ from .loop import (
 )
 from .second_order import hessian_vector_product
 from .vmap import VmapError, vmap
+from .jvp import JvpError, jvp
 from .graph import Graph, Node, Value
 from .liveness import ALIGNMENT, Footprint, MemoryBudget, plan_memory
 from .ops import (
@@ -105,6 +106,8 @@ __all__ = [
     "hessian_vector_product",
     "VmapError",
     "vmap",
+    "JvpError",
+    "jvp",
     "ControlFlowError",
     "ControlRegion",
     "GraphRegion",
