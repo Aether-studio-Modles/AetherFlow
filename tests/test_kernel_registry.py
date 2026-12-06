@@ -40,7 +40,7 @@ class TestRegistration(unittest.TestCase):
         """拼错的名字必须在注册时报错，不能成为一个永远查不到的死条目。"""
         r = KernelRegistry("fake")
         with self.assertRaises(KeyError):
-            r.register("conv3d", _noop)
+            r.register("conv4d", _noop)
 
     def test_duplicate_rejected(self):
         r = KernelRegistry("fake")
