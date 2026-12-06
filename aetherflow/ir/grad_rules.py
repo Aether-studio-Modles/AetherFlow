@@ -2045,6 +2045,26 @@ def _gather(ctx):
     )
 
 
+@vjp("gather_backward")
+def _gather_backward(ctx):
+    """散射累加对 ``dy`` 的梯度：按同一下标把 ``dout`` gather 回来。
+
+    前向 ``out[x_shape][idx] += dy`` 对 ``dy`` 是线性的，VJP 就是
+    ``gather(dout, idx, dim)``；它与 ``gather`` 的 VJP 互为转置，所以
+    二阶导也自动闭合。``gather_backward`` 自身要求除 ``dim`` 外各维与
+    ``x_shape`` 相等，因此 ``dout``（``x_shape`` 形状）与 ``idx`` 在这些
+    维天然一致，直接 gather 即可。
+    """
+    shape = _static(ctx.g, "gather_backward")
+    dim = int(ctx.attrs.get("dim", -1))
+    if dim < 0:
+        dim += len(shape)
+    return (
+        ctx.b.add_node("gather", [ctx.g, ctx.input(1)], {"dim": dim}),
+        None,
+    )
+
+
 @vjp("cross_entropy")
 def _cross_entropy(ctx):
     """交叉熵对 logits 的梯度是 ``(softmax - onehot) * dloss``。

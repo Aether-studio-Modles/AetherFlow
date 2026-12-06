@@ -602,6 +602,50 @@ class TestGather(unittest.TestCase):
         np.testing.assert_allclose(dtable, want, atol=1e-12)
         np.testing.assert_allclose(dtable, _numeric_grad(g, feed, "x"), atol=1e-8)
 
+    def test_backward_of_the_scatter_add_is_gather(self):
+        """``gather_backward`` 的 VJP：对 dy 的梯度是按同一下标 gather 回来。
+
+        MSM 的记忆写入是 ``scatter_add(1, idx_w, outer)``，训练要让梯度穿过
+        这一步回到 ``outer``，所以没有这条规则记忆就写不进可训练图。验收形状
+        照工单：``x_shape=(4, 8, 2, 3, 3)``、``idx=(4, 5, 2, 3, 3)``、``dim=1``。
+        """
+        g = Graph("gather_backward_vjp")
+        dy = g.input("g", f64[4, 5, 2, 3, 3])
+        idx = g.input("idx", i32[4, 5, 2, 3, 3])
+        g.output(
+            g.add_node(
+                "gather_backward",
+                [dy, idx],
+                {"x_shape": [4, 8, 2, 3, 3], "dim": 1},
+            ),
+            "y",
+        )
+        rng = np.random.default_rng(35)
+        feed = {
+            "g": rng.standard_normal((4, 5, 2, 3, 3)),
+            "idx": rng.integers(0, 8, (4, 5, 2, 3, 3), dtype=np.int32),
+        }
+        seed = rng.standard_normal((4, 8, 2, 3, 3))
+        bwd = backward(g, wrt=[g.find("g")])
+        got = _run(bwd, {**feed, "dy": seed})["dg"]
+        want = np.take_along_axis(seed, feed["idx"].astype(np.int64), axis=1)
+        np.testing.assert_allclose(got, want, atol=1e-12)
+
+        # 加权有限差分：对 sum(seed * y) 逐点扰动 dy，核对的是同一套下标路由。
+        # 只对输出求和会退化成"每个 dy 恰好落一次"，全 1 梯度看不出下标错位。
+        eps = 1e-6
+        flat = feed["g"].reshape(-1)
+        numeric = np.zeros(flat.size)
+        for i in range(flat.size):
+            orig = float(flat[i])
+            flat[i] = orig + eps
+            hi = float(np.sum(seed * _run(g, feed)["y"]))
+            flat[i] = orig - eps
+            lo = float(np.sum(seed * _run(g, feed)["y"]))
+            numeric[i] = (hi - lo) / (2 * eps)
+            flat[i] = orig
+        np.testing.assert_allclose(got, numeric.reshape(got.shape), atol=1e-7)
+
     def test_out_of_range_indices_are_rejected(self):
         g = Graph("gather_oob")
         x = g.input("x", f64[2, 4])

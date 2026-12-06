@@ -368,6 +368,61 @@ class TestSnnGraphContract(unittest.TestCase):
         self.assertEqual(sum(1 for n in g.nodes if n.op.name == "spike"), 0)
 
 
+class TestSnnInputScale(unittest.TestCase):
+    """``SNNSpec.input_scale``：纯输入增益，不改图结构、不影响反向。
+
+    工单里的实测坑：one-hot 输入幅度 1、LIF 阈值 1.0 时膜电位一秒就漏回阈值
+    以下，初期几乎不发放，loss 长时间卡在 ``log(num_classes)``；×8 才正常起跳。
+    """
+
+    def test_scale_scales_the_input_current(self):
+        def build(scale):
+            g = Graph(f"scale{scale}")
+            spec = SNNSpec(
+                input_dim=3, hidden=(4,), steps=3, batch=2, input_scale=scale
+            )
+            _, out = build_snn_network(g, spec)
+            g.output(out, "y")
+            return g, spec
+
+        g1, spec = build(1.0)
+        g8, _ = build(8.0)
+        rng = np.random.default_rng(0)
+        x = (rng.random((spec.steps, spec.batch, spec.input_dim)) * 0.4).astype(
+            np.float32
+        )
+        params = {
+            name: (rng.standard_normal(shape) * 0.3).astype(np.float32)
+            for name, shape in spec.param_shapes.items()
+        }
+        # scale=8 的图喂原输入，等价于 scale=1 的图喂 8 倍输入。
+        np.testing.assert_allclose(
+            _run(g8, {"x": x, **params})["y"],
+            _run(g1, {"x": (x * 8.0).astype(np.float32), **params})["y"],
+            rtol=0,
+            atol=0,
+        )
+
+    def test_scale_one_adds_no_nodes(self):
+        def ops(scale):
+            g = Graph("noscale")
+            spec = SNNSpec(input_dim=3, hidden=(4,), steps=2, batch=2)
+            if scale is not None:
+                spec = SNNSpec(
+                    input_dim=3, hidden=(4,), steps=2, batch=2, input_scale=scale
+                )
+            build_snn_network(g, spec)
+            return [n.op.name for n in g.nodes]
+
+        self.assertEqual(ops(1.0), ops(None))
+
+    def test_rejects_non_positive_or_non_finite_scale(self):
+        for bad in (0.0, -1.0, float("inf"), float("nan")):
+            with self.subTest(scale=bad):
+                with self.assertRaises(ValueError):
+                    SNNSpec(input_scale=bad)
+
+
 class TestSparseLinear(unittest.TestCase):
     """事件驱动的稀疏线性：CSR 事件必须与稠密 ``matmul(spikes, weights)`` 同义。
 

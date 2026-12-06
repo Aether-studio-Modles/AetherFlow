@@ -4636,7 +4636,45 @@ scale 转 float 后原样交给 IR 的 `interpolate(mode="nearest")`（输出 `f
 `test_hip_backend`（reduce block 选择与本机 gfx1102 的既有环境差异），与前端降级无关。
 
 
+## 5.75 MSM 落地三件套：gather_backward VJP / Trainer.keep / SNNSpec.input_scale
 
+**背景**：MQAR 的固定档对比显示 2 层 LIF + 平均发放率读出没有内容寻址记忆
+（600 步 acc 0.10，torch base 0.907）。要公平对比，必须先把 MSM 记忆池搬到
+AetherFlow 图上；它卡在三处。
+
+**1. `gather_backward` 的 VJP**（`ir/grad_rules.py`）
+- 前向就是 `scatter_add`：`out[x_shape]` 沿 `dim` 按 `idx` 累加 `dy`，MSM 的
+  `M.scatter_add(1, idx_w, outer)` 完全匹配。
+- VJP：对 `dy` 的梯度是 `gather(dout, idx, dim)`，与 `gather` 的 VJP 互为转置，
+  二阶导自动闭合。
+- 不需要切片：`gather_backward` 自身要求除 `dim` 外各维与 `x_shape` 相等，
+  `dout` 与 `idx` 在这些维天然一致。（IR 的 `gather` 比 torch 严，torch 侧
+  非 dim 维收缩由前端先 `slice`，见 5.74。）
+
+**2. 训练期状态回填**（`train/loop.py`）
+- `step(batch=None, *, weight=None, keep=())`；`self.last_outputs` 存额外输出。
+- 用法：状态作为图输入喂进 `batch`、同名图输出放进 `keep` 取回，不需要另造
+  状态接口。`keep` 必须都在 `graph.output_names` 里，否则 `ValueError`。
+- 返回仍是 `float` 损失，兼容旧调用；未传 `keep` 时每步先清空 `last_outputs`。
+- 四条路径都接上：主机整图（按输出别名取）、主机分段（按 SSA 名取，经
+  `_output_alias` 换算）、设备整图（`run_device` 后一次 D2H）、设备分段
+  （D2H 排在 `_seg_stream` 上，避免读到上一轮缓冲）。`step_async` 不支持
+  `keep`（会打断异步流水）。
+- 修复：主机分段分支的反向调用把未定义的 `acts` 改为前向结果 `executed`。
+
+**3. `SNNSpec.input_scale`**（`models/snn.py`）
+- 纯输入增益，乘在切时间步之前，`build_snn_network` 与 `build_snn_events` 都接。
+- 实测坑：one-hot 幅度 1、阈值 1.0 时初期几乎不发放，loss 长期卡在
+  `log(num_classes)`；MQAR ×8 才正常起跳。
+- `input_scale=1.0` 不加节点（图结构不变）；非有限/非正报 `ValueError`。
+
+**验证**
+- 参考后端：`tests.test_ops_extra.TestGather` 用加权有限差分核对 VJP（工单形状
+  `x_shape=(4,8,2,3,3)`、`idx=(4,5,2,3,3)`、`dim=1`）；`TestTrainer` 覆盖状态
+  跨两步滚动、未知 `keep` 名、分段前向取输出；`TestSnnInputScale` 覆盖 ×8 等价
+  于手工放大输入、scale=1 不加节点、非法值报错。三个文件 `354 tests / OK`。
+- HIP 实机：VJP 与参考后端逐位一致；设备整图 `s_next=s+1` 连续两步为 1/2；
+  设备分段 `pred` 与手工期望最大差 `6e-8`。ruff 通过。
 
 
 

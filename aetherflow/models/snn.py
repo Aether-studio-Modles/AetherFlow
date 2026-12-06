@@ -234,10 +234,17 @@ class SNNSpec:
     batch: int = 4
     num_classes: int = 0
     lif: LIFSpec = LIFSpec()
+    input_scale: float = 1.0
+    # 输入电流的放大倍数。one-hot 输入的幅度只有 1，而 LIF 阈值默认 1.0：
+    # 膜电位一步只到阈值，初期几乎不发放，loss 会长时间卡在 log(num_classes)
+    # 附近。MQAR 固定档实测输入 ×8 才正常起跳（×1 时 600 步 acc 仍只有 0.10）。
+    # 连续特征输入一般不需要改；这是纯输入增益，不影响反向，只是乘一个常量。
 
     def __post_init__(self) -> None:
         if self.input_dim < 1 or self.steps < 1 or self.batch < 1:
             raise ValueError("input_dim / steps / batch 都必须为正")
+        if not (0.0 < self.input_scale < float("inf")):
+            raise ValueError(f"input_scale 必须是有限正数，得到 {self.input_scale}")
         if not self.hidden:
             raise ValueError("hidden 至少需要一层")
         if any(int(h) < 1 for h in self.hidden):
@@ -356,9 +363,12 @@ def build_snn_events(
     for name, shape in spec.param_shapes.items():
         inputs[name] = g.input(name, f32[shape])
 
+    x = inputs["x"]
+    if spec.input_scale != 1.0:
+        x = g.mul(x, g.constant(spec.input_scale, dtype=f32))
     seq: Sequence[Value] = [
         g.reshape(
-            g.slice(inputs["x"], dim=0, start=t, stop=t + 1),
+            g.slice(x, dim=0, start=t, stop=t + 1),
             shape=(spec.batch, spec.input_dim),
         )
         for t in range(spec.steps)
@@ -410,6 +420,8 @@ def build_snn_network(
     # ``reduce_sum``，与 ``mean_rate`` 逐位同义（按 t 递增累加后乘 1/T）。
     rows = spec.steps * spec.batch
     flat = g.reshape(inputs["x"], shape=(rows, spec.input_dim))
+    if spec.input_scale != 1.0:
+        flat = g.mul(flat, g.constant(spec.input_scale, dtype=f32))
     for i, width in enumerate(spec.hidden):
         width = int(width)
         pre = g.add(g.matmul(flat, inputs[f"l{i}_w"]), inputs[f"l{i}_b"])

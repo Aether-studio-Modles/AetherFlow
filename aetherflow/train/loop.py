@@ -484,6 +484,8 @@ class Trainer:
         self.backend = backend if backend is not None else ReferenceBackend()
         self.output = chosen
         self.steps = 0
+        # 最近一次 ``step(keep=...)`` 取回的状态输出（主机端副本）。
+        self.last_outputs: Dict[str, np.ndarray] = {}
         self.device_state = bool(device_state)
         self.grad_hook = grad_hook
         self.schedule = schedule
@@ -543,6 +545,9 @@ class Trainer:
         self._seg_stream: Optional[Any] = None
 
         self._outputs = list(zip(graph.outputs, outputs))
+        # 输出别名 -> 值的 SSA 名。整图执行按别名返回，分段执行按 SSA 名
+        # 返回（段的输出是子图里重建的值），``keep`` 统一用别名对外。
+        self._output_alias = {alias: value.name for value, alias in self._outputs}
         self._seed_name = "d" + chosen
         self._chosen = chosen
         self._loss_value = target
@@ -673,6 +678,7 @@ class Trainer:
         batch: Optional[Mapping[str, np.ndarray]] = None,
         *,
         weight: Optional[float] = None,
+        keep: Sequence[str] = (),
     ) -> float:
         """跑一步（前向、反向、更新）并返回这一步的损失。
 
@@ -681,9 +687,22 @@ class Trainer:
         （``float(mask.sum())``），这样窗口平均等于"按总有效 token 求均值"；
         变长样本与不同 padding 比例不会让某个微批被过度加权。缺省按 1 计，
         即逐个微批等权，与没有累积时的语义一致。
+
+        ``keep`` 列出额外要取回的前向输出（例如记忆池的 ``M`` / ``Z`` / ``W``）。
+        这些输出不参与反向，只做一次 D2H，放到 ``self.last_outputs`` 里。
+        把它们与下一步的 ``batch`` 合并喂回去，状态就能沿时间轴滚动：
+        图输入与输出用同一个名字即可，不需要另造一套状态接口。
         """
+        self.last_outputs = {}
+        if keep:
+            known = set(self.graph.output_names)
+            missing = [name for name in keep if name not in known]
+            if missing:
+                raise ValueError(
+                    f"keep 里的名字不是图输出: {missing}（可用: {sorted(known)}）"
+                )
         if self.device_state:
-            return float(self._step_device(batch, weight=weight))
+            return float(self._step_device(batch, weight=weight, keep=keep))
         feed = self._feed(batch)
         borrow = (
             (lambda segment: self._borrowed_params(feed, segment))
@@ -691,14 +710,26 @@ class Trainer:
             else None
         )
         if self._plan is None:
-            out = np.asarray(self.backend.execute(self.graph, feed)[self.output])
+            executed = self.backend.execute(self.graph, feed)
+            out = np.asarray(executed[self.output])
         else:
-            acts = self._plan.forward(self.backend, feed, on_segment=borrow)
-            out = np.asarray(acts[self._loss_value.name])
+            executed = self._plan.forward(self.backend, feed, on_segment=borrow)
+            out = np.asarray(executed[self._loss_value.name])
         if out.ndim != 0:
             raise ValueError(
                 f"训练目标必须是标量，输出 {self.output!r} 的形状是 {out.shape}"
             )
+        if keep:
+            # 整图执行按输出别名返回，分段执行按 SSA 名返回。
+            if self._plan is None:
+                picked = {name: executed[name] for name in keep}
+            else:
+                picked = {
+                    name: executed[self._output_alias[name]] for name in keep
+                }
+            self.last_outputs = {
+                name: np.array(arr, copy=True) for name, arr in picked.items()
+            }
         # BN 统计量属于"观察到的数据"，与这一步是否真的更新参数无关：
         # 累积窗口未满或 AMP 溢出跳过更新时，batch 统计量照样要进 EMA。
         self._observe_bn(feed)
@@ -723,7 +754,7 @@ class Trainer:
             # 可达性剪枝，未参与损失的图输出不进任何段的反向图。
             seeds = {self._loss_value.name: self._seed(out.dtype)}
             grads = self._plan.backward(
-                self.backend, feed, acts, seeds, on_segment=borrow
+                self.backend, feed, executed, seeds, on_segment=borrow
             )
         if self._update(grads, weight=weight):
             self._refresh_resident()
@@ -748,7 +779,9 @@ class Trainer:
         被推到调用方真正需要损失的时刻。
 
         主机态没有设备拷贝，返回的句柄是"已经完成"的，语义与 ``step`` 相同。
+        本方法不支持 ``keep``：状态回填需要同步 D2H，会打断这里的异步语义。
         """
+        self.last_outputs = {}
         if not self.device_state:
             return _HostCopy(self.step(batch, weight=weight))
         return self._step_device(batch, weight=weight)
@@ -1008,6 +1041,7 @@ class Trainer:
         self,
         batch: Optional[Mapping[str, np.ndarray]],
         weight: Optional[float] = None,
+        keep: Sequence[str] = (),
     ) -> _HostCopy:
         """参数留在显存的一步。整图与分段两种形态走同一条入口。"""
         feed = self.store.feed(dict(batch) if batch is not None else None)
@@ -1024,11 +1058,14 @@ class Trainer:
         else:
             data.update(self._rng_feed())
         if self._plan is None:
-            return self._step_device_whole(data, weight=weight)
-        return self._step_device_segments(data, weight=weight)
+            return self._step_device_whole(data, weight=weight, keep=keep)
+        return self._step_device_segments(data, weight=weight, keep=keep)
 
     def _step_device_whole(
-        self, data: Mapping[str, np.ndarray], weight: Optional[float] = None
+        self,
+        data: Mapping[str, np.ndarray],
+        weight: Optional[float] = None,
+        keep: Sequence[str] = (),
     ) -> _HostCopy:
         """整图版：数据上拷一次、前向与反向各 replay 一次。
 
@@ -1042,6 +1079,12 @@ class Trainer:
         # 拷贝由 replay 负责，所以直接传 host 数组即可。
         outs = self._fwd_plan.run_device({**data, **self._dev_params})
         loss = self._host_async(outs[self.output])
+        if keep:
+            # 状态输出与损失在同一张前向图里，run_device 返回时已写完好；
+            # 这里同步 D2H 一次。keep 默认空，不影响训练的异步流水。
+            self.last_outputs = {
+                name: self.backend.to_host(outs[name]) for name in keep
+            }
 
         # 反向图读的是前向刚写好的那批数据缓冲，不必再拷一遍。
         seeds = {**self._dev_data, **self._dev_params, **self._dev_seeds}
@@ -1096,7 +1139,10 @@ class Trainer:
     # -- 设备态 + 激活重算 -------------------------------------------
 
     def _step_device_segments(
-        self, data: Mapping[str, np.ndarray], weight: Optional[float] = None
+        self,
+        data: Mapping[str, np.ndarray],
+        weight: Optional[float] = None,
+        keep: Sequence[str] = (),
     ) -> _HostCopy:
         """分段版：每段各有一张前向图与一张反向图，全部共享同一条流。
 
@@ -1110,6 +1156,9 @@ class Trainer:
         # 异步拷贝；后面再读同一个数据输入的段直接拿已就位的显存缓冲。
         pending = dict(data)
         loss_dev = None
+        # 段输出用 SSA 名，keep 用图输出别名：先换算一次。
+        keep_names = {self._output_alias[name]: name for name in keep}
+        kept: Dict[str, _HostCopy] = {}
         for segment, plan in zip(segments, self._seg_fwd):
             feed = self._segment_feed(segment)
             for orig, local in segment.inputs:
@@ -1124,10 +1173,18 @@ class Trainer:
                 # 整体滞后一步，前向本身完全正确。
                 if orig == self._loss_value.name:
                     loss_dev = outs[local]
+                if orig in keep_names:
+                    # 与损失同一路处理：D2H 必须排在 seg_stream 上，否则会
+                    # 读到上一轮的缓冲（非阻塞流与默认流之间没有隐式同步）。
+                    kept[keep_names[orig]] = self._host_async(
+                        outs[local], self._seg_stream
+                    )
         loss = self._host_async(
             self._dev_acts[self._loss_value.name] if loss_dev is None else loss_dev,
             self._seg_stream,
         )
+        if keep:
+            self.last_outputs = {name: kept[name].value() for name in keep}
 
         # cotangent 与参数梯度都是"累加"出来的，每步先清零：不清零会读到
         # 上一轮的残留。损失输出的 cotangent 是 dL/dL = 1。

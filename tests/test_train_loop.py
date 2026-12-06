@@ -75,6 +75,74 @@ class TestTrainer(unittest.TestCase):
         self.assertFalse(np.allclose(store["w"], before))
         self.assertEqual(trainer.steps, 1)
 
+    def test_step_keeps_extra_outputs_for_state_rollover(self):
+        """``keep`` 取回的状态输出可以原样作为下一步的图输入。
+
+        MSM 的记忆池要跨 step 滚动：``M/Z/W`` 作为图输入喂进来，更新后的
+        状态作为图输出取回去。这里用 ``s_next = s + 1`` 验证同一名字的
+        输入输出真的接上了，而不是每步都从零重新开始。
+        """
+        g = Graph("state")
+        s = g.input("s", f32[3])
+        w = g.input("w", f32[3])
+        diff = g.sub(s, w)
+        g.output(g.reduce_sum(g.mul(diff, diff), axis=0, keepdims=False), "loss")
+        g.output(g.add(s, g.constant(1.0, dtype=f32, shape=(3,))), "s_next")
+        store = ParameterStore({"w": np.zeros(3, dtype=np.float32)})
+        trainer = Trainer(g, store, SGD(store.arrays(), lr=0.1), output="loss")
+
+        state = np.zeros(3, dtype=np.float32)
+        seen = []
+        for _ in range(2):
+            trainer.step({"s": state}, keep=("s_next",))
+            state = trainer.last_outputs["s_next"].copy()
+            seen.append(state.copy())
+        np.testing.assert_array_equal(seen[0], np.ones(3, dtype=np.float32))
+        np.testing.assert_array_equal(seen[1], np.full(3, 2.0, dtype=np.float32))
+
+        # 下一条不带 keep 的 step 必须清空，避免调用方读到上一步的旧状态。
+        trainer.step({"s": state})
+        self.assertEqual(trainer.last_outputs, {})
+
+    def test_keep_rejects_names_that_are_not_graph_outputs(self):
+        x, t = _data(n=8)
+        g = _graph()
+        store = ParameterStore.from_graph(g, exclude=("x", "t"), seed=0)
+        trainer = Trainer(g, store, SGD(store.arrays(), lr=0.1))
+        with self.assertRaises(ValueError):
+            trainer.step({"x": x, "t": t}, keep=("nope",))
+        self.assertEqual(trainer.last_outputs, {})
+
+    def test_step_keeps_outputs_with_segmented_forward(self):
+        """分段前向同样能把图输出取回来（边界值里本来就有它们）。"""
+        g = Graph("seg")
+        x = g.input("x", f32[4, 6])
+        t = g.input("t", f32[4, 1])
+        w1 = g.input("w1", f32[6, 8])
+        b1 = g.input("b1", f32[8])
+        w2 = g.input("w2", f32[8, 1])
+        b2 = g.input("b2", f32[1])
+        h = g.relu(g.add(g.matmul(x, w1), b1))
+        pred = g.add(g.matmul(h, w2), b2)
+        g.output(mse(g, pred, t), "loss")
+        g.output(pred, "pred")
+        store = ParameterStore.from_graph(g, exclude=("x", "t"), seed=1)
+        trainer = Trainer(
+            g, store, SGD(store.arrays(), lr=0.1), output="loss", segments=2
+        )
+        rng = np.random.default_rng(4)
+        xs = rng.normal(size=(4, 6)).astype(np.float32)
+        ts = rng.normal(size=(4, 1)).astype(np.float32)
+
+        # keep 取回的是这一步**更新前**的前向值，所以先快照参数。
+        before = {name: store[name].copy() for name in store.names}
+        trainer.step({"x": xs, "t": ts}, keep=("pred",))
+        want = (
+            np.maximum(xs @ before["w1"] + before["b1"], 0.0) @ before["w2"]
+            + before["b2"]
+        )
+        np.testing.assert_allclose(trainer.last_outputs["pred"], want, rtol=1e-6)
+
     def test_non_scalar_output_is_rejected(self):
         g = Graph("vec")
         x = g.input("x", f32[4])
