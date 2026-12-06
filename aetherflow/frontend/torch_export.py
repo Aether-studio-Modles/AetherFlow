@@ -203,6 +203,30 @@ def _int_pair(value: Any, name: str) -> Optional[tuple]:
     raise UnsupportedOperatorError(f"{name} 必须是 int 或长度 2 的序列，收到 {value!r}")
 
 
+def _int_spatial(value: Any, rank: int, name: str) -> Optional[tuple]:
+    """把 aten 的空间属性规范成 ``rank`` 元组；空列表表示"用默认值"。
+
+    conv1d/conv3d 的 stride/padding/dilation 在 ATen 里分别是一元/三元列表，
+    但模型导出成标量或单元素列表也很常见，三种写法都要认。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise UnsupportedOperatorError(f"{name} 不能是 bool")
+    if isinstance(value, int):
+        return (value,) * rank
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return None
+        if len(value) == 1:
+            return (int(value[0]),) * rank
+        if len(value) == rank:
+            return tuple(int(v) for v in value)
+    raise UnsupportedOperatorError(
+        f"{name} 必须是 int 或长度 {rank} 的序列，收到 {value!r}"
+    )
+
+
 def _nonconstant_pad_axis(
     g: Graph, x: Value, dim: int, before: int, after: int, mode: str, node_name: str
 ) -> Value:
@@ -450,17 +474,33 @@ def import_exported(
 
 
 def _conv2d(g: Graph, node: Any, args: List[Any], a, n) -> Value:
-    """``aten.conv2d`` / ``aten.convolution`` -> IR 的 ``conv2d``。
+    """``aten.conv1d/2d/3d`` / ``aten.convolution`` -> IR 的 ``convNd``。
 
-    两者的参数表不同：``convolution`` 在 dilation 之后还带 ``transposed`` /
-    ``output_padding``，且 groups 在最后。转置卷积不引入第二套卷积语义，
-    直接落到 ``conv2d_input_grad``（见 ``_conv_transpose2d``）。
+    三者的参数表相同，只有空间维数不同（输入秩 3/4/5）。``convolution`` 在
+    dilation 之后还带 ``transposed`` / ``output_padding``，且 groups 在最后。
+    转置卷积不引入第二套卷积语义，直接落到 ``conv2d_input_grad``
+    （见 ``_conv_transpose2d``）；转置只支持 2D。
+
+    按输入秩选择 IR 算子，而不是按 target：同一个 ``convolution`` 节点可以
+    是一维、二维或三维，target 里看不出来。
     """
+    x = a(0)
+    rank = x.type.rank
+    if rank not in (3, 4, 5):
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的卷积输入是秩 {rank}；只支持 1D/2D/3D（秩 3/4/5）"
+        )
+    spatial = rank - 2
+
     if str(node.target) == "aten.convolution.default":
         transposed = bool(n(6))
         output_padding = _int_pair(n(7), "output_padding") if len(args) > 7 else None
         stride, padding, dilation, groups = n(3), n(4), n(5), int(n(8))
         if transposed:
+            if rank != 4:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的转置卷积是秩 {rank}；转置卷积目前只支持 2D"
+                )
             return _conv_transpose2d(
                 g, node, args, a, stride, padding, dilation,
                 output_padding or (0, 0), groups,
@@ -475,13 +515,12 @@ def _conv2d(g: Graph, node: Any, args: List[Any], a, n) -> Value:
         dilation = n(5) if len(args) > 5 else None
         groups = int(n(6)) if len(args) > 6 else 1
 
-    x = a(0)
     w = a(1)
     attrs: Dict[str, Any] = {"groups": groups}
     for key, value in (
-        ("stride", _int_pair(stride, "stride")),
-        ("padding", _int_pair(padding, "padding")),
-        ("dilation", _int_pair(dilation, "dilation")),
+        ("stride", _int_spatial(stride, spatial, "stride")),
+        ("padding", _int_spatial(padding, spatial, "padding")),
+        ("dilation", _int_spatial(dilation, spatial, "dilation")),
     ):
         if value is not None:
             attrs[key] = value
@@ -489,7 +528,37 @@ def _conv2d(g: Graph, node: Any, args: List[Any], a, n) -> Value:
     inputs = [x, w]
     if len(args) > 2 and args[2] is not None:
         inputs.append(a(2))
-    return g.add_node("conv2d", inputs, attrs)
+    return g.add_node({3: "conv1d", 4: "conv2d", 5: "conv3d"}[rank], inputs, attrs)
+
+
+def _einsum(
+    g: Graph, node: Any, args: List[Any], kwargs: Dict[str, Any], env: Dict[str, Any]
+) -> Value:
+    """``aten.einsum`` -> IR 的 ``einsum``。
+
+    ATen 的参数顺序是 ``(equation, operands)``：equation 是字符串字面量，
+    operands 是 FX 节点组成的列表——不是位置化的张量参数，所以不能用 ``a``
+    逐个取。两种写成关键字的形态也一并接受。
+    """
+    equation = _aten_arg(args, kwargs, 0, "equation", None)
+    operands = _aten_arg(args, kwargs, 1, "operands", None)
+    if not isinstance(equation, str):
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 einsum 缺少方程字符串，得到 {equation!r}"
+        )
+    if not isinstance(operands, (list, tuple)) or not operands:
+        raise UnsupportedOperatorError(
+            f"节点 {node.name} 的 einsum 需要至少 1 个操作数，得到 {operands!r}"
+        )
+    values = []
+    for item in operands:
+        value = env.get(getattr(item, "name", ""))
+        if not isinstance(value, Value):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 einsum 操作数 {item!r} 不是图内的值"
+            )
+        values.append(value)
+    return g.add_node("einsum", values, {"equation": equation})
 
 
 def _conv_transpose2d(
@@ -2261,17 +2330,14 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
                 f"节点 {node.name} 的 one_hot num_classes={num_classes}；"
                 "负数需要读数据最大值，静态 IR 无法表达"
             )
-        classes = g.add_node(
-            "constant",
-            [],
-            {
-                "dtype": DType.I32,
-                "shape": (num_classes,),
-                "data": list(range(num_classes)),
-            },
-        )
-        expanded = g.reshape(x, shape=tuple(x.type.shape) + (1,))
-        return g.cast(g.eq(expanded, classes), dtype=DType.I32)
+        # 直接落到 IR 的 one_hot：与 constant+eq+cast 的展开相比，它是一条
+        # 语义明确的算子（越界检查、i32 输出都在算子层），也少两个中间节点。
+        if x.type.dtype is not DType.I32:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 one_hot 下标是 {x.type.dtype.value}；"
+                "IR 的 one_hot 只接受 i32 下标（torch 导入时 int64 会被收窄）"
+            )
+        return g.add_node("one_hot", [x], {"num_classes": num_classes})
 
     if target == "aten.index_select.default":
         _reject_unknown_kwargs(node, kwargs, {"dim"})
@@ -4181,8 +4247,16 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         y = g.matmul(x, g.transpose(w, perm=(1, 0)))
         return g.add(y, bias) if bias is not None else y
 
-    if target in ("aten.conv2d.default", "aten.convolution.default"):
+    if target in (
+        "aten.conv1d.default",
+        "aten.conv2d.default",
+        "aten.conv3d.default",
+        "aten.convolution.default",
+    ):
         return _conv2d(g, node, args, a, n)
+
+    if target == "aten.einsum.default":
+        return _einsum(g, node, args, kwargs, env)
 
     if target == "aten.conv_transpose2d.input":
         # 参数表与 convolution 不同：bias 之后是 stride/padding/output_padding，

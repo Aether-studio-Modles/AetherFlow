@@ -3894,7 +3894,9 @@ def _nhwc_type(t: TensorType) -> TensorType:
     return TensorType(t.dtype, (n, h, w, c))
 
 
-def _conv_out_dim(size: Dim, kernel: int, stride: int, padding: int, dilation: int) -> Dim:
+def _conv_out_dim(
+    size: Dim, kernel: int, stride: int, padding: int, dilation: int, op_name: str = "conv2d"
+) -> Dim:
     """NCHW 单个空间维的输出长度。
 
     静态维按定义式 ``floor((size + 2p - span) / stride) + 1`` 计算。
@@ -3914,7 +3916,8 @@ def _conv_out_dim(size: Dim, kernel: int, stride: int, padding: int, dilation: i
     out = (int(size) + 2 * padding - span) // stride + 1
     if out <= 0:
         raise ValueError(
-            f"conv2d 输出尺寸非法: 输入 {size}、有效核 {span}、padding {padding}、stride {stride}"
+            f"{op_name} 输出尺寸非法: 输入 {size}、有效核 {span}、"
+            f"padding {padding}、stride {stride}"
         )
     return out
 
@@ -4061,6 +4064,450 @@ register(
         doc="二维交叉相关：layout='nchw'（默认）时 x(N,C,H,W)，layout='nhwc' 时"
         " x(N,H,W,C)；weight 恒为 (O,C/groups,kh,kw)，输出布局与 x 一致。"
         "attrs 另有 stride/padding/dilation 二元组与 groups（groups>1 即分组卷积）",
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 一维 / 三维卷积
+#
+# conv2d 的实现保持原样（已有大量对拍用例锁定它），这里新增一份空间维无关
+# 的实现给 conv1d / conv3d 共用。语义与 conv2d 完全一致：交叉相关（不翻转
+# 核）、分组按输入/输出通道切分、bias 加在输出通道上。
+# ---------------------------------------------------------------------------
+
+
+def _spatial_tuple(value, rank: int, name: str) -> Tuple[int, ...]:
+    """把 int 或 ``rank`` 元组规范成空间参数（JSON 往返后 tuple 变 list）。"""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} 不能是 bool")
+    if isinstance(value, int):
+        return (value,) * rank
+    if isinstance(value, (tuple, list)) and len(value) == rank:
+        return tuple(int(v) for v in value)
+    raise TypeError(f"{name} 必须是 int 或 {rank} 元组，得到 {value!r}")
+
+
+def _conv_geometry_nd(attrs: dict, rank: int, op_name: str):
+    strides = _spatial_tuple(attrs.get("stride", 1), rank, "stride")
+    paddings = _spatial_tuple(attrs.get("padding", 0), rank, "padding")
+    dilations = _spatial_tuple(attrs.get("dilation", 1), rank, "dilation")
+    if any(s < 1 for s in strides) or any(d < 1 for d in dilations):
+        raise ValueError(
+            f"{op_name} 的 stride/dilation 必须 >= 1，得到 {strides} 与 {dilations}"
+        )
+    if any(p < 0 for p in paddings):
+        raise ValueError(f"{op_name} 的 padding 必须 >= 0，得到 {paddings}")
+    return strides, paddings, dilations
+
+
+def _infer_conv_nd(
+    inputs: Tuple[TensorType, ...], attrs: dict, op_name: str, rank: int
+) -> TensorType:
+    """一维/三维卷积的类型推导，几何与校验规则与 conv2d 保持一致。"""
+    want = rank + 2
+    if len(inputs) not in (2, 3):
+        raise ValueError(
+            f"{op_name} 需要 2 或 3 个输入（x, weight[, bias]），得到 {len(inputs)}"
+        )
+    x, weight = inputs[0], inputs[1]
+    if x.rank != want or weight.rank != want:
+        raise ValueError(
+            f"{op_name} 要求 x/weight 都是秩 {want}，得到 {x.rank} 与 {weight.rank}"
+        )
+    if x.dtype != weight.dtype:
+        raise TypeError(
+            f"{op_name} 要求 x 与 weight 的 dtype 一致，得到 "
+            f"{x.dtype.value} 与 {weight.dtype.value}"
+        )
+
+    groups = int(attrs.get("groups", 1))
+    if groups < 1:
+        raise ValueError(f"{op_name} 的 groups 必须 >= 1，得到 {groups}")
+
+    strides, paddings, dilations = _conv_geometry_nd(attrs, rank, op_name)
+
+    n, c = x.shape[0], x.shape[1]
+    o, cg = weight.shape[0], weight.shape[1]
+    kshape = weight.shape[2:]
+    if any(not isinstance(k, int) for k in kshape):
+        raise ValueError(f"{op_name} 的卷积核尺寸必须静态已知，得到 {kshape}")
+    if isinstance(o, int) and o % groups != 0:
+        raise ValueError(f"{op_name} 输出通道 {o} 不能被 groups={groups} 整除")
+    if isinstance(c, int) and isinstance(cg, int):
+        if c % groups != 0:
+            raise ValueError(f"{op_name} 输入通道 {c} 不能被 groups={groups} 整除")
+        if cg != c // groups:
+            raise ValueError(
+                f"{op_name} 权重通道 {cg} 应等于 输入通道/groups = {c // groups}"
+            )
+    elif not isinstance(c, int) and not isinstance(cg, int) and groups == 1 and c != cg:
+        raise ValueError(f"{op_name} 输入通道符号 {c} 与权重通道符号 {cg} 不一致")
+
+    out = [n, o]
+    for i in range(rank):
+        out.append(
+            _conv_out_dim(
+                x.shape[2 + i], kshape[i], strides[i], paddings[i], dilations[i], op_name
+            )
+        )
+
+    if len(inputs) == 3:
+        bias = inputs[2]
+        if bias.rank != 1:
+            raise ValueError(f"{op_name} 的 bias 必须是秩 1，得到秩 {bias.rank}")
+        if bias.dtype != x.dtype:
+            raise TypeError(
+                f"{op_name} 要求 bias 与 x 的 dtype 一致，得到 "
+                f"{bias.dtype.value} 与 {x.dtype.value}"
+            )
+        if isinstance(bias.shape[0], int) and isinstance(o, int) and bias.shape[0] != o:
+            raise ValueError(f"{op_name} bias 长度 {bias.shape[0]} 与输出通道 {o} 不一致")
+
+    return TensorType(x.dtype, tuple(out))
+
+
+def _conv_nd_cross(x, weight, strides, paddings, dilations) -> np.ndarray:
+    """单组任意空间维的交叉相关；调用方保证通道数与 groups 已切好。"""
+    rank = len(strides)
+    n = x.shape[0]
+    o = weight.shape[0]
+    kshape = weight.shape[2:]
+    spatial = [
+        (x.shape[2 + i] + 2 * paddings[i] - dilations[i] * (kshape[i] - 1) - 1)
+        // strides[i]
+        + 1
+        for i in range(rank)
+    ]
+    letters = "dhw"[:rank]
+    out = np.zeros((n, o, *spatial), dtype=np.result_type(x.dtype, weight.dtype))
+    padded = (
+        np.pad(x, [(0, 0), (0, 0)] + [(p, p) for p in paddings])
+        if any(paddings)
+        else x
+    )
+    for offsets in np.ndindex(*kshape):
+        index = tuple(
+            slice(off * dil, off * dil + st * (size - 1) + 1, st)
+            for off, dil, st, size in zip(offsets, dilations, strides, spatial)
+        )
+        patch = padded[(slice(None), slice(None), *index)]
+        out += np.einsum(
+            f"nc{letters},oc->no{letters}",
+            patch,
+            weight[(slice(None), slice(None), *offsets)],
+        )
+    return out
+
+
+def _ref_conv_nd(args: List[np.ndarray], attrs: dict, op_name: str, rank: int):
+    x, weight = args[0], args[1]
+    strides, paddings, dilations = _conv_geometry_nd(attrs, rank, op_name)
+    groups = int(attrs.get("groups", 1))
+    if groups == 1:
+        out = _conv_nd_cross(x, weight, strides, paddings, dilations)
+    else:
+        c, o = x.shape[1], weight.shape[0]
+        cg, og = c // groups, o // groups
+        parts = [
+            _conv_nd_cross(
+                x[:, gi * cg : (gi + 1) * cg],
+                weight[gi * og : (gi + 1) * og],
+                strides,
+                paddings,
+                dilations,
+            )
+            for gi in range(groups)
+        ]
+        out = np.concatenate(parts, axis=1)
+    if len(args) > 2:
+        out += args[2].reshape((1, -1) + (1,) * rank)
+    return out
+
+
+def _infer_conv_nd_input_grad(
+    inputs: Tuple[TensorType, ...], attrs: dict, op_name: str, rank: int
+) -> TensorType:
+    dy, weight = inputs
+    want = rank + 2
+    if dy.rank != want or weight.rank != want:
+        raise ValueError(
+            f"{op_name} 要求 dy/weight 都是秩 {want}，得到 {dy.rank} 与 {weight.rank}"
+        )
+    if dy.dtype != weight.dtype:
+        raise TypeError(
+            f"{op_name} 要求 dy 与 weight dtype 一致，得到 "
+            f"{dy.dtype.value} 与 {weight.dtype.value}"
+        )
+    shape = _as_shape(attrs["input_shape"])
+    if len(shape) != want:
+        raise ValueError(f"{op_name} 的 input_shape 必须是 {want} 维，得到 {shape}")
+    groups = int(attrs.get("groups", 1))
+    if groups < 1:
+        raise ValueError(f"{op_name} 的 groups 必须 >= 1，得到 {groups}")
+    c, cw = shape[1], weight.shape[1]
+    if isinstance(c, int) and isinstance(cw, int) and cw * groups != c:
+        raise ValueError(
+            f"{op_name} 的权重通道 {cw} * groups={groups} 与 "
+            f"input_shape 通道 {c} 不一致"
+        )
+    return TensorType(dy.dtype, shape)
+
+
+def _conv_nd_input_grad_single(
+    dy, weight, n, c, in_spatial, strides, paddings, dilations
+) -> np.ndarray:
+    rank = len(strides)
+    kshape = weight.shape[2:]
+    out_spatial = dy.shape[2:]
+    letters = "dhw"[:rank]
+    padded = np.zeros(
+        (n, c, *[size + 2 * pad for size, pad in zip(in_spatial, paddings)]),
+        dtype=dy.dtype,
+    )
+    for offsets in np.ndindex(*kshape):
+        contrib = np.einsum(
+            f"no{letters},oc->nc{letters}",
+            dy,
+            weight[(slice(None), slice(None), *offsets)],
+        )
+        index = tuple(
+            slice(off * dil, off * dil + st * (size - 1) + 1, st)
+            for off, dil, st, size in zip(offsets, dilations, strides, out_spatial)
+        )
+        padded[(slice(None), slice(None), *index)] += contrib
+    return padded[
+        (slice(None), slice(None), *[slice(p, p + s) for p, s in zip(paddings, in_spatial)])
+    ]
+
+
+def _ref_conv_nd_input_grad(
+    args: List[np.ndarray], attrs: dict, op_name: str, rank: int
+) -> np.ndarray:
+    """卷积对输入的梯度：就是逐 ``(k, out)`` 位置的散射累加。"""
+    dy, weight = args[0], args[1]
+    strides, paddings, dilations = _conv_geometry_nd(attrs, rank, op_name)
+    shape = tuple(int(v) for v in _as_shape(attrs["input_shape"]))
+    n, c = shape[0], shape[1]
+    in_spatial = shape[2:]
+    groups = int(attrs.get("groups", 1))
+    cw = weight.shape[1]
+    if cw * groups != c:
+        raise ValueError(
+            f"{op_name} 的权重通道 {cw} * groups={groups} 与 "
+            f"input_shape 通道 {c} 不一致"
+        )
+    if groups == 1:
+        return _conv_nd_input_grad_single(
+            dy, weight, n, c, in_spatial, strides, paddings, dilations
+        )
+    og = weight.shape[0] // groups
+    parts = [
+        _conv_nd_input_grad_single(
+            dy[:, gi * og : (gi + 1) * og],
+            weight[gi * og : (gi + 1) * og],
+            n,
+            cw,
+            in_spatial,
+            strides,
+            paddings,
+            dilations,
+        )
+        for gi in range(groups)
+    ]
+    return np.concatenate(parts, axis=1)
+
+
+def _infer_conv_nd_weight_grad(
+    inputs: Tuple[TensorType, ...], attrs: dict, op_name: str, rank: int
+) -> TensorType:
+    x, dy = inputs
+    want = rank + 2
+    if x.rank != want or dy.rank != want:
+        raise ValueError(
+            f"{op_name} 要求 x/dy 都是秩 {want}，得到 {x.rank} 与 {dy.rank}"
+        )
+    shape = _as_shape(attrs["weight_shape"])
+    if len(shape) != want:
+        raise ValueError(f"{op_name} 的 weight_shape 必须是 {want} 维，得到 {shape}")
+    groups = int(attrs.get("groups", 1))
+    if groups < 1:
+        raise ValueError(f"{op_name} 的 groups 必须 >= 1，得到 {groups}")
+    c, cw = x.shape[1], shape[1]
+    if isinstance(c, int) and isinstance(cw, int) and cw * groups != c:
+        raise ValueError(
+            f"{op_name} 的 x 通道 {c} 与 weight_shape 通道 {cw} * groups={groups} 不一致"
+        )
+    return TensorType(x.dtype, shape)
+
+
+def _conv_nd_weight_grad_single(
+    x, dy, o, kshape, strides, paddings, dilations
+) -> np.ndarray:
+    rank = len(strides)
+    c = x.shape[1]
+    out_spatial = dy.shape[2:]
+    letters = "dhw"[:rank]
+    padded = (
+        np.pad(x, [(0, 0), (0, 0)] + [(p, p) for p in paddings])
+        if any(paddings)
+        else x
+    )
+    dw_out = np.zeros((o, c, *kshape), dtype=x.dtype)
+    for offsets in np.ndindex(*kshape):
+        index = tuple(
+            slice(off * dil, off * dil + st * (size - 1) + 1, st)
+            for off, dil, st, size in zip(offsets, dilations, strides, out_spatial)
+        )
+        patch = padded[(slice(None), slice(None), *index)]
+        dw_out[(slice(None), slice(None), *offsets)] = np.einsum(
+            f"no{letters},nc{letters}->oc", dy, patch
+        )
+    return dw_out
+
+
+def _ref_conv_nd_weight_grad(
+    args: List[np.ndarray], attrs: dict, op_name: str, rank: int
+) -> np.ndarray:
+    x, dy = args[0], args[1]
+    strides, paddings, dilations = _conv_geometry_nd(attrs, rank, op_name)
+    shape = tuple(int(v) for v in _as_shape(attrs["weight_shape"]))
+    o, c = shape[0], shape[1]
+    kshape = shape[2:]
+    groups = int(attrs.get("groups", 1))
+    if dy.shape[1] != o:
+        raise ValueError(
+            f"{op_name} 的 dy 通道 {dy.shape[1]} 与 weight_shape 输出通道 {o} 不一致"
+        )
+    if groups == 1:
+        return _conv_nd_weight_grad_single(
+            x, dy, o, kshape, strides, paddings, dilations
+        )
+    og = o // groups
+    parts = [
+        _conv_nd_weight_grad_single(
+            x[:, gi * c : (gi + 1) * c],
+            dy[:, gi * og : (gi + 1) * og],
+            og,
+            kshape,
+            strides,
+            paddings,
+            dilations,
+        )
+        for gi in range(groups)
+    ]
+    return np.concatenate(parts, axis=0)
+
+
+def _infer_conv1d(inputs, attrs):
+    return _infer_conv_nd(inputs, attrs, "conv1d", 1)
+
+
+def _infer_conv3d(inputs, attrs):
+    return _infer_conv_nd(inputs, attrs, "conv3d", 3)
+
+
+def _ref_conv1d(args, attrs):
+    return _ref_conv_nd(args, attrs, "conv1d", 1)
+
+
+def _ref_conv3d(args, attrs):
+    return _ref_conv_nd(args, attrs, "conv3d", 3)
+
+
+def _infer_conv1d_input_grad(inputs, attrs):
+    return _infer_conv_nd_input_grad(inputs, attrs, "conv1d_input_grad", 1)
+
+
+def _infer_conv3d_input_grad(inputs, attrs):
+    return _infer_conv_nd_input_grad(inputs, attrs, "conv3d_input_grad", 3)
+
+
+def _infer_conv1d_weight_grad(inputs, attrs):
+    return _infer_conv_nd_weight_grad(inputs, attrs, "conv1d_weight_grad", 1)
+
+
+def _infer_conv3d_weight_grad(inputs, attrs):
+    return _infer_conv_nd_weight_grad(inputs, attrs, "conv3d_weight_grad", 3)
+
+
+def _ref_conv1d_input_grad(args, attrs):
+    return _ref_conv_nd_input_grad(args, attrs, "conv1d_input_grad", 1)
+
+
+def _ref_conv3d_input_grad(args, attrs):
+    return _ref_conv_nd_input_grad(args, attrs, "conv3d_input_grad", 3)
+
+
+def _ref_conv1d_weight_grad(args, attrs):
+    return _ref_conv_nd_weight_grad(args, attrs, "conv1d_weight_grad", 1)
+
+
+def _ref_conv3d_weight_grad(args, attrs):
+    return _ref_conv_nd_weight_grad(args, attrs, "conv3d_weight_grad", 3)
+
+
+_CONV_GEOMETRY_SCHEMA = ("stride", "padding", "dilation", "groups")
+
+register(
+    Op(
+        name="conv1d",
+        infer=_infer_conv1d,
+        reference=_ref_conv1d,
+        attrs_schema=("stride", "padding", "dilation", "groups"),
+        doc="一维交叉相关：x(N,C,L)，weight(O,C/groups,k)，输出 (N,O,L')。"
+        "stride/padding/dilation 是 int 或一元组；语义与 conv2d 一致（不翻转核）",
+    )
+)
+
+register(
+    Op(
+        name="conv3d",
+        infer=_infer_conv3d,
+        reference=_ref_conv3d,
+        attrs_schema=("stride", "padding", "dilation", "groups"),
+        doc="三维交叉相关：x(N,C,D,H,W)，weight(O,C/groups,kd,kh,kw)，"
+        "输出 (N,O,D',H',W')；语义与 conv2d 一致（不翻转核）",
+    )
+)
+
+register(
+    Op(
+        name="conv1d_input_grad",
+        infer=_infer_conv1d_input_grad,
+        reference=_ref_conv1d_input_grad,
+        attrs_schema=("input_shape",) + _CONV_GEOMETRY_SCHEMA,
+        doc="conv1d 对 x 的梯度：dy 与 w(O,C/groups,k) -> dx，形状等于 input_shape",
+    )
+)
+
+register(
+    Op(
+        name="conv1d_weight_grad",
+        infer=_infer_conv1d_weight_grad,
+        reference=_ref_conv1d_weight_grad,
+        attrs_schema=("weight_shape",) + _CONV_GEOMETRY_SCHEMA,
+        doc="conv1d 对权重的梯度：x 与 dy -> dw，形状等于 weight_shape",
+    )
+)
+
+register(
+    Op(
+        name="conv3d_input_grad",
+        infer=_infer_conv3d_input_grad,
+        reference=_ref_conv3d_input_grad,
+        attrs_schema=("input_shape",) + _CONV_GEOMETRY_SCHEMA,
+        doc="conv3d 对 x 的梯度：形状等于 input_shape",
+    )
+)
+
+register(
+    Op(
+        name="conv3d_weight_grad",
+        infer=_infer_conv3d_weight_grad,
+        reference=_ref_conv3d_weight_grad,
+        attrs_schema=("weight_shape",) + _CONV_GEOMETRY_SCHEMA,
+        doc="conv3d 对权重的梯度：形状等于 weight_shape",
     )
 )
 
@@ -7520,5 +7967,147 @@ register(
         "形状 ``(..., n) -> (..., n//2+1)``，dtype 由 f32/f64 变成 c64/c128。"
         "只保留非负频率那一半，因为实序列的谱是共轭对称的；多维形态等价于 "
         "numpy 的 ``rfftn``。反向同样不提供 VJP。",
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# one_hot / einsum
+# ---------------------------------------------------------------------------
+
+
+def _infer_one_hot(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    if len(inputs) != 1:
+        raise ValueError(f"one_hot 需要 1 个输入（下标），得到 {len(inputs)}")
+    x = inputs[0]
+    if x.dtype != DType.I32:
+        raise TypeError(f"one_hot 的下标必须是 i32，得到 {x.dtype.value}")
+    num_classes = attrs.get("num_classes")
+    if isinstance(num_classes, bool) or not isinstance(num_classes, int):
+        raise TypeError(f"one_hot 的 num_classes 必须是整数，得到 {num_classes!r}")
+    if num_classes < 1:
+        raise ValueError(f"one_hot 的 num_classes 必须 >= 1，得到 {num_classes}")
+    return TensorType(DType.I32, tuple(x.shape) + (num_classes,))
+
+
+def _ref_one_hot(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """``out[i..., c] = 1`` 当且仅当 ``indices[i...] == c``。
+
+    越界下标直接报错（PyTorch 也报错）。这里不做 clamp：静默把越界下标
+    折回某个类别会让"标签错了"变成"看起来在训练"。
+    """
+    idx = np.asarray(args[0])
+    num_classes = int(attrs["num_classes"])
+    if idx.size:
+        lo, hi = int(idx.min()), int(idx.max())
+        if lo < 0 or hi >= num_classes:
+            raise ValueError(
+                f"one_hot 下标越界: [{lo}, {hi}] 不在 [0, {num_classes})"
+            )
+    out = np.zeros(tuple(idx.shape) + (num_classes,), dtype=np.int32)
+    if idx.size:
+        flat = out.reshape(-1, num_classes)
+        flat[np.arange(idx.size), idx.reshape(-1)] = 1
+    return out
+
+
+register(
+    Op(
+        name="one_hot",
+        infer=_infer_one_hot,
+        reference=_ref_one_hot,
+        attrs_schema=("num_classes",),
+        doc="把 i32 下标变成 i32 的 one-hot：形状 ``(...) -> (..., num_classes)``。"
+        "输出用 i32 而不是 torch 的 i64——IR 只有 i32 一种整型，"
+        "下游按需 cast 成浮点。越界下标报错，不 clamp。",
+    )
+)
+
+
+_EINSUM_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _parse_einsum_equation(equation, n_operands: int):
+    """解析并校验 einsum 的显式下标式。
+
+    第一版只接受"显式 ``->``、无省略号、每个操作数内下标不重复"的子集：
+    隐式输出顺序和省略号在参考实现里都依赖 numpy 的特定规则，写成显式
+    形式能避免"同一个式子在不同框架里求和顺序不同"；重复下标（对角/迹）
+    的反向需要额外的索引变换，先明确拒绝而不是给出一个可能错的规则。
+    """
+    if not isinstance(equation, str):
+        raise TypeError(f"einsum 的 equation 必须是字符串，得到 {equation!r}")
+    if "..." in equation:
+        raise ValueError("einsum 暂不支持省略号，请把每个下标写全")
+    if "->" not in equation:
+        raise ValueError("einsum 必须显式写出 '->'（隐式输出顺序容易读错）")
+    lhs, out = equation.split("->")
+    if "->" in out:
+        raise ValueError(f"einsum 的 equation 只能有一个 '->'，得到 {equation!r}")
+    terms = lhs.split(",")
+    if len(terms) != n_operands:
+        raise ValueError(
+            f"einsum 的下标式有 {len(terms)} 个操作数，实际收到 {n_operands} 个输入"
+        )
+    for term in terms:
+        bad = [ch for ch in term if ch not in _EINSUM_LETTERS]
+        if bad:
+            raise ValueError(f"einsum 的下标只能是字母，得到 {bad}（式: {equation!r}）")
+        if len(set(term)) != len(term):
+            raise ValueError(
+                f"einsum 暂不支持同一操作数内的重复下标（对角/迹）：{term!r}"
+            )
+    bad = [ch for ch in out if ch not in _EINSUM_LETTERS]
+    if bad:
+        raise ValueError(f"einsum 的输出下标只能是字母，得到 {bad}")
+    if len(set(out)) != len(out):
+        raise ValueError(f"einsum 的输出下标不能重复，得到 {out!r}")
+    present = {ch for term in terms for ch in term}
+    extra = [ch for ch in out if ch not in present]
+    if extra:
+        raise ValueError(f"einsum 的输出下标 {extra} 不在任何输入里")
+    return terms, out
+
+
+def _infer_einsum(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    if not inputs:
+        raise ValueError("einsum 至少需要 1 个输入")
+    terms, out = _parse_einsum_equation(attrs.get("equation"), len(inputs))
+    dims: Dict[str, Dim] = {}
+    for term, t in zip(terms, inputs):
+        if t.rank != len(term):
+            raise ValueError(
+                f"einsum 的下标 {term!r} 有 {len(term)} 个，但该输入是秩 {t.rank}"
+            )
+        for label, dim in zip(term, t.shape):
+            if label in dims and dims[label] != dim:
+                raise ValueError(
+                    f"einsum 的下标 {label!r} 对应两个不同长度："
+                    f"{dims[label]} 与 {dim}"
+                )
+            dims[label] = dim
+    dtypes = {t.dtype for t in inputs}
+    if len(dtypes) != 1:
+        raise TypeError(
+            f"einsum 要求全部操作数 dtype 一致，得到 {sorted(d.value for d in dtypes)}"
+        )
+    return TensorType(inputs[0].dtype, tuple(dims[label] for label in out))
+
+
+def _ref_einsum(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """显式下标一次性交给 numpy；``optimize=False`` 保证求和顺序确定。"""
+    return np.einsum(attrs["equation"], *args, optimize=False)
+
+
+register(
+    Op(
+        name="einsum",
+        infer=_infer_einsum,
+        reference=_ref_einsum,
+        attrs_schema=("equation",),
+        doc="显式下标的爱因斯坦求和（1–2 个操作数）：不支持省略号、"
+        "不支持同一操作数内重复下标、必须写出 '->'。"
+        "覆盖 ``bthd,thdq->bthq`` / ``bhqd,bhkd->bhqk`` 这类常见收缩，"
+        "不必先 transpose+reshape 再 matmul。",
     )
 )

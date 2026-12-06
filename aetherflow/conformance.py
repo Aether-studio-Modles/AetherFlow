@@ -1180,6 +1180,159 @@ def _conv2d(
     return build
 
 
+def _conv1d(
+    x_shape: tuple = (1, 3, 16),
+    w_shape: tuple = (4, 3, 3),
+    stride: tuple = (1,),
+    padding: tuple = (1,),
+    groups: int = 1,
+):
+    """一维卷积的最小真实形态：same padding + bias。"""
+
+    def build(rng):
+        g = Graph("conv1d")
+        x = g.input("x", f32[x_shape])
+        w = g.input("w", f32[w_shape])
+        b = g.input("b", f32[w_shape[0]])
+        attrs = {"stride": stride, "padding": padding}
+        if groups != 1:
+            attrs["groups"] = groups
+        y = g.add_node("conv1d", [x, w, b], attrs)
+        g.output(y, "y")
+        return g, {
+            "x": _f32(rng, x_shape),
+            "w": _f32(rng, w_shape, scale=0.25),
+            "b": _f32(rng, (w_shape[0],), scale=0.1),
+        }
+
+    return build
+
+
+def _conv3d(
+    x_shape: tuple = (1, 2, 4, 4, 4),
+    w_shape: tuple = (3, 2, 3, 3, 3),
+    stride: tuple = (1, 1, 1),
+    padding: tuple = (1, 1, 1),
+    groups: int = 1,
+):
+    """三维卷积的 same padding 形态；分组只测最小可分辨大小。"""
+
+    def build(rng):
+        g = Graph("conv3d")
+        x = g.input("x", f32[x_shape])
+        w = g.input("w", f32[w_shape])
+        b = g.input("b", f32[w_shape[0]])
+        attrs = {"stride": stride, "padding": padding}
+        if groups != 1:
+            attrs["groups"] = groups
+        y = g.add_node("conv3d", [x, w, b], attrs)
+        g.output(y, "y")
+        return g, {
+            "x": _f32(rng, x_shape),
+            "w": _f32(rng, w_shape, scale=0.25),
+            "b": _f32(rng, (w_shape[0],), scale=0.1),
+        }
+
+    return build
+
+
+def _conv1d_input_grad():
+    def build(rng):
+        g = Graph("conv1d_input_grad")
+        dy = g.input("dy", f32[1, 4, 16])
+        w = g.input("w", f32[4, 3, 3])
+        y = g.add_node(
+            "conv1d_input_grad",
+            [dy, w],
+            {"input_shape": [1, 3, 16], "padding": (1,)},
+        )
+        g.output(y, "y")
+        return g, {"dy": _f32(rng, (1, 4, 16)), "w": _f32(rng, (4, 3, 3), scale=0.25)}
+
+    return build
+
+
+def _conv1d_weight_grad():
+    def build(rng):
+        g = Graph("conv1d_weight_grad")
+        x = g.input("x", f32[1, 3, 16])
+        dy = g.input("dy", f32[1, 4, 16])
+        y = g.add_node(
+            "conv1d_weight_grad",
+            [x, dy],
+            {"weight_shape": [4, 3, 3], "padding": (1,)},
+        )
+        g.output(y, "y")
+        return g, {"x": _f32(rng, (1, 3, 16)), "dy": _f32(rng, (1, 4, 16))}
+
+    return build
+
+
+def _conv3d_input_grad():
+    def build(rng):
+        g = Graph("conv3d_input_grad")
+        dy = g.input("dy", f32[1, 3, 4, 4, 4])
+        w = g.input("w", f32[3, 2, 3, 3, 3])
+        y = g.add_node(
+            "conv3d_input_grad",
+            [dy, w],
+            {"input_shape": [1, 2, 4, 4, 4], "padding": (1, 1, 1)},
+        )
+        g.output(y, "y")
+        return g, {
+            "dy": _f32(rng, (1, 3, 4, 4, 4)),
+            "w": _f32(rng, (3, 2, 3, 3, 3), scale=0.25),
+        }
+
+    return build
+
+
+def _conv3d_weight_grad():
+    def build(rng):
+        g = Graph("conv3d_weight_grad")
+        x = g.input("x", f32[1, 2, 4, 4, 4])
+        dy = g.input("dy", f32[1, 3, 4, 4, 4])
+        y = g.add_node(
+            "conv3d_weight_grad",
+            [x, dy],
+            {"weight_shape": [3, 2, 3, 3, 3], "padding": (1, 1, 1)},
+        )
+        g.output(y, "y")
+        return g, {
+            "x": _f32(rng, (1, 2, 4, 4, 4)),
+            "dy": _f32(rng, (1, 3, 4, 4, 4)),
+        }
+
+    return build
+
+
+def _one_hot(shape: tuple = (3, 5), num_classes: int = 7):
+    def build(rng):
+        g = Graph("one_hot")
+        idx = g.input("idx", i32[shape])
+        y = g.add_node("one_hot", [idx], {"num_classes": num_classes})
+        g.output(y, "y")
+        return g, {"idx": rng.integers(0, num_classes, size=shape).astype(np.int32)}
+
+    return build
+
+
+def _einsum(equation: str, shapes: tuple):
+    def build(rng):
+        g = Graph("einsum")
+        feeds = {}
+        values = []
+        for i, shape in enumerate(shapes):
+            name = f"x{i}"
+            feeds[name] = _f32(rng, tuple(shape))
+            values.append(g.input(name, f32[tuple(shape)]))
+        y = g.add_node("einsum", values, {"equation": equation})
+        g.output(y, "y")
+        return g, feeds
+
+    return build
+
+
 def _maxpool2d(
     x_shape: tuple = (1, 4, 8, 8),
     kernel: tuple = (2, 2),
@@ -2569,6 +2722,30 @@ def default_cases() -> List[Case]:
         _case("conv2d_depthwise",
               _conv2d(x_shape=(1, 4, 8, 8), w_shape=(4, 1, 3, 3), groups=4),
               note="depthwise：groups==C==O，每个输入通道一个独立核"),
+        _case("conv1d_3_pad1", _conv1d(),
+              note="一维卷积：NCL 布局，核与 padding 只有一维"),
+        _case("conv1d_grouped",
+              _conv1d(x_shape=(1, 4, 12), w_shape=(6, 2, 3), groups=2),
+              note="一维分组卷积：组内独立，输出通道按组拼接"),
+        _case("conv3d_3x3x3_pad1", _conv3d(),
+              note="三维卷积：NCDHW 布局，核与 padding 各三维"),
+        _case("conv1d_input_grad_case", _conv1d_input_grad(),
+              note="一维卷积对输入的梯度：按 (k, out) 位置散射累加"),
+        _case("conv1d_weight_grad_case", _conv1d_weight_grad(),
+              note="一维卷积对权重的梯度：每个核位置一次 out×patch 收缩"),
+        _case("conv3d_input_grad_case", _conv3d_input_grad(),
+              note="三维卷积对输入的梯度"),
+        _case("conv3d_weight_grad_case", _conv3d_weight_grad(),
+              note="三维卷积对权重的梯度"),
+        _case("one_hot_3x5_to_7", _one_hot(),
+              note="下标 -> i32 one-hot；越界必须报错，不能 clamp"),
+        _case("einsum_matmul", _einsum("ij,jk->ik", ((3, 4), (4, 5))),
+              note="显式下标的双操作数收缩，等价于 matmul"),
+        _case("einsum_broadcast_sum", _einsum("bij,bj->bi", ((2, 3, 4), (2, 4))),
+              note="按 batch 的逐行内积：第二个操作数沿 j 收缩"),
+        _case("einsum_transpose", _einsum("ij->ji", ((3, 4),)),
+              note="单操作数：单靠下标重排完成转置"),
+
         _case("adaptive_avg_pool2d_2x3", _adaptive_avg_pool2d(),
               note="窗口随输出位置变化且可重叠；除数不是常数，这是它不能复用 avgpool2d 的原因"),
         _case("adaptive_avg_pool2d_global", _adaptive_avg_pool2d(output_size=(1, 1)),

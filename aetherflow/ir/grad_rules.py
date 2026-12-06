@@ -1142,6 +1142,116 @@ def _conv2d(ctx):
     return (dx, dw, db)
 
 
+def _conv_nd_vjp(ctx, op_name: str, bias_axes: Sequence[int]):
+    """conv1d / conv3d 共用的反向：几何参数原样透传，只有 bias 归约轴不同。"""
+    b, g = ctx.b, ctx.g
+    x, w = ctx.input(0), ctx.input(1)
+    geo = _conv_attrs(ctx.attrs)
+    dx = b.add_node(
+        f"{op_name}_input_grad", [g, w], {"input_shape": list(x.type.shape), **geo}
+    )
+    dw = b.add_node(
+        f"{op_name}_weight_grad", [x, g], {"weight_shape": list(w.type.shape), **geo}
+    )
+    if len(ctx.node.inputs) < 3:
+        return (dx, dw)
+    return (dx, dw, sum_axes(b, g, bias_axes))
+
+
+@vjp("conv1d")
+def _conv1d(ctx):
+    return _conv_nd_vjp(ctx, "conv1d", (0, 2))
+
+
+@vjp("conv3d")
+def _conv3d(ctx):
+    return _conv_nd_vjp(ctx, "conv3d", (0, 2, 3, 4))
+
+
+def _einsum_labels(equation: str):
+    lhs, out = equation.split("->")
+    return lhs.split(","), out
+
+
+def _einsum_expand_g(
+    b, g, out_sub: str, missing: Sequence[str]
+):
+    """给 ``dout`` 末尾补上被求和掉的轴的 1 维。
+
+    ``missing`` 里的下标既不在 ``dout``、也不在另一个操作数里——前向把它们
+    求和了，所以梯度要沿这些轴广播回原形状。补 1 维后由外层
+    ``broadcast_to`` 展开到真实长度；numpy 的 einsum 不会自动把输出里长度
+    为 1 的轴放大。
+    """
+    if not missing:
+        return g, out_sub
+    shape = list(_static(g, "einsum"))
+    expanded = b.add_node("reshape", [g], {"shape": shape + [1] * len(missing)})
+    return expanded, out_sub + "".join(missing)
+
+
+@vjp("einsum")
+def _einsum(ctx):
+    """显式下标的 einsum 反向，1–2 个操作数。
+
+    对每个操作数，把"输出下标 + 其余操作数"再收缩一次就得到它的梯度；
+    只在该操作数里出现、却没出现在输出里的下标会被前向求和掉，梯度沿这些
+    轴是常数，先补 1 维再广播回原形状。
+
+    要求操作数与输出都是静态形状：补维/广播的形状要写进图里。
+    """
+    b = ctx.b
+    terms, out_sub = _einsum_labels(ctx.attrs["equation"])
+    operands = [ctx.input(i) for i in range(len(ctx.node.inputs))]
+
+    if len(operands) == 1:
+        a = operands[0]
+        target = _static(a, "einsum")
+        labels = terms[0]
+        missing = [lab for lab in labels if lab not in out_sub]
+        grad, ext = _einsum_expand_g(b, ctx.g, out_sub, missing)
+        perm = [ext.index(lab) for lab in labels]
+        if perm != list(range(len(perm))):
+            grad = b.add_node("transpose", [grad], {"perm": perm})
+        if missing:
+            grad = b.add_node("broadcast_to", [grad], {"shape": list(target)})
+        return (grad,)
+
+    if len(operands) != 2:
+        raise NoGradientError(
+            f"einsum 的 VJP 目前只支持 1–2 个操作数，得到 {len(operands)} 个"
+        )
+
+    a, c = operands
+    a_sub, c_sub = terms
+    shape_a = _static(a, "einsum")
+    shape_c = _static(c, "einsum")
+
+    missing_a = [lab for lab in a_sub if lab not in out_sub and lab not in c_sub]
+    g_a, ext_a = _einsum_expand_g(b, ctx.g, out_sub, missing_a)
+    grad_a = b.add_node(
+        "einsum", [g_a, c], {"equation": f"{ext_a},{c_sub}->{a_sub}"}
+    )
+    if missing_a:
+        grad_a = b.add_node("broadcast_to", [grad_a], {"shape": list(shape_a)})
+
+    missing_c = [lab for lab in c_sub if lab not in out_sub and lab not in a_sub]
+    g_c, ext_c = _einsum_expand_g(b, ctx.g, out_sub, missing_c)
+    grad_c = b.add_node(
+        "einsum", [g_c, a], {"equation": f"{ext_c},{a_sub}->{c_sub}"}
+    )
+    if missing_c:
+        grad_c = b.add_node("broadcast_to", [grad_c], {"shape": list(shape_c)})
+
+    return (grad_a, grad_c)
+
+
+@vjp("one_hot")
+def _one_hot(ctx):
+    """下标是离散的，没有梯度；返回 None 让反向图跳过这条边。"""
+    return (None,)
+
+
 @vjp("maxpool2d")
 def _maxpool2d(ctx):
     """反向节点继承前向的 ``layout``：NHWC 只换排列，窗口与平局语义不变。

@@ -166,11 +166,11 @@ class TestSuiteCatchesBadBackends(unittest.TestCase):
         )
 
     def test_unknown_capability_fails(self):
-        report = run_conformance(SubsetBackend(("relu", "conv3d")), check_determinism=False)
+        report = run_conformance(SubsetBackend(("relu", "conv4d")), check_determinism=False)
         self.assertFalse(report.ok)
         contract = next(c for c in report.checks if c.name == "contract")
         self.assertFalse(contract.ok)
-        self.assertIn("conv3d", contract.detail)
+        self.assertIn("conv4d", contract.detail)
 
     def test_declared_but_never_executed_fails(self):
         """声明了 softmax 却把所有用例都拒掉，覆盖度检查必须抓住。"""

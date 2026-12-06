@@ -3121,5 +3121,224 @@ class TestInterpolate5D(unittest.TestCase):
                         self.assertNotIn("float SD", src)
 
 
+def _naive_conv1d(x, w, b, stride, padding, dilation, groups):
+    """独立写的三重循环卷积：不看被测实现，只按定义算。"""
+    n, c, length = x.shape
+    o, _, k = w.shape
+    cg_in = c // groups
+    og = o // groups
+    out_len = (length + 2 * padding - dilation * (k - 1) - 1) // stride + 1
+    out = np.zeros((n, o, out_len), dtype=np.float64)
+    for ni in range(n):
+        for oi in range(o):
+            gi = oi // og
+            for li in range(out_len):
+                acc = 0.0
+                for ci in range(cg_in):
+                    for ki in range(k):
+                        pos = li * stride - padding + ki * dilation
+                        if 0 <= pos < length:
+                            acc += x[ni, gi * cg_in + ci, pos] * w[oi, ci, ki]
+                out[ni, oi, li] = acc + (0.0 if b is None else b[oi])
+    return out
+
+
+def _naive_conv3d(x, w, b, stride, padding, dilation, groups):
+    n, c, d, h, wd = x.shape
+    o, _, kd, kh, kw = w.shape
+    cg_in = c // groups
+    og = o // groups
+    od = (d + 2 * padding[0] - dilation[0] * (kd - 1) - 1) // stride[0] + 1
+    oh = (h + 2 * padding[1] - dilation[1] * (kh - 1) - 1) // stride[1] + 1
+    ow = (wd + 2 * padding[2] - dilation[2] * (kw - 1) - 1) // stride[2] + 1
+    out = np.zeros((n, o, od, oh, ow), dtype=np.float64)
+    for ni in range(n):
+        for oi in range(o):
+            gi = oi // og
+            for di in range(od):
+                for hi in range(oh):
+                    for wi in range(ow):
+                        acc = 0.0
+                        for ci in range(cg_in):
+                            for a in range(kd):
+                                for bb in range(kh):
+                                    for cc in range(kw):
+                                        pos = (
+                                            di * stride[0] - padding[0] + a * dilation[0],
+                                            hi * stride[1] - padding[1] + bb * dilation[1],
+                                            wi * stride[2] - padding[2] + cc * dilation[2],
+                                        )
+                                        if (0 <= pos[0] < d and 0 <= pos[1] < h
+                                                and 0 <= pos[2] < wd):
+                                            acc += (
+                                                x[ni, gi * cg_in + ci, pos[0], pos[1], pos[2]]
+                                                * w[oi, ci, a, bb, cc]
+                                            )
+                        out[ni, oi, di, hi, wi] = acc + (
+                            0.0 if b is None else b[oi]
+                        )
+    return out
+
+
+class TestConv1d(unittest.TestCase):
+    def test_forward_matches_naive(self):
+        rng = np.random.default_rng(3)
+        xs = rng.standard_normal((2, 4, 11))
+        ws = rng.standard_normal((6, 2, 3)) * 0.3
+        bs = rng.standard_normal(6) * 0.1
+        g = Graph("conv1d_forward")
+        x = g.input("x", f64[2, 4, 11])
+        w = g.input("w", f64[6, 2, 3])
+        b = g.input("b", f64[6])
+        y = g.add_node("conv1d", [x, w, b],
+                       {"stride": 2, "padding": 1, "dilation": 1, "groups": 2})
+        g.output(y, "y")
+        got = _run(g, {"x": xs, "w": ws, "b": bs})["y"]
+        want = _naive_conv1d(xs, ws, bs, 2, 1, 1, 2)
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+
+    def test_gradient_matches_numeric(self):
+        rng = np.random.default_rng(4)
+        xs = rng.standard_normal((1, 3, 7))
+        ws = rng.standard_normal((4, 3, 3)) * 0.3
+        bs = rng.standard_normal(4) * 0.1
+        g = Graph("conv1d_grad")
+        x = g.input("x", f64[1, 3, 7])
+        w = g.input("w", f64[4, 3, 3])
+        b = g.input("b", f64[4])
+        y = g.add_node("conv1d", [x, w, b], {"padding": 1})
+        g.output(y, "y")
+        feed = {"x": xs, "w": ws, "b": bs}
+        gx, gw, gb = _analytic_grad(g, feed, ["x", "w", "b"])
+        np.testing.assert_allclose(gx, _numeric_grad(g, feed, "x"), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(gw, _numeric_grad(g, feed, "w"), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(gb, _numeric_grad(g, feed, "b"), rtol=1e-6, atol=1e-7)
+
+
+class TestConv3d(unittest.TestCase):
+    def test_forward_matches_naive(self):
+        rng = np.random.default_rng(5)
+        xs = rng.standard_normal((1, 2, 4, 3, 5))
+        ws = rng.standard_normal((2, 2, 2, 2, 2)) * 0.3
+        bs = rng.standard_normal(2) * 0.1
+        g = Graph("conv3d_forward")
+        x = g.input("x", f64[1, 2, 4, 3, 5])
+        w = g.input("w", f64[2, 2, 2, 2, 2])
+        b = g.input("b", f64[2])
+        y = g.add_node("conv3d", [x, w, b],
+                       {"stride": (2, 1, 1), "padding": (1, 1, 1), "groups": 1})
+        g.output(y, "y")
+        got = _run(g, {"x": xs, "w": ws, "b": bs})["y"]
+        want = _naive_conv3d(xs, ws, bs, (2, 1, 1), (1, 1, 1), (1, 1, 1), 1)
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+
+    def test_gradient_matches_numeric(self):
+        rng = np.random.default_rng(6)
+        xs = rng.standard_normal((1, 2, 3, 3, 3))
+        ws = rng.standard_normal((2, 2, 2, 2, 2)) * 0.3
+        g = Graph("conv3d_grad")
+        x = g.input("x", f64[1, 2, 3, 3, 3])
+        w = g.input("w", f64[2, 2, 2, 2, 2])
+        y = g.add_node("conv3d", [x, w], {"padding": (1, 1, 1)})
+        g.output(y, "y")
+        feed = {"x": xs, "w": ws}
+        gx, gw = _analytic_grad(g, feed, ["x", "w"])
+        np.testing.assert_allclose(gx, _numeric_grad(g, feed, "x"), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(gw, _numeric_grad(g, feed, "w"), rtol=1e-6, atol=1e-7)
+
+
+class TestEinsum(unittest.TestCase):
+    def test_forward_matches_numpy(self):
+        rng = np.random.default_rng(7)
+        a = rng.standard_normal((2, 3, 4))
+        c = rng.standard_normal((2, 4))
+        g = Graph("einsum_forward")
+        x = g.input("a", f64[2, 3, 4])
+        z = g.input("c", f64[2, 4])
+        g.output(g.add_node("einsum", [x, z], {"equation": "bij,bj->bi"}), "y")
+        got = _run(g, {"a": a, "c": c})["y"]
+        np.testing.assert_allclose(got, np.einsum("bij,bj->bi", a, c), rtol=1e-12)
+
+    def test_gradient_two_operands(self):
+        rng = np.random.default_rng(8)
+        a = rng.standard_normal((2, 3, 4))
+        c = rng.standard_normal((2, 4))
+        g = Graph("einsum_grad2")
+        x = g.input("a", f64[2, 3, 4])
+        z = g.input("c", f64[2, 4])
+        g.output(g.add_node("einsum", [x, z], {"equation": "bij,bj->bi"}), "y")
+        feed = {"a": a, "c": c}
+        ga, gc = _analytic_grad(g, feed, ["a", "c"])
+        np.testing.assert_allclose(ga, _numeric_grad(g, feed, "a"), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(gc, _numeric_grad(g, feed, "c"), rtol=1e-6, atol=1e-7)
+
+    def test_gradient_broadcasts_summed_axis(self):
+        """``ij,jk->k`` 把 i 求和掉：dA 必须沿 i 广播回原形状。"""
+        rng = np.random.default_rng(9)
+        a = rng.standard_normal((3, 4))
+        c = rng.standard_normal((4, 5))
+        g = Graph("einsum_grad_missing")
+        x = g.input("a", f64[3, 4])
+        z = g.input("c", f64[4, 5])
+        g.output(g.add_node("einsum", [x, z], {"equation": "ij,jk->k"}), "y")
+        feed = {"a": a, "c": c}
+        ga, gc = _analytic_grad(g, feed, ["a", "c"])
+        np.testing.assert_allclose(ga, _numeric_grad(g, feed, "a"), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(gc, _numeric_grad(g, feed, "c"), rtol=1e-6, atol=1e-7)
+
+    def test_gradient_single_operand_transpose(self):
+        rng = np.random.default_rng(10)
+        a = rng.standard_normal((3, 4))
+        g = Graph("einsum_grad1")
+        x = g.input("a", f64[3, 4])
+        g.output(g.add_node("einsum", [x], {"equation": "ij->ji"}), "y")
+        feed = {"a": a}
+        (ga,) = _analytic_grad(g, feed, ["a"])
+        np.testing.assert_allclose(ga, _numeric_grad(g, feed, "a"), rtol=1e-6, atol=1e-7)
+
+    def test_rejects_unsupported_equations(self):
+        for equation, note in (
+            ("...ij->ij", "省略号"),
+            ("ij->ii", "输出下标重复"),
+            ("ij,jk", "没有 ->"),
+            ("ii->i", "单个操作数内重复下标"),
+        ):
+            with self.subTest(equation=equation, note=note):
+                g = Graph("einsum_bad")
+                x = g.input("a", f64[3, 3])
+                with self.assertRaises((ValueError, TypeError)):
+                    g.output(g.add_node("einsum", [x], {"equation": equation}), "y")
+
+
+class TestOneHot(unittest.TestCase):
+    def test_forward(self):
+        idx = np.array([[0, 2, 1]], dtype=np.int32)
+        g = Graph("one_hot")
+        x = g.input("idx", i32[1, 3])
+        g.output(g.add_node("one_hot", [x], {"num_classes": 4}), "y")
+        got = _run(g, {"idx": idx})["y"]
+        want = np.zeros((1, 3, 4), dtype=np.int32)
+        for j, v in enumerate(idx[0]):
+            want[0, j, v] = 1
+        np.testing.assert_array_equal(got, want)
+
+    def test_out_of_range_rejected(self):
+        g = Graph("one_hot_bad")
+        x = g.input("idx", i32[2])
+        g.output(g.add_node("one_hot", [x], {"num_classes": 3}), "y")
+        with self.assertRaises(ValueError):
+            _run(g, {"idx": np.array([0, 3], dtype=np.int32)})
+
+    def test_indices_get_no_gradient(self):
+        g = Graph("one_hot_grad")
+        x = g.input("idx", i32[2])
+        f = g.input("f", f64[2, 3])
+        hot = g.add_node("one_hot", [x], {"num_classes": 3})
+        y = g.add_node("mul", [f, g.cast(hot, dtype=f64)])
+        g.output(y, "y")
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[x])
+
+
 if __name__ == "__main__":
     unittest.main()

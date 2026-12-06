@@ -200,6 +200,31 @@ class TestTorchExport(unittest.TestCase):
                 conv = [n for n in imported.graph.nodes if n.op.name == "conv2d"][0]
                 self.assertEqual(conv.attrs["groups"], 2 if isinstance(model, Grouped) else 4)
 
+    def test_conv1d_and_conv3d_lower_by_rank(self):
+        """1D/3D 卷积按输入秩落到 ``conv1d`` / ``conv3d``，参数语义与 2D 相同。"""
+
+        class C1d(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.c = nn.Conv1d(3, 5, 3, stride=2, padding=1)
+
+            def forward(self, x):
+                return self.c(x)
+
+        class C3d(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.c = nn.Conv3d(2, 4, 3, padding=1)
+
+            def forward(self, x):
+                return self.c(x)
+
+        imported = self._roundtrip(C1d().eval(), torch.randn(2, 3, 16))
+        self.assertIn("conv1d", [n.op.name for n in imported.graph.nodes])
+
+        imported = self._roundtrip(C3d().eval(), torch.randn(1, 2, 4, 4, 4))
+        self.assertIn("conv3d", [n.op.name for n in imported.graph.nodes])
+
     def test_adaptive_avg_pool(self):
         """自适应池化（含全局池化）与 eager 一致，且只要一个节点。"""
 
@@ -1834,8 +1859,32 @@ class TestTorchExport(unittest.TestCase):
 
         imported, expected, got = self._import_and_run(M().eval(), (x,))
         np.testing.assert_array_equal(got, expected)
-        # 结果必须是显式的 0/1 常量比较，而不是借用设备端 one_hot 内核。
-        self.assertIn("eq", [n.op.name for n in imported.graph.nodes])
+        # 直接落到 IR 的 one_hot 算子，而不是 constant+eq+cast 的展开：
+        # 越界检查与 i32 输出由算子层负责，图上少两个中间节点。
+        self.assertIn("one_hot", [n.op.name for n in imported.graph.nodes])
+        self.assertNotIn("eq", [n.op.name for n in imported.graph.nodes])
+
+    def test_einsum_matches_eager(self):
+        """``aten.einsum`` 的方程落在 attrs、操作数按列表展开，结果与 eager 一致。"""
+
+        class M(nn.Module):
+            def forward(self, a, b):
+                return torch.einsum("ij,jk->ik", a, b)
+
+        a, b = torch.randn(3, 5), torch.randn(5, 4)
+        ep = torch.export.export(M().eval(), (a, b))
+        imported = self.import_exported(ep)
+        feed = imported.feed(
+            **{
+                name: tensor.numpy()
+                for name, tensor in zip(imported.user_inputs, (a, b))
+            }
+        )
+        with torch.no_grad():
+            expected = M()(a, b).numpy()
+        got = list(self.ref.execute(imported.graph, feed).values())[0]
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+        self.assertIn("einsum", [n.op.name for n in imported.graph.nodes])
 
     def test_index_select_matches_torch(self):
         x = torch.randn(4, 6)
