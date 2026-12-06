@@ -4952,3 +4952,41 @@ rank 等分互发）。没有这两个，主机路径只能做数据并行，无
   仍走参考路径）。
 - `peer` 只有一字节，`255` 是广播哨兵，所以 P2P 目的地必须 < 255；握手本身
   也把 world_size 限制在一字节 rank 之内。
+
+## 专家并行 dispatch/combine 参考实现（2026-12-06）
+
+**动机**：`models/moe.py` 的稠密语义把所有 token 送进所有专家，设备数 > 1 时
+显式拒绝（`EXPERT_PARALLEL_SUPPORTED = False`）。传输层已有 `all_to_all`，但
+缺少"按专家 id 把 token 发到持有该专家的 rank、算完再收回并加权"的上层。
+本轮在 `train/expert_parallel.py` 补这条参考路径，用于在没有真机、只有主机
+中转时验证专家路由的数值与协议；不改 `models/moe.py` 的拒绝面。
+
+**布局**：专家按 id 连续均分，rank `r` 持有 `[r*per_rank, (r+1)*per_rank)`，
+要求 `experts % world_size == 0`；router 每个 rank 一份完整副本（不切分）。
+
+**路由**：`softmax(x @ w_router)` → stable argsort 取 top-k（同值时下标小者
+优先，与 IR 的 `_ref_topk_mask` 一致）→ 被选概率按行重新归一化得到 gates。
+
+**容量**：`capacity = batch * top_k`，取上界——每个 token 的每个选中专家各占
+一槽，不丢弃 token，因此与 `dense_moe` 数值等价（逐元素容差对拍）。代价是
+载荷按 `world_size * capacity` 行分配，显存 / 通信量随它线性增长。
+
+**交换格式**：每次 all_to_all 的行都是 `D+3` 列：
+`[x (D) | gate | expert_id | 本地 token 下标]`；空槽的 token 下标为 `-1`。
+第一趟 payload 按目标 rank 连续分块，接收侧跳过空槽、校验 `expert` 属于本
+rank、算 MLP 并乘 gate 写回同一行。第二趟把结果原样 `all_to_all` 回去，源侧
+按自己 payload 里的 token 下标累加到输出（一个 token 的 k 个专家在这里求和）。
+
+**边界**：
+- 没有容量因子与丢弃策略，容量恒为上界；batch 很大时通信量不经济。
+- 专家只做按 id 连续均分，不支持不均匀放置 / 复制专家 / 动态迁移。
+- 元数据（gate / expert / 下标）作为 float32 附加列随载荷传输：expert 与
+  token 下标在 float32 下可精确表示（< 2^24），再大需改成独立整型通道。
+- 只在参考后端 + 主机中转上验证，未接 `Trainer`，也未替换 MoE 的稠密参考。
+- `experts % world_size != 0` 直接报错，不做 pad。
+
+**验证**：`tests.test_expert_parallel` 10 tests OK：路由稳定 top-k 与门控
+归一化、单 rank 与两 rank TCP 下均与 `dense_moe` 对拍、以及 spec 非法 /
+专家数不整除 / 缺专家 / 多专家 / 权重形状错 / rank 越界六类拒绝。回归：
+`tests.test_ddp` 42、`tests.test_zero` + `tests.test_zero2` 54（1 skip）
+全过，ruff 通过。

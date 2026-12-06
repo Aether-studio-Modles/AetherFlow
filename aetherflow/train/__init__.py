@@ -36,6 +36,13 @@ from .distributed import (
     spawn,
 )
 from .ema import EMA
+from .expert_parallel import (
+    ExpertParallelSpec,
+    ExpertWeights,
+    dense_moe,
+    dispatch_combine,
+    route,
+)
 from .grads import GradientAccumulator, clip_global_norm, global_norm
 from .host_collective import HostCollective, HostRelay, launch
 from .loss import l2_penalty, mean, mse, softmax_cross_entropy
@@ -108,6 +115,11 @@ __all__ = [
     "shard_size",
     "split_axis",
     "merge_axis",
+    "ExpertParallelSpec",
+    "ExpertWeights",
+    "dense_moe",
+    "dispatch_combine",
+    "route",
     "ZeroRank",
     "Zero2Rank",
     "Zero3Rank",
