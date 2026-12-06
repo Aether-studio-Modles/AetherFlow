@@ -4847,6 +4847,28 @@ fused、缓存图复用、`dx` 与全部参数梯度对拍稠密分析反向、�
 之前、重叠前后参数逐位一致）；`tests.test_zero + test_parallel +
 test_train` 127 tests OK；ruff 通过。
 
+## 三维并行 plan：DP×TP×PP 的 rank 布局与组划分（2026-12-06）
+
+**动机**：DP / TP / PP 各自能跑，但同时开时"我是谁、和谁通信"没有唯一答案；
+布局错了不会报错，只会少一次归约或多算一份梯度，症状是"训练能跑但不收敛"。
+
+**接口**（`train/parallel_plan.py`，纯函数、不建通信子）：
+- `ParallelPlan(dp, tp, pp)`：三维均须 >= 1，`world_size = dp*tp*pp`；
+  bool / 浮点 / 字符串 / 0 / 负数在构造期拒绝。
+- 布局 `rank = dp_rank*(tp*pp) + tp_rank*pp + pp_rank`（pp 最内、dp 最外）。
+- `rank_of(d, t, p)` / `decompose(rank)` 双向映射，坐标或 rank 越界显式报错。
+- `dp_group/tp_group/pp_group(rank)`、`group(name, rank)`、`groups(rank)`；
+  `ParallelGroup` 带 `members` / `position` / `size`。pp 组连续（段间 P2P 最短），
+  tp 组步长 pp，dp 组步长 tp*pp。
+- 接线：每个组各自一份 `NcclUniqueId`，用
+  `NcclComm(group.position, group.size, uid)` 建通信子；跨机 uid 分发复用
+  `train/distributed.py` 的 `UniqueIdServer` / `fetch_unique_id`（已在本机
+  localhost 多 rank 验证，不另起模块）。
+- 与单进程 `DataParallelTrainer` 的 `ncclCommInitAll` 通信子不是同一套，不能混用。
+
+**验证**：`tests.test_parallel_plan` 17 tests OK（全 rank 映射往返、三组大小/
+位置/几何、dp 组分区、world=1 退化、非法维度/坐标/组名/组字段拒绝）；ruff 通过。
+
 
 
 

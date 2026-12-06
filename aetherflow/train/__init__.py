@@ -57,6 +57,7 @@ from .parallel import (
     copy_across_devices,
     nccl_device_collective,
 )
+from .parallel_plan import ParallelGroup, ParallelPlan
 from .params import ParameterStore, default_init, init_array
 from .pipeline import PipelineStage, PipelineTrainer
 from .sharded import ShardedOptimizer, reduce_scatter_grads, shard_params
@@ -119,6 +120,8 @@ __all__ = [
     "DistributedDataParallel",
     "PipelineStage",
     "PipelineTrainer",
+    "ParallelGroup",
+    "ParallelPlan",
     "allreduce",
     "allreduce_grads",
     "copy_across_devices",
