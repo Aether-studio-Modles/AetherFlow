@@ -106,6 +106,48 @@ class TestShapeBoundaries(unittest.TestCase):
         self.assertIn("元素个数", str(ctx.exception))
         self.assertEqual(g.reshape(x, shape=(2, 2)).type.shape, (2, 2))
 
+    def test_reshape_infers_a_single_negative_dim(self):
+        g = Graph("reshape_infer")
+        x = g.input("x", f32[2, 3, 4])
+        y = g.reshape(x, shape=(4, -1))
+        g.output(y, "y")
+        self.assertEqual(y.type.shape, (4, 6))
+        # 推断结果写回属性：序列化与执行计划都按 attrs["shape"] 取形状。
+        self.assertEqual(g.nodes[0].attrs["shape"], (4, 6))
+        out = _run(g, {"x": np.arange(24, dtype=np.float32).reshape(2, 3, 4)})["y"]
+        np.testing.assert_array_equal(
+            out, np.arange(24, dtype=np.float32).reshape(4, 6)
+        )
+
+    def test_reshape_negative_dim_is_serialized_resolved(self):
+        g = Graph("reshape_ser")
+        x = g.input("x", f32[2, 3, 4])
+        g.output(g.reshape(x, shape=(-1,)), "y")
+        back = loads(dumps(g))
+        self.assertEqual(back.nodes[0].attrs["shape"], (24,))
+        self.assertEqual(back.outputs[0].type.shape, (24,))
+
+    def test_reshape_two_negative_dims_are_rejected(self):
+        g = Graph("reshape_two")
+        x = g.input("x", f32[2, 3])
+        with self.assertRaises(ValueError) as ctx:
+            g.reshape(x, shape=(-1, -1))
+        self.assertIn("最多允许一个", str(ctx.exception))
+
+    def test_reshape_negative_dim_requires_divisibility(self):
+        g = Graph("reshape_bad")
+        x = g.input("x", f32[2, 3])
+        with self.assertRaises(ValueError) as ctx:
+            g.reshape(x, shape=(5, -1))
+        self.assertIn("整除", str(ctx.exception))
+
+    def test_reshape_negative_dim_needs_static_shape(self):
+        g = Graph("reshape_sym")
+        x = g.input("x", f32["B", 3])
+        with self.assertRaises(ValueError) as ctx:
+            g.reshape(x, shape=(-1,))
+        self.assertIn("静态形状", str(ctx.exception))
+
     def test_duplicate_names_are_rejected(self):
         with self.assertRaises(ValueError):
             g = Graph("dup")

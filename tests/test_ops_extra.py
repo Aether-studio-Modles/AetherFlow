@@ -3296,6 +3296,31 @@ class TestEinsum(unittest.TestCase):
         (ga,) = _analytic_grad(g, feed, ["a"])
         np.testing.assert_allclose(ga, _numeric_grad(g, feed, "a"), rtol=1e-6, atol=1e-7)
 
+    def test_forward_three_operands(self):
+        rng = np.random.default_rng(14)
+        a = rng.standard_normal((2, 3))
+        b = rng.standard_normal((3, 4))
+        c = rng.standard_normal((4, 5))
+        g = Graph("einsum_three")
+        x = g.input("a", f64[2, 3])
+        y = g.input("b", f64[3, 4])
+        z = g.input("c", f64[4, 5])
+        g.output(
+            g.add_node("einsum", [x, y, z], {"equation": "ij,jk,kl->il"}), "out"
+        )
+        got = _run(g, {"a": a, "b": b, "c": c})["out"]
+        np.testing.assert_allclose(got, np.einsum("ij,jk,kl->il", a, b, c), rtol=1e-12)
+
+    def test_three_operand_vjp_is_refused(self):
+        """前向支持任意多操作数，反向只到 1–2：第三个要显式拒绝而不是算错。"""
+        g = Graph("einsum_three_grad")
+        x = g.input("a", f64[2, 3])
+        y = g.input("b", f64[3, 4])
+        z = g.input("c", f64[4, 5])
+        g.output(g.add_node("einsum", [x, y, z], {"equation": "ij,jk,kl->il"}), "out")
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[x, y, z])
+
     def test_rejects_unsupported_equations(self):
         for equation, note in (
             ("...ij->ij", "省略号"),

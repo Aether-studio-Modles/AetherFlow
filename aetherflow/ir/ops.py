@@ -6691,16 +6691,49 @@ def _infer_reshape(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     t = inputs[0]
     target = _as_shape(attrs["shape"])
 
+    # ``-1`` 是"由元素总数推断"的占位，最多一个（与 numpy / torch 一致）。
+    infer_at = [i for i, d in enumerate(target) if isinstance(d, int) and d == -1]
+    if len(infer_at) > 1:
+        raise ValueError(f"reshape 最多允许一个 -1（推断维），得到 {target}")
+
     # reshape 不允许引入新的未知量：符号维必须在源类型中出现过。目标里可以
     # 出现表达式（``(B,4) -> (4*B,)``），它的取值到执行期按符号绑定求值；
     # 元素数守恒无法在结构上判定时交给 reshape 本身——形状真的对不上，执行期
     # 的 numpy/torch 会报错，而不是像"静态检查漏过"那样算出错误结果。
     for d in target:
+        if isinstance(d, int) and d == -1:
+            continue
         unknown = dim_symbols(d) - t.symbols
         if unknown:
             raise ValueError(f"reshape 引入了未定义的符号维: {sorted(unknown)}")
 
-    if t.is_static and all(isinstance(d, int) for d in target):
+    if infer_at:
+        # 推断结果必须是具体整数，所以源与其余目标维都得是静态的。含符号维时
+        # 元素总数不是常量，"推断"只能给出一个到执行期才可能不成立的表达式；
+        # 静态维本身也不接受负数占位，与其放一个假形状进类型，不如当场拒绝。
+        if not t.is_static or not all(isinstance(d, int) for d in target):
+            raise ValueError(
+                "reshape 的 -1 需要静态形状：源类型或其余目标维含符号维时无法推断，"
+                f"请显式写全（源 {t}，目标 {target}）"
+            )
+        known = 1
+        for d in target:
+            if d != -1:
+                known *= d
+        if known == 0:
+            raise ValueError(f"reshape 的 -1 无法推断：其余维乘积为 0（目标 {target}）")
+        n_src = t.numel()
+        if n_src % known != 0:
+            raise ValueError(
+                f"reshape 元素个数不守恒: {n_src} -> {target}"
+                f"（-1 需要能被 {known} 整除）"
+            )
+        target = tuple(n_src // known if d == -1 else d for d in target)
+        # 推断结果写回属性：执行计划、序列化与设备端都按 ``attrs["shape"]``
+        # 取目标形状，留着 -1 会让它们各自再推一遍，推错就是静默的形状错误。
+        attrs["shape"] = target
+
+    elif t.is_static and all(isinstance(d, int) for d in target):
         n_src, n_dst = t.numel(), 1
         for d in target:
             n_dst *= d
@@ -6720,7 +6753,9 @@ register(
         infer=_infer_reshape,
         reference=_ref_reshape,
         attrs_schema=("shape",),
-        doc="改变形状，元素顺序不变；不接受 -1，请显式给全维",
+        doc="改变形状，元素顺序不变；目标里最多一个 -1，表示由元素总数推断"
+        "（要求源与其余目标维都静态）。推断结果写回 attrs[\"shape\"]，"
+        "执行期、序列化与设备端看到的都是具体维",
     )
 )
 
@@ -7971,6 +8006,78 @@ register(
 )
 
 
+def _infer_irfft(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
+    """复数半谱到实数的逆 DFT：``c64 -> f32``、``c128 -> f64``。
+
+    半谱丢了"原长是奇数还是偶数"的信息，所以输出长度要么由 ``n`` 显式给出，
+    要么按 numpy 的默认口径取 ``2 * (last - 1)``（偶数）。``n`` 与半谱长度
+    必须匹配（半谱应为 ``n // 2 + 1``），否则 numpy 会在运行期报一个更难读的错。
+    """
+    x = inputs[0]
+    if x.dtype == DType.C64:
+        out = DType.F32
+    elif x.dtype == DType.C128:
+        out = DType.F64
+    else:
+        raise TypeError(
+            f"irfft 只接受 c64 / c128 复数半谱（分别得到 f32 / f64），"
+            f"得到 {x.dtype.value}；实数序列请用 rfft"
+        )
+    if x.rank == 0:
+        raise ValueError("irfft 至少需要 1 维（变换沿最后一维）")
+    _fft_norm(attrs)
+    fft_axes(x.rank, attrs)
+    last = x.shape[-1]
+    n = attrs.get("n", None)
+    if n is None:
+        if not isinstance(last, int):
+            raise ValueError(
+                "irfft 不给 n 时需要最后一维是静态的，否则输出长度无从确定"
+            )
+        if last < 1:
+            raise ValueError(f"irfft 的半谱长度必须 >= 1，得到 {last}")
+        n = 2 * (last - 1)
+    else:
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise TypeError(f"irfft 的 n 必须是整数或 None，得到 {n!r}")
+        if n < 1:
+            raise ValueError(f"irfft 的 n 必须 >= 1，得到 {n}")
+        if isinstance(last, int) and last != n // 2 + 1:
+            raise ValueError(
+                f"irfft 的 n={n} 与半谱长度 {last} 不匹配：半谱应为 {n // 2 + 1} 个频点"
+            )
+    return TensorType(out, x.shape[:-1] + (n,))
+
+
+def _ref_irfft(args: List[np.ndarray], attrs: dict) -> np.ndarray:
+    """numpy 的 ``irfftn``：``s`` 必须给全所有轴的输出长度。
+
+    只有最后一维被压成半谱，其余轴按原长还原；``n`` 只覆盖最后一维。
+    """
+    axes = fft_axes(args[0].ndim, attrs)
+    n = attrs.get("n", None)
+    s = None
+    if n is not None:
+        s = [args[0].shape[a] for a in axes]
+        s[-1] = int(n)
+    return np.fft.irfftn(args[0], s=s, axes=axes, norm=_fft_norm(attrs))
+
+
+register(
+    Op(
+        name="irfft",
+        infer=_infer_irfft,
+        reference=_ref_irfft,
+        attrs_schema=("norm", "axes", "n"),
+        doc="沿 ``axes``（默认最后一维，可给 1–3 个末尾连续轴）的实数逆半谱 DFT："
+        "形状 ``(..., m) -> (..., n)``，dtype 由 c64/c128 变成 f32/f64。"
+        "``n`` 不给时取 ``2*(m-1)``（numpy 的偶数口径）；给了就按 ``n`` 还原，"
+        "并要求 ``m == n//2+1``。只还原最后一维的半谱，其余轴保持原长；"
+        "反向不提供 VJP（与 fft / rfft 一致，复数线性算子的伴随需要共轭转置）。",
+    )
+)
+
+
 # ---------------------------------------------------------------------------
 # one_hot / einsum
 # ---------------------------------------------------------------------------
@@ -8105,9 +8212,9 @@ register(
         infer=_infer_einsum,
         reference=_ref_einsum,
         attrs_schema=("equation",),
-        doc="显式下标的爱因斯坦求和（1–2 个操作数）：不支持省略号、"
-        "不支持同一操作数内重复下标、必须写出 '->'。"
-        "覆盖 ``bthd,thdq->bthq`` / ``bhqd,bhkd->bhqk`` 这类常见收缩，"
-        "不必先 transpose+reshape 再 matmul。",
+        doc="显式下标的爱因斯坦求和：前向支持任意多个操作数（至少 1 个），"
+        "反向（VJP）目前只支持 1–2 个。不支持省略号、不支持同一操作数内"
+        "重复下标、必须写出 '->'。覆盖 ``bthd,thdq->bthq`` / ``bhqd,bhkd->bhqk`` "
+        "这类常见收缩，不必先 transpose+reshape 再 matmul。",
     )
 )

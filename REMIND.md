@@ -4990,3 +4990,63 @@ rank、算 MLP 并乘 gate 写回同一行。第二趟把结果原样 `all_to_al
 专家数不整除 / 缺专家 / 多专家 / 权重形状错 / rank 越界六类拒绝。回归：
 `tests.test_ddp` 42、`tests.test_zero` + `tests.test_zero2` 54（1 skip）
 全过，ruff 通过。
+
+## IR 补齐：`reshape` 的 `-1` 推断与 `irfft`（2026-12-06）
+
+**动机**：前端一直在替 IR 补 `-1`（`test_frontend` 里就写着"IR 的 reshape 不收
+-1，前端必须按元素数补出来"），而直接手写图的用户拿不到同样的便利；FFT 侧只有
+正向的 `fft` / `rfft`，逆变换要自己绕过 IR 去调 numpy。两处都是主机态可验证、
+且不触碰设备内核的缺口，所以本轮只补这两块，设备端的动态形状与 tensor core
+不在本轮（没有可用显卡，改了也验不了）。
+
+**`reshape` 的 `-1`**：
+- 目标里最多一个 `-1`，由元素总数推断；`[-1]` 这种整体展平同样生效
+  （`(2,3,4)` 的 `[-1]` 推成 `(24,)`）。
+- 推断要求源与其余目标维都静态：含符号维时元素总数不是常量，推断结果会是一个
+  到执行期才可能成立的表达式，而静态维不接受负数占位——与其放一个假形状进
+  类型，不如当场拒绝。
+- 推断结果**写回 `attrs["shape"]`**：执行计划、序列化与设备端都按属性取目标
+  形状，留着 `-1` 会让它们各自再推一遍，推错就是静默的形状错误。
+  `loads(dumps(g))` 回读后是具体维。
+- 错误面（四种，全部构图期显式报错）：两个 `-1`、不整除、其余维乘积为 0、
+  含符号维。
+
+**`irfft`**：
+- 语义与 numpy 的 `irfftn` 对齐：`(..., m) -> (..., n)`，`c64 -> f32`、
+  `c128 -> f64`；参考实现直接调 `np.fft.irfftn`，`s` 由 `axes` 与 `n` 组装。
+- `n` 不给时按 numpy 的偶数口径取 `2*(m-1)`；给了就要求半谱长度
+  `m == n//2+1`，不匹配在构图期报错（比 numpy 运行期的下标错更早、更可读）。
+- `axes` 与 `fft` / `rfft` 共用同一套"1–3 个末尾连续轴"规则；半谱只压最后一维，
+  其余轴按原长还原。
+- 不提供 VJP（与 `fft` / `rfft` 一致：复数线性算子的伴随需要共轭转置，IR 里
+  还没有 `conj` 算子）。
+- 设备端没有实现：CUDA / HIP 的 `capabilities()` 不声明它，一致性套件按
+  "未声明算子"拒绝，不静默降级。真要上设备，cuFFT 走 `inverse=True` 的 plan
+  即可，但本轮没有显卡可验，留给下一次。
+
+**`einsum` 文档修正**：前向本来就支持任意多个操作数（`_infer_einsum` 按
+`len(terms) == n_operands` 校验，3 个操作数一直能跑），但 doc 写的是"1–2 个"。
+反向的 VJP 确实只到 1–2（第 3 个操作数会抛 `NoGradientError`），所以文档改成
+"前向任意多、反向 1–2"，并补了两条用例（3 操作数前向对拍 numpy、3 操作数反向
+显式拒绝），避免"文档比实现窄"被读成"实现就只支持 2 个"。
+
+**验证**（本机无 GPU，全部为参考后端 / 离线用例）：
+- `tests.test_fft` 44 tests OK（新增 `irfft` 9 条：rfft→irfft 往返、默认 / 显式
+  `n`、多轴 `irfftn`、实数输入 / `n` 类型 / `n` 不匹配拒绝、无 VJP、序列化）。
+- `tests.test_boundaries` 25 tests OK（新增 `reshape -1` 6 条：推断 + 写回属性、
+  序列化回读、两个 `-1` / 不整除 / 符号维拒绝）。
+- `tests.test_ops_extra` 231 tests OK（新增 `einsum` 3 操作数 2 条）。
+- `tests.test_conformance` 14 passed / 4 skipped：`irfft` 已进覆盖集，
+  `test_covers_all_operators` 仍等价于 `set(OPS)`；参考后端零拒绝。
+- 本轮涉及的 7 个测试文件合计 511 passed / 4 skipped / 207 subtests。
+- 全量 `pytest tests`：3647 passed / 499 skipped / 408 failed。408 条失败全部落在
+  两处、且与本次改动无关：`test_frontend`（本机 torch 2.4.1 不在兼容矩阵
+  2.9–2.13，`UnsupportedTorchVersion` 让整组前端用例失败）与
+  `test_kernel_registry::test_unknown_operator_rejected`（该用例仍把 `conv3d`
+  当未知算子，而 `conv3d` 早已是 IR 合法算子——既有用例与实现漂移）。
+
+**边界**：
+- `reshape` 的 `-1` 只推断静态形状；符号批维下的 `(B, -1)` 仍要显式写全。
+- `irfft` 只有参考语义；HIP 连 rocFFT 都没有，仍会拒绝。
+- `einsum` 的 3+ 操作数不可导；要训练请先拆成两两收缩。
+

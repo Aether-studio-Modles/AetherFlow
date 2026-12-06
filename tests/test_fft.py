@@ -278,6 +278,95 @@ class TestFftMultiAxis(unittest.TestCase):
         np.testing.assert_array_equal(outs[0], outs[2])
 
 
+class TestIrfft(unittest.TestCase):
+    """``irfft``：半谱逆变换，输出长度由 ``n`` 或 ``2*(m-1)`` 决定。"""
+
+    def test_round_trip_with_rfft(self):
+        rng = np.random.default_rng(11)
+        x = rng.standard_normal((4, 10)).astype(np.float32)
+        g = Graph()
+        h = g.input("x", f32[4, 10])
+        spec = g.add_node("rfft", [h], {})
+        back = g.add_node("irfft", [spec], {})
+        g.output(back, "y")
+        self.assertEqual(g.outputs[0].type, f32[4, 10])
+        np.testing.assert_allclose(_run(g, {"x": x})["y"], x, rtol=1e-4, atol=1e-4)
+
+    def test_default_n_is_even(self):
+        g = Graph()
+        h = g.input("x", c64[3, 6])
+        g.output(g.add_node("irfft", [h], {}), "y")
+        self.assertEqual(g.outputs[0].type, f32[3, 10])
+
+    def test_explicit_odd_n(self):
+        rng = np.random.default_rng(12)
+        spec = (
+            rng.standard_normal((3, 6)) + 1j * rng.standard_normal((3, 6))
+        ).astype(np.complex64)
+        g = Graph()
+        h = g.input("x", c64[3, 6])
+        g.output(g.add_node("irfft", [h], {"n": 11}), "y")
+        self.assertEqual(g.outputs[0].type, f32[3, 11])
+        np.testing.assert_allclose(
+            _run(g, {"x": spec})["y"],
+            np.fft.irfft(spec, n=11, axis=-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+    def test_multi_axis_matches_irfftn(self):
+        rng = np.random.default_rng(13)
+        spec = (
+            rng.standard_normal((2, 4, 6)) + 1j * rng.standard_normal((2, 4, 6))
+        ).astype(np.complex64)
+        g = Graph()
+        h = g.input("x", c64[2, 4, 6])
+        g.output(g.add_node("irfft", [h], {"axes": (-2, -1)}), "y")
+        self.assertEqual(g.outputs[0].type, f32[2, 4, 10])
+        np.testing.assert_allclose(
+            _run(g, {"x": spec})["y"],
+            np.fft.irfftn(spec, s=(4, 10), axes=(-2, -1)),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+    def test_rejects_real_input(self):
+        g = Graph()
+        h = g.input("x", f32[2, 4])
+        with self.assertRaises(TypeError):
+            g.add_node("irfft", [h], {})
+
+    def test_rejects_n_mismatch(self):
+        g = Graph()
+        h = g.input("x", c64[2, 4])
+        with self.assertRaises(ValueError) as ctx:
+            g.add_node("irfft", [h], {"n": 10})
+        self.assertIn("不匹配", str(ctx.exception))
+
+    def test_rejects_bad_n(self):
+        for bad in (0, -2, True, 2.5, "8"):
+            g = Graph()
+            h = g.input("x", c64[2, 4])
+            with self.assertRaises((TypeError, ValueError), msg=repr(bad)):
+                g.add_node("irfft", [h], {"n": bad})
+
+    def test_has_no_vjp(self):
+        g = Graph()
+        h = g.input("x", c64[2, 4])
+        y = g.add_node("irfft", [h], {})
+        g.output(y, "y")
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[h])
+
+    def test_serialization_round_trip(self):
+        g = Graph()
+        h = g.input("x", c64[2, 4])
+        g.output(g.add_node("irfft", [h], {"norm": "ortho"}), "y")
+        clone = loads(dumps(g))
+        self.assertEqual(clone.outputs[0].type, f32[2, 6])
+        self.assertEqual(list(verify(clone)), [])
+
+
 class TestFftRejections(unittest.TestCase):
     def test_fft_rejects_real_input(self):
         g = Graph()

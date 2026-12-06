@@ -1134,6 +1134,16 @@ def _rfft(norm: str = "backward", shape: tuple = (4, 10), axes=None):
     return build
 
 
+def _irfft(norm: str = "backward", shape: tuple = (3, 6), axes=None):
+    def build(rng):
+        g = Graph("irfft")
+        x = g.input("x", c64[shape])
+        g.output(g.add_node("irfft", [x], {"norm": norm, "axes": axes}), "y")
+        return g, {"x": _complex(shape, rng)}
+
+    return build
+
+
 def _slice():
     def build(rng):
         g = Graph("slice")
@@ -2516,6 +2526,8 @@ def default_cases() -> List[Case]:
               note="三维末尾连续轴：cuFFT 的 rank 上限，再多的轴要拆"),
         _case("rfft2_backward", _rfft(shape=(2, 6, 10), axes=(-2, -1)),
               note="rfftn 的半谱只压最内层轴，外层的轴保持原长"),
+        _case("irfft_backward", _irfft(),
+              note="半谱逆变换：默认 n=2*(m-1)，输出 f32；只有最后一维被还原"),
         _case("broadcast_to", _broadcast_to(),
               note="归约/softmax 反向把梯度广播回原形状的唯一手段"),
         _case("pad", _pad(), note="slice 的反向；补零必须与切片严格对称"),
