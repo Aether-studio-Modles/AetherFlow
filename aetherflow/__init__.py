@@ -18,6 +18,8 @@ verifier + 中层优化 pass + torch.export 前端适配 + CUDA 后端 + 后端�
   内容摘要 / 依赖声明 / Ed25519 来源签名）+ 动态执行（`dynamic.DynamicRunner`，
   按输入形状建图并复用；声明动态轴后一次构图多次重放，一次 run 内仍是静态图）
   + 部署包（`deploy.py`，图 JSON + 权重 + 清单校验和，加载即校验）
+  + 图级 vmap（`ir/vmap.py`，把单样本图重建成批量图，per-sample 梯度可先
+    backward 再 vmap 梯度图）
   + 激活重算（`train/recompute.py`，分段前向只留边界，反向逐段重放）。
 尚未实现：完整的 define-by-run 执行（逐算子即时求值）、强化学习式的配置更新、
 硬件包的公钥分发与撤销链。
@@ -121,6 +123,8 @@ from .ir import (
     TensorType,
     backward,
     hessian_vector_product,
+    VmapError,
+    vmap,
     Conditional,
     ControlFlowError,
     ControlRegion,
@@ -221,6 +225,8 @@ __all__ = [
     "Portability",
     "backward",
     "hessian_vector_product",
+    "VmapError",
+    "vmap",
     "ControlFlowError",
     "ControlRegion",
     "GraphRegion",

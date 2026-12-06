@@ -5138,6 +5138,49 @@ tied 显式打开。
 参数少一个键，`ParameterStore.from_graph` 自然按图取）。设备端没有真机验证
 （转置的开销只在设备态才有意义）。
 
+## 图级 `vmap`：批量变换（2026-12-06）
+
+**动机**：与 JAX 对比，本框架此前没有任何批量变换——函数体只能写"一次算一个
+batch"的图，per-sample 梯度、集成、多起点这类需求要调用方自己循环。这是
+README 差距表里"生态"一格之外、更具体的一处缺口。
+
+**做法**：`ir/vmap.py` 做的是**图变换**，不新增执行机制：把原图重建成一张
+"被映射的中间值都多一个前导维"的普通图，仍然交给任何后端执行。规则按 attrs
+的键名维护（`axis` / `axes` / `dim` / `perm` / `shape`），而不是逐算子写
+batching rule：
+
+- 前插维在最前面，所以逐元素 / 广播、`matmul`（本来就是批量语义）、
+  `embedding`（形状是 `ids.shape + table.shape[1:]`）、默认 `axis=-1` 的归约
+  与归一化都直接复用 `op.infer`；
+- 正轴 +1、负轴不动；
+- `transpose.perm` 前插 0 并把其余位置 +1；
+- `reshape` / `broadcast_to` 的目标形状前插 batch。
+
+`batch` 必须是显式参数：IR 是静态图，批量维在构图期就要确定。`in_axes` 支持
+`0` / `None`（权重广播），其他轴位 v1 显式拒绝。
+
+**不支持的算子**：attention、`rope`、`scan_linear`、`lif_seq`、`fused_*`、
+卷积、`dropout_mask`。它们的语义按"整张张量的某个特定维"定义（时间维、头维、
+窗口、随机种子），前插一维会改变含义而不是多一层循环；在 `_UNSUPPORTED` 里
+显式拒绝并指出节点。
+
+**输出**：`out_axes=0` 要求每个输出真的依赖被映射的输入；不满足时报错，不把
+常量悄悄广播成 `(B, ...)`。
+
+**验证**：`tests.test_vmap` 11 tests OK：逐元素 + matmul、rmsnorm（负轴）、
+transpose（perm）、concat（正轴）、reshape、embedding + reduce、
+`in_axes=None` 的权重广播；以及不支持算子 / 输出无 batch / 轴长不符 /
+batch 非正 / 非 0 轴位五类拒绝。相关回归（`test_ir` / `test_conformance` /
+`test_autodiff` / `test_ops_extra` / `test_llama` / `test_hf_export`）480 passed。
+
+**边界**：
+- 只做前向图变换；per-sample 梯度需要先 `backward` 再 `vmap` 梯度图，并把种子
+  输入也标成 `in_axes=0`（未单独写测试）。
+- 只支持「前插 batch 维」（`in_axes=0`），不支持任意轴位。
+- 设备态没有真机验证：批量算子的设备实现（matmul / embedding / reduce）已存在，
+  但 vmap 产物在这些后端上的行为未跑过。
+
+
 
 
 

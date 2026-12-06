@@ -26,6 +26,7 @@ from .loop import (
     optimize_loop,
 )
 from .second_order import hessian_vector_product
+from .vmap import VmapError, vmap
 from .graph import Graph, Node, Value
 from .liveness import ALIGNMENT, Footprint, MemoryBudget, plan_memory
 from .ops import (
@@ -102,6 +103,8 @@ __all__ = [
     "GradCtx",
     "backward",
     "hessian_vector_product",
+    "VmapError",
+    "vmap",
     "ControlFlowError",
     "ControlRegion",
     "GraphRegion",
