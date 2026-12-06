@@ -4706,5 +4706,43 @@ True/False 各跑两步，损失与参数逐位一致，且 `src` 不在反向�
 `device loss=1.547197 / host loss=1.547197`、参数 `max|Δ|=0`；用户保留的
 `af_scatter_hip.py` 前向 `max|af-torch|=5.96e-8`、反向 `|Δsrc|=0.1000` 不变。
 
+## 新增算子：conv1d / conv3d、one_hot、einsum（2026-12-06）
+
+**动机**：写模型时不该为了对齐 IR 而绕路。MSM 这类结构需要 1D/3D 卷积与
+带方程表达的收缩；one_hot 之前靠 constant+eq+cast 拼，图里多两个节点且越界
+行为不明确。
+
+**算子层**（`ir/ops.py`）：
+- `conv1d`（NCL）/ `conv3d`（NCDHW）：交叉相关，支持 stride/padding/dilation/
+  groups/bias；反向拆成 `conv{1,3}d_input_grad` 与 `conv{1,3}d_weight_grad`
+  （散射累加 + crop / per-group einsum），与 conv2d 同一套语义。
+- `one_hot`：输入必须是 i32，输出 `(..., num_classes)` i32；越界直接
+  `ValueError`（不做 clamp）。VJP 返回 `None`（下标没有梯度）。
+- `einsum`：**只支持显式子集**——必须写 `->`、不支持省略号、同一操作数内
+  下标不能重复（对角/迹）、输出下标不能重复且必须出现在输入里、1–2 个操作数。
+  VJP 用"补尾部 1 维 + transpose + `broadcast_to`"处理被求和轴；双操作数时
+  分别对 A/B 写反向方程，只出现在一侧的下标再广播回原形状。
+- 设备内核（HIP/CUDA）尚未注册：`GPU_OPS` 不包含这些名字，设备后端会按
+  "未声明能力"显式拒绝，主机参考后端可完整执行。
+
+**前端**（`frontend/torch_export.py`）：
+- `aten.conv1d/conv2d/conv3d/convolution` 统一走 `_conv2d`，**按输入秩**
+  3/4/5 选 IR 算子（同一个 `convolution` 节点可能是 1D/2D/3D，target 看不出
+  来）；空间属性用 `_int_spatial` 认 int / 单元素 / rank 元组三种写法。
+- `aten.einsum` 的参数顺序是 `(equation, operands)`：equation 是字符串，
+  operands 是 FX 节点列表，不能按位置张量取；方程写进 attrs。
+- `aten.one_hot` 直接落 `one_hot` 节点，不再展开成 constant+eq+cast。
+
+**测试**：
+- `conformance.py` 新增 7 个卷积用例 + one_hot/einsum 用例；unknown-capability
+  反例从 `conv3d` 改为不存在的 `conv4d`。
+- `test_ops_extra.py`：conv1d/conv3d 与独立 naive 实现对拍 + 中心差分梯度；
+  einsum 前向/双操作数梯度/被求和轴广播/单操作数转置/非法式子；one_hot
+  前向/越界/下标无梯度。
+- `test_frontend.py`：one_hot 断言改为图上只有 `one_hot`；新增 conv1d/conv3d
+  按秩降级与 einsum 与 eager 对拍。
+- 结果：`test_conformance + test_ops_extra` 247 tests OK（4 skipped）。
+
+
 
 
