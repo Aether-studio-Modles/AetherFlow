@@ -13,7 +13,7 @@ import unittest
 
 import numpy as np
 
-from aetherflow import Graph, ReferenceBackend, f32, i32
+from aetherflow import Graph, ReferenceBackend, backward, f32, i32
 from aetherflow.ir.vmap import VmapError, vmap
 
 
@@ -110,6 +110,35 @@ class TestVmapForward(unittest.TestCase):
         batched = _run(vmap(g, in_axes=(None, 0), batch=5), {"table": tv, "ids": iv})["y"]
         single = _stack_singletons(g, {"table": tv, "ids": iv}, "ids", 5)["y"]
         np.testing.assert_allclose(batched, single, rtol=1e-6, atol=1e-6)
+
+    def test_vmap_of_backward_gives_per_sample_gradients(self):
+        """vmap 的核心用例：先 backward 建梯度图，再 vmap 它，得到逐样本梯度。"""
+        g = Graph("lin")
+        x = g.input("x", f32[2, 4])
+        w = g.input("w", f32[4, 3])
+        y = g.matmul(x, w)
+        g.output(g.reduce_sum(y, axis=(0, 1)), "loss")
+
+        bwd = backward(g, wrt=[g.find("w")])
+        self.assertIn("dloss", [v.name for v in bwd.inputs])
+
+        rng = np.random.default_rng(7)
+        xs = rng.standard_normal((5, 2, 4)).astype(np.float32)
+        wv = rng.standard_normal((4, 3)).astype(np.float32)
+        seeds = np.ones(5, dtype=np.float32)
+
+        got = _run(
+            vmap(bwd, in_axes=(0, None, 0), batch=5),
+            {"x": xs, "w": wv, "dloss": seeds},
+        )["dw"]
+        want = np.stack(
+            [
+                _run(bwd, {"x": xs[i], "w": wv, "dloss": np.float32(1.0)})["dw"]
+                for i in range(5)
+            ]
+        )
+        self.assertEqual(got.shape, (5, 4, 3))
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
 
 
 class TestVmapRejections(unittest.TestCase):

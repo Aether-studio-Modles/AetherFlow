@@ -5167,15 +5167,17 @@ batching rule：
 **输出**：`out_axes=0` 要求每个输出真的依赖被映射的输入；不满足时报错，不把
 常量悄悄广播成 `(B, ...)`。
 
-**验证**：`tests.test_vmap` 11 tests OK：逐元素 + matmul、rmsnorm（负轴）、
+**验证**：`tests.test_vmap` 12 tests OK：逐元素 + matmul、rmsnorm（负轴）、
 transpose（perm）、concat（正轴）、reshape、embedding + reduce、
-`in_axes=None` 的权重广播；以及不支持算子 / 输出无 batch / 轴长不符 /
-batch 非正 / 非 0 轴位五类拒绝。相关回归（`test_ir` / `test_conformance` /
-`test_autodiff` / `test_ops_extra` / `test_llama` / `test_hf_export`）480 passed。
+`in_axes=None` 的权重广播、以及 **per-sample 梯度**（先 `backward` 再 `vmap`
+梯度图，`in_axes=(0, None, 0)`，与逐样本跑梯度图逐位一致）；另有不支持算子 /
+输出无 batch / 轴长不符 / batch 非正 / 非 0 轴位五类拒绝。相关回归
+（`test_ir` / `test_conformance` / `test_autodiff` / `test_ops_extra` /
+`test_llama` / `test_hf_export`）480 passed。
 
 **边界**：
-- 只做前向图变换；per-sample 梯度需要先 `backward` 再 `vmap` 梯度图，并把种子
-  输入也标成 `in_axes=0`（未单独写测试）。
+- per-sample 梯度的用法是「先 `backward` 再 `vmap` 梯度图」，种子输入
+  （`dloss`）也要标成 `in_axes=0`；已测。
 - 只支持「前插 batch 维」（`in_axes=0`），不支持任意轴位。
 - 设备态没有真机验证：批量算子的设备实现（matmul / embedding / reduce）已存在，
   但 vmap 产物在这些后端上的行为未跑过。
