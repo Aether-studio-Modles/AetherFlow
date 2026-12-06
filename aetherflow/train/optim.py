@@ -20,7 +20,7 @@ import numpy as np
 
 from ._arrays import array_module, to_host
 
-__all__ = ["Optimizer", "SGD", "Adam", "AdamW"]
+__all__ = ["Optimizer", "SGD", "Adam", "AdamW", "Adagrad", "RMSprop"]
 
 
 def _host_copy(arr) -> np.ndarray:
@@ -384,6 +384,10 @@ class Adam(Optimizer):
     ``weight_decay`` 默认是 L2 口径（加到梯度上）；``AdamW`` 把
     ``decoupled_weight_decay`` 置 True，改成直接收缩参数。两者不能混用，
     否则同一份存档加载到另一个优化器会得到不同的轨迹。
+
+    ``amsgrad=True`` 时用二阶矩的历史最大值做分母（AMSGrad），抑制
+    "近期梯度变小导致步长突然放大"的振荡；代价是多一份与参数等大的槽位，
+    并使用逐元素路径（设备融合内核没有这个槽位）。
     """
 
     #: 是否使用解耦权重衰减（AdamW）。子类覆写，不通过构造参数切换：
@@ -397,6 +401,7 @@ class Adam(Optimizer):
         betas: tuple = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.0,
+        amsgrad: bool = False,
     ) -> None:
         super().__init__(params, lr)
         beta1, beta2 = float(betas[0]), float(betas[1])
@@ -404,6 +409,8 @@ class Adam(Optimizer):
             raise ValueError(f"betas 必须落在 [0, 1)，得到 {betas}")
         if eps <= 0.0:
             raise ValueError(f"eps 必须为正，得到 {eps}")
+        if not isinstance(amsgrad, bool):
+            raise TypeError(f"amsgrad 必须是 bool，得到 {type(amsgrad).__name__}")
         # 半精度参数不能直接交给 Adam：``eps=1e-8`` 在 f16 里下溢成 0，
         # 梯度为零时 ``v=0``，更新量是 ``0 / (sqrt(0) + 0) = NaN``，一次
         # 零梯度就能把参数写成 NaN。f32 master 权重 + GradScaler 是这里的
@@ -422,8 +429,12 @@ class Adam(Optimizer):
         self.beta2 = beta2
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
+        self.amsgrad = amsgrad
         self._m: Dict[str, np.ndarray] = {}
         self._v: Dict[str, np.ndarray] = {}
+        # AMSGrad 的"历史最大二阶矩"：只在这一模式存在，默认不占槽位，
+        # 旧存档的超参与槽位集合因此保持原样。
+        self._vmax: Dict[str, np.ndarray] = {}
         # 每参数的后端模块与"融合可用"结论：设备态下每步都要用，重复探测
         # （``array_module`` 的类型链 + 四次连续性检查）在 60 个参数上能占
         # 更新段的两成。参数表或槽位一换就由 ``_invalidate_caches`` 作废。
@@ -435,17 +446,24 @@ class Adam(Optimizer):
         self._fused.clear()
 
     def _slots(self) -> Mapping[str, MutableMapping[str, np.ndarray]]:
-        return {"m": self._m, "v": self._v}
+        slots = {"m": self._m, "v": self._v}
+        if self.amsgrad:
+            slots["vmax"] = self._vmax
+        return slots
 
     def hyperparams(self) -> dict:
         # 逐个标量展开：存档写的是 manifest 标量，列表要先自己拆开
-        return {
+        hyper = {
             **super().hyperparams(),
             "beta1": self.beta1,
             "beta2": self.beta2,
             "eps": self.eps,
             "weight_decay": self.weight_decay,
         }
+        # 只在开启时出现：默认 False 的存档与旧版本逐项一致，能直接加载。
+        if self.amsgrad:
+            hyper["amsgrad"] = True
+        return hyper
 
     def _update(self, name: str, param: np.ndarray, grad: np.ndarray) -> None:
         xp = self._xp_cache.get(name)
@@ -460,6 +478,8 @@ class Adam(Optimizer):
             v = xp.zeros_like(param)
             self._m[name] = m
             self._v[name] = v
+            if self.amsgrad:
+                self._vmax[name] = xp.zeros_like(param)
 
         # 解耦衰减在更新前先收缩参数；L2 口径则把衰减项加进梯度（融合内核
         # 自己算）。两者只差这一处，后面的偏差修正与自适应步长完全相同。
@@ -477,7 +497,9 @@ class Adam(Optimizer):
         # 参数白白多发两次内核，融合的收益当场少一大截。解耦口径下参数已经
         # 收缩过，内核的 wd 传 0。
         fused = getattr(xp, "adam_update", None)
-        if fused is not None:
+        if fused is not None and not self.amsgrad:
+            # AMSGrad 需要"历史最大二阶矩"，融合内核没有这个槽位；开启时
+            # 退回逐元素路径，正确性优先。
             # 参数与两个矩都常驻，身份不变；梯度每步是新数组，布局必须
             # 每步单独查。只省掉前三个的重复探测。
             known = self._fused.get(name)
@@ -515,7 +537,13 @@ class Adam(Optimizer):
 
         t = self.step_count + 1
         m_hat = m / (1.0 - math.pow(self.beta1, t))
-        v_hat = v / (1.0 - math.pow(self.beta2, t))
+        if self.amsgrad:
+            # 单调不减的二阶矩才有 AMSGrad 的收敛界；取逐元素最大值。
+            vmax = self._vmax[name]
+            xp.maximum(vmax, v, out=vmax)
+            v_hat = vmax / (1.0 - math.pow(self.beta2, t))
+        else:
+            v_hat = v / (1.0 - math.pow(self.beta2, t))
         param -= self.lr * m_hat / (xp.sqrt(v_hat) + self.eps)
 
 
@@ -540,10 +568,164 @@ class AdamW(Adam):
         betas: tuple = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        amsgrad: bool = False,
     ) -> None:
         super().__init__(
-            params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay
+            params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
+            amsgrad=amsgrad,
         )
 
     def hyperparams(self) -> dict:
         return {**super().hyperparams(), "decoupled": True}
+
+
+class Adagrad(Optimizer):
+    """AdaGrad：累积历史梯度平方，按 ``1 / sqrt(sum)`` 缩放逐元素步长。
+
+    与 Adam 的区别是**没有衰减**：早期的大梯度会永久压低该位置的步长，
+    后期几乎停走。它在稀疏特征（embedding、推荐）上仍然有效，因为没被
+    激活过的位置分母一直很小，一激活就能走一大步。
+
+    ``weight_decay`` 是 L2 口径（加在梯度上）；``lr_decay`` 让学习率按
+    ``lr / (1 + step * lr_decay)`` 额外衰减，与 PyTorch 的 Adagrad 一致。
+    """
+
+    def __init__(
+        self,
+        params: MutableMapping[str, np.ndarray],
+        lr: float = 0.01,
+        eps: float = 1e-10,
+        weight_decay: float = 0.0,
+        lr_decay: float = 0.0,
+        initial_accumulator_value: float = 0.0,
+    ) -> None:
+        super().__init__(params, lr)
+        if eps <= 0.0:
+            raise ValueError(f"eps 必须为正，得到 {eps}")
+        if weight_decay < 0.0:
+            raise ValueError(f"weight_decay 不能为负，得到 {weight_decay}")
+        if lr_decay < 0.0:
+            raise ValueError(f"lr_decay 不能为负，得到 {lr_decay}")
+        if initial_accumulator_value < 0.0:
+            raise ValueError(
+                f"initial_accumulator_value 不能为负，得到 {initial_accumulator_value}"
+            )
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.lr_decay = float(lr_decay)
+        self.initial_accumulator_value = float(initial_accumulator_value)
+        self._sum: Dict[str, np.ndarray] = {}
+
+    def _slots(self) -> Mapping[str, MutableMapping[str, np.ndarray]]:
+        return {"sum": self._sum}
+
+    def hyperparams(self) -> dict:
+        return {
+            **super().hyperparams(),
+            "eps": self.eps,
+            "weight_decay": self.weight_decay,
+            "lr_decay": self.lr_decay,
+            "initial_accumulator_value": self.initial_accumulator_value,
+        }
+
+    def _update(self, name: str, param: np.ndarray, grad: np.ndarray) -> None:
+        xp = array_module(param)
+        g = grad + self.weight_decay * param if self.weight_decay else grad
+        acc = self._sum.get(name)
+        if acc is None:
+            acc = xp.full_like(param, self.initial_accumulator_value)
+            self._sum[name] = acc
+        acc += g * g
+        # step_count 是**已完成的**步数：第 0 步取 lr，与 PyTorch 的
+        # ``clr = lr / (1 + (t-1) * lr_decay)`` 对齐。
+        clr = self.lr / (1.0 + self.step_count * self.lr_decay)
+        param -= clr * g / (xp.sqrt(acc) + self.eps)
+
+
+class RMSprop(Optimizer):
+    """RMSprop：用梯度平方的指数滑动平均归一化步长。
+
+    ``centered=True`` 时再减去梯度均值的平方（方差归一化），对持续同号的
+    梯度更稳；``momentum`` 在归一化之后再加一次动量，与 PyTorch 的顺序一致。
+    ``weight_decay`` 是 L2 口径（加在梯度上）。
+    """
+
+    def __init__(
+        self,
+        params: MutableMapping[str, np.ndarray],
+        lr: float = 0.01,
+        alpha: float = 0.99,
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        momentum: float = 0.0,
+        centered: bool = False,
+    ) -> None:
+        super().__init__(params, lr)
+        if not 0.0 <= alpha < 1.0:
+            raise ValueError(f"alpha 必须落在 [0, 1)，得到 {alpha}")
+        if eps <= 0.0:
+            raise ValueError(f"eps 必须为正，得到 {eps}")
+        if weight_decay < 0.0:
+            raise ValueError(f"weight_decay 不能为负，得到 {weight_decay}")
+        if not 0.0 <= momentum < 1.0:
+            raise ValueError(f"momentum 必须落在 [0, 1)，得到 {momentum}")
+        if not isinstance(centered, bool):
+            raise TypeError(f"centered 必须是 bool，得到 {type(centered).__name__}")
+        self.alpha = float(alpha)
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.momentum = float(momentum)
+        self.centered = centered
+        self._square_avg: Dict[str, np.ndarray] = {}
+        self._grad_avg: Dict[str, np.ndarray] = {}
+        self._buf: Dict[str, np.ndarray] = {}
+
+    def _slots(self) -> Mapping[str, MutableMapping[str, np.ndarray]]:
+        slots: Dict[str, MutableMapping[str, np.ndarray]] = {
+            "square_avg": self._square_avg
+        }
+        if self.momentum:
+            slots["buf"] = self._buf
+        if self.centered:
+            slots["grad_avg"] = self._grad_avg
+        return slots
+
+    def hyperparams(self) -> dict:
+        return {
+            **super().hyperparams(),
+            "alpha": self.alpha,
+            "eps": self.eps,
+            "weight_decay": self.weight_decay,
+            "momentum": self.momentum,
+            "centered": self.centered,
+        }
+
+    def _update(self, name: str, param: np.ndarray, grad: np.ndarray) -> None:
+        xp = array_module(param)
+        g = grad + self.weight_decay * param if self.weight_decay else grad
+        sq = self._square_avg.get(name)
+        if sq is None:
+            sq = xp.zeros_like(param)
+            self._square_avg[name] = sq
+        sq *= self.alpha
+        sq += (1.0 - self.alpha) * (g * g)
+        if self.centered:
+            avg = self._grad_avg.get(name)
+            if avg is None:
+                avg = xp.zeros_like(param)
+                self._grad_avg[name] = avg
+            avg *= self.alpha
+            avg += (1.0 - self.alpha) * g
+            denom = xp.sqrt(sq - avg * avg) + self.eps
+        else:
+            denom = xp.sqrt(sq) + self.eps
+        if self.momentum:
+            buf = self._buf.get(name)
+            if buf is None:
+                buf = xp.zeros_like(param)
+                self._buf[name] = buf
+            buf *= self.momentum
+            buf += g / denom
+            param -= self.lr * buf
+            return
+        param -= self.lr * g / denom

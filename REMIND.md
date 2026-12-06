@@ -4743,6 +4743,62 @@ True/False 各跑两步，损失与参数逐位一致，且 `src` 不在反向�
   按秩降级与 einsum 与 eager 对拍。
 - 结果：`test_conformance + test_ops_extra` 247 tests OK（4 skipped）。
 
+## 训练闭环补齐：优化器 / 调度器 / DataLoader（2026-12-06）
+
+**动机**：能不能拿它训真实项目，取决于三件事——优化器够不够用、学习率
+曲线能不能表达、数据能不能按样本解码后再组批。
+
+**优化器**（`train/optim.py`）：
+- `Adagrad(lr=0.01, eps=1e-10, weight_decay=0, lr_decay=0,
+  initial_accumulator_value=0)`：槽位 `sum`；第 t 步（已完成 t 步）的
+  `clr = lr / (1 + t * lr_decay)`，与 PyTorch 的 `t-1` 口径对齐。
+- `RMSprop(lr=0.01, alpha=0.99, eps=1e-8, weight_decay=0, momentum=0,
+  centered=False)`：槽位 `square_avg`，可选 `buf` / `grad_avg`；顺序是
+  **先算归一化项、再进动量**，与 PyTorch 一致。
+- `Adam(..., amsgrad=False)`：开启时多一个 `vmax` 槽位，分母取历史最大
+  二阶矩；**设备融合内核没有这个槽位，开启时自动退回逐元素路径**。
+  `hyperparams()` 只在开启时写 `"amsgrad": True`，默认存档与旧版本逐项
+  一致；两个方向的存档互加载都会因超参 / 槽位不匹配被拒绝。
+- `AdamW` 透传 `amsgrad`。
+
+**调度器**（`train/schedule.py`）：
+- `OneCycle(max_lr, total_steps, pct_start=0.3, div_factor=25,
+  final_div_factor=1e4, anneal_strategy="cos")`：初始 `max_lr/div_factor`、
+  终点 `initial/final_div_factor`；升段线性、降段 cos 或 linear；峰值步数
+  至少 1 且不超过 `total_steps - 1`。
+- `Plateau(base_lr, factor=0.1, patience=10, threshold=1e-4, min_lr=0,
+  mode="min")`：**指标驱动的显式状态机，不是 `lr_at(step)`**——平台期取决
+  于验证曲线而非步数，纯函数契约表达不了。`update(metric)` 返回是否衰减；
+  NaN/Inf 直接 `ValueError`；`state_dict/load_state_dict` 保存 `lr/best/
+  num_bad`。它不能塞进 `Trainer(schedule=...)`，需在 `on_step` 外自行调用。
+
+**DataLoader**（`train/data.py`）：
+- 保留原有"对齐数组"默认路径；新增 map-style 旁路：`len` + `__getitem__`
+  返回 `dict[str, array]`，配 `collate_fn` 组批。
+- 默认 collate 是**严格堆叠**：键集合、顺序、同键形状都必须一致，不齐
+  立即报错并提示传 `collate_fn`；框架不猜 pad 的方向与填充值。
+- 自定义 collate 的产出仍校验：非空映射、每个值 `ndim >= 1`、第 0 维
+  等于本批样本数。
+- 存档新增 `"mode"` 字段；旧存档缺该字段时按 `"arrays"` 解释。数组与
+  数据集两种模式的位置**不能互相加载**（同一游标指向不同的批）。
+
+**续训接线修复**（`train/loop.py`）：`save_checkpoint` 之前把 loader 状态
+逐项 `int()`，新增字符串字段后 `int("arrays")` 会崩；现在只对非字符串
+转 int。`test_resume` 的 4 条 error 由此消除。
+
+**数值对拍**（float64、5 步、与 torch.optim 同参）：
+- Adagrad（含 wd + lr_decay + 非零初始累加器）最大差 `0`；
+- RMSprop `0`，RMSprop（wd + momentum + centered）`2.220e-16`；
+- Adam + amsgrad `2.220e-16`。
+- OneCycle(1.0, 100, pct_start=0.3) 在 step 0/1/29/30/50/99/100 为
+  `[0.04, 0.072, 0.968, 1.0, 0.811746, 0.000507, 4e-06]`。
+
+**验证**：`tests.test_train + tests.test_train_utils + tests.test_resume`
+共 117 tests OK；ruff 通过。新增测试覆盖：Adagrad/RMSprop 手算两步、
+amsgrad 的手算与存档互斥、OneCycle 端点/升段/降段单调/非法参数、
+Plateau 的耐心计数/下限/NaN/存档往返，以及 map-style 的默认与自定义
+collate、可复现洗牌、跨轮不同、中途续批、模式互斥与拒绝面。
+
 
 
 

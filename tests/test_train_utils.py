@@ -17,6 +17,8 @@ from aetherflow.train import (
     EMA,
     ExponentialDecay,
     GradientAccumulator,
+    OneCycle,
+    Plateau,
     SGD,
     StepDecay,
     Warmup,
@@ -79,6 +81,110 @@ class TestSchedules(unittest.TestCase):
         opt.step_count = 50
         self.assertAlmostEqual(apply_lr(opt, schedule), 0.01)
         self.assertAlmostEqual(opt.lr, 0.01)
+
+    def test_one_cycle_rise_peak_and_fall(self):
+        """升段线性、峰值为 max_lr、降段余弦单调不增，端点对齐 div 口径。"""
+        s = OneCycle(max_lr=1.0, total_steps=100, pct_start=0.3)
+        self.assertAlmostEqual(s.initial_lr, 0.04)
+        self.assertAlmostEqual(s.final_lr, 4e-6)
+        self.assertAlmostEqual(s.lr_at(0), 0.04)
+        self.assertAlmostEqual(s.lr_at(1), 0.04 + (1.0 - 0.04) / 30)
+        self.assertAlmostEqual(s.lr_at(s.peak_steps), 1.0)
+        self.assertAlmostEqual(s.lr_at(100), 4e-6)
+        self.assertAlmostEqual(s.lr_at(1000), 4e-6)
+
+        rise = [s.lr_at(i) for i in range(s.peak_steps + 1)]
+        self.assertTrue(all(b >= a - 1e-12 for a, b in zip(rise, rise[1:])))
+        fall = [s.lr_at(i) for i in range(s.peak_steps, 101)]
+        self.assertTrue(all(b <= a + 1e-12 for a, b in zip(fall, fall[1:])))
+
+    def test_one_cycle_linear_anneal(self):
+        s = OneCycle(max_lr=1.0, total_steps=10, pct_start=0.5, anneal_strategy="linear")
+        self.assertAlmostEqual(s.lr_at(s.peak_steps), 1.0)
+        mid = s.lr_at(s.peak_steps + 2)
+        self.assertAlmostEqual(mid, 1.0 + (s.final_lr - 1.0) * 0.4)
+
+    def test_one_cycle_rejects_bad_params(self):
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=0.0, total_steps=10)
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=1.0, total_steps=0)
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=1.0, total_steps=10, pct_start=1.0)
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=1.0, total_steps=10, div_factor=1.0)
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=1.0, total_steps=10, final_div_factor=0.0)
+        with self.assertRaises(ValueError):
+            OneCycle(max_lr=1.0, total_steps=10, anneal_strategy="exp")
+
+
+class TestPlateau(unittest.TestCase):
+    def test_improvement_resets_counter(self):
+        s = Plateau(0.1, patience=2, factor=0.5)
+        self.assertFalse(s.update(1.0))
+        self.assertFalse(s.update(1.1))  # min 模式下变差，但还没到 patience
+        self.assertFalse(s.update(0.9))  # 改善，计数清零
+        self.assertEqual(s.num_bad, 0)
+        self.assertAlmostEqual(s.lr, 0.1)
+
+    def test_decays_after_patience_exhausted(self):
+        s = Plateau(0.1, patience=2, factor=0.5)
+        s.update(1.0)
+        self.assertFalse(s.update(1.0))
+        self.assertFalse(s.update(1.0))  # 连续 2 次未改善，仍在容忍范围
+        self.assertTrue(s.update(1.0))  # 第 3 次才衰减
+        self.assertAlmostEqual(s.lr, 0.05)
+
+    def test_min_lr_floor_and_max_mode(self):
+        s = Plateau(0.1, patience=0, factor=0.1, min_lr=0.05)
+        s.update(1.0)
+        self.assertTrue(s.update(1.0))
+        self.assertAlmostEqual(s.lr, 0.05)
+
+        hi = Plateau(1.0, patience=0, factor=0.5, mode="max")
+        hi.update(1.0)
+        self.assertFalse(hi.update(1.1))  # 更大才是改善
+        self.assertTrue(hi.update(1.1))
+        self.assertAlmostEqual(hi.lr, 0.5)
+
+    def test_non_finite_metric_rejected(self):
+        s = Plateau(0.1)
+        with self.assertRaises(ValueError):
+            s.update(float("nan"))
+        with self.assertRaises(ValueError):
+            s.update(float("inf"))
+        self.assertEqual(s.num_bad, 0)
+
+    def test_state_roundtrip_keeps_counter(self):
+        s = Plateau(0.1, patience=3, factor=0.5)
+        s.update(1.0)
+        s.update(1.0)
+        state = s.state_dict()
+
+        other = Plateau(0.1, patience=3, factor=0.5)
+        other.load_state_dict(state)
+        self.assertAlmostEqual(other.lr, s.lr)
+        self.assertAlmostEqual(other.best, s.best)
+        self.assertEqual(other.num_bad, s.num_bad)
+        # 计数确实续上了：再坏一次仍未到 patience
+        self.assertFalse(other.update(1.0))
+
+    def test_rejects_bad_params(self):
+        with self.assertRaises(ValueError):
+            Plateau(0.0)
+        with self.assertRaises(ValueError):
+            Plateau(0.1, factor=1.0)
+        with self.assertRaises(ValueError):
+            Plateau(0.1, patience=-1)
+        with self.assertRaises(ValueError):
+            Plateau(0.1, threshold=-1e-4)
+        with self.assertRaises(ValueError):
+            Plateau(0.1, min_lr=0.1)
+        with self.assertRaises(ValueError):
+            Plateau(0.1, mode="avg")
+        with self.assertRaises(ValueError):
+            Plateau(0.1).load_state_dict({"lr": 0.1})
 
 
 class TestClipping(unittest.TestCase):

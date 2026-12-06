@@ -43,7 +43,7 @@ from .lm import lm_batch
 from .loop import Trainer, TrainingState
 
 from .monitor import TrainingMonitor
-from .optim import SGD, Adam, AdamW, Optimizer
+from .optim import Adagrad, Adam, AdamW, Optimizer, RMSprop, SGD
 from .parallel import (
     CollectiveSupport,
     DataParallelTrainer,
@@ -70,7 +70,15 @@ from .tensor_parallel import (
     shard_size,
     split_axis,
 )
-from .schedule import CosineDecay, ExponentialDecay, StepDecay, Warmup, apply_lr
+from .schedule import (
+    CosineDecay,
+    ExponentialDecay,
+    OneCycle,
+    Plateau,
+    StepDecay,
+    Warmup,
+    apply_lr,
+)
 from .zero import LoopbackWorld, NcclDeviceCollective, NcclHostCollective, ZeroRank
 from .zero2 import Zero2Rank
 from .zero3 import Zero3Rank
@@ -83,6 +91,8 @@ __all__ = [
     "SGD",
     "Adam",
     "AdamW",
+    "Adagrad",
+    "RMSprop",
     "ShardedOptimizer",
     "ShardedCheckpoint",
     "merge_shards",
@@ -145,6 +155,8 @@ __all__ = [
     "CosineDecay",
     "StepDecay",
     "ExponentialDecay",
+    "OneCycle",
+    "Plateau",
     "Warmup",
     "apply_lr",
     "global_norm",

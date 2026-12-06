@@ -2036,9 +2036,18 @@ BN 参数梯度有限；`dropout=0` 时图里没有 `dropout_mask`，开启时�
 
 **DataLoader：洗牌必须可复现**
 
-- `DataLoader(arrays, batch_size, shuffle=False, seed=0, drop_last=False)`
-  按第 0 维切批，产出 `dict[str, ndarray]`，键与传入完全一致，可以直接交给
-  `ParameterStore.feed(...)`。
+- `DataLoader(data, batch_size, shuffle=False, seed=0, drop_last=False,
+  collate_fn=None)`。`data` 是对齐数组字典时按第 0 维切批，产出
+  `dict[str, ndarray]`，键与传入完全一致，可以直接交给
+  `ParameterStore.feed(...)`；`data` 是带 `len` / `__getitem__` 的
+  map-style 数据集时，逐样本取 `dict[str, array]` 再组批（默认逐键
+  `stack`，要求同键样本形状完全一致；变长样本由调用方传 `collate_fn`，
+  产出仍会校验"第 0 维 = 样本数"）。
+- map-style 是显式旁路而不是默认抽象：IR 仍是"形状已经对齐"的语义，
+  只是允许"解码 / 增广 / 截断"发生在取样之后。默认 collate 不做任何
+  pad 或截断——那属于模型语义，猜错时损失曲线只会"没那么好"。
+- 存档多一个 `mode` 字段：数组切片与数据集取样的"第 k 批"含义不同，
+  模式不一致必须拒载（旧存档没有该字段，按数组字典解释）。
 - 每轮用 `default_rng(seed + 轮次)` 独立生成排列，不共享全局随机状态：全局 rng
   的下一串数取决于之前谁用过它，跑两次顺序就不同。轮次在取迭代器时推进，
   `reset()` 归零。

@@ -1894,8 +1894,13 @@ class Trainer:
                 )
             merged["loader_kind"] = type(loader).__name__
             # 存档 meta 只收标量：位置整体序列化成一个 JSON 字符串。
+            # 字段里除了数字还有模式名（"arrays"/"samples"），不能一律 int()。
+            state = loader.state_dict()
             merged["loader_state"] = json.dumps(
-                {key: int(value) for key, value in loader.state_dict().items()},
+                {
+                    key: value if isinstance(value, str) else int(value)
+                    for key, value in state.items()
+                },
                 sort_keys=True,
             )
         snapshot = self.snapshot(meta=merged or None)

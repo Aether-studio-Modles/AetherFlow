@@ -22,6 +22,8 @@ from aetherflow.train import (
     SGD,
     Adam,
     AdamW,
+    Adagrad,
+    RMSprop,
     DataLoader,
     ParameterStore,
     init_array,
@@ -306,6 +308,114 @@ class TestOptimizers(unittest.TestCase):
             AdamW({"w": np.ones(1, dtype=np.float32)}, lr=0.1, weight_decay=0.1).load_state_dict(
                 plain.state_dict()
             )
+
+    def test_adagrad_matches_manual_two_steps(self):
+        """累积平方和只增不减，步长逐元素被 1/sqrt(sum) 缩放。"""
+        w0 = np.array([1.0, -2.0], dtype=np.float64)
+        g1 = np.array([2.0, -1.0], dtype=np.float64)
+        g2 = np.array([1.0, 3.0], dtype=np.float64)
+        lr, eps = 0.1, 1e-10
+        p = {"w": w0.astype(np.float32).copy()}
+        opt = Adagrad(p, lr=lr, eps=eps)
+        acc = np.zeros_like(w0)
+        want = w0.copy()
+        for g in (g1, g2):
+            acc = acc + g * g
+            want = want - lr * g / (np.sqrt(acc) + eps)
+            opt.step({"w": g.astype(np.float32)})
+        np.testing.assert_allclose(p["w"], want, rtol=1e-5)
+
+    def test_adagrad_lr_decay_and_weight_decay(self):
+        """lr_decay 按已完成步数缩小学习率；L2 衰减先进梯度再进累积。"""
+        lr, wd, lr_decay, eps = 0.1, 0.5, 1.0, 1e-10
+        p = {"w": np.array([1.0], dtype=np.float32)}
+        opt = Adagrad(p, lr=lr, eps=eps, weight_decay=wd, lr_decay=lr_decay)
+        want = 1.0
+        acc = 0.0
+        for t, g in enumerate((2.0, 1.0)):
+            gt = g + wd * want
+            acc += gt * gt
+            clr = lr / (1.0 + t * lr_decay)
+            want -= clr * gt / (np.sqrt(acc) + eps)
+            opt.step({"w": np.array([g], dtype=np.float32)})
+        np.testing.assert_allclose(p["w"], [want], rtol=1e-5)
+        self.assertEqual(opt.step_count, 2)
+
+    def test_rmsprop_matches_manual(self):
+        """平方滑动平均先更新，再按 sqrt(ms) 归一化；momentum 在归一化之后。"""
+        w0 = np.array([1.0, -2.0], dtype=np.float64)
+        g1 = np.array([0.5, -1.0], dtype=np.float64)
+        g2 = np.array([-0.25, 0.75], dtype=np.float64)
+        lr, alpha, eps, mom = 0.1, 0.9, 1e-8, 0.5
+        p = {"w": w0.astype(np.float32).copy()}
+        opt = RMSprop(p, lr=lr, alpha=alpha, eps=eps, momentum=mom)
+        sq = np.zeros_like(w0)
+        buf = np.zeros_like(w0)
+        want = w0.copy()
+        for g in (g1, g2):
+            sq = alpha * sq + (1.0 - alpha) * g * g
+            buf = mom * buf + g / (np.sqrt(sq) + eps)
+            want = want - lr * buf
+            opt.step({"w": g.astype(np.float32)})
+        np.testing.assert_allclose(p["w"], want, rtol=1e-5)
+
+    def test_rmsprop_centered_subtracts_grad_mean_square(self):
+        """centered 用方差归一化：分母是 sqrt(ms - mean^2)，持续同号梯度更稳。"""
+        g = np.array([2.0, 2.0], dtype=np.float64)
+        lr, alpha, eps = 0.1, 0.9, 1e-8
+        p = {"w": np.array([1.0, 1.0], dtype=np.float32)}
+        opt = RMSprop(p, lr=lr, alpha=alpha, eps=eps, centered=True)
+        sq = np.zeros_like(g)
+        avg = np.zeros_like(g)
+        want = np.array([1.0, 1.0])
+        for _ in range(2):
+            sq = alpha * sq + (1.0 - alpha) * g * g
+            avg = alpha * avg + (1.0 - alpha) * g
+            want = want - lr * g / (np.sqrt(sq - avg * avg) + eps)
+            opt.step({"w": g.astype(np.float32)})
+        np.testing.assert_allclose(p["w"], want, rtol=1e-5)
+        self.assertEqual(set(opt.state_dict()["slots"]), {"square_avg", "grad_avg"})
+
+    def test_amsgrad_keeps_max_second_moment(self):
+        """第二步梯度变小，v 会降回去，但 AMSGrad 的分母必须是历史最大值。"""
+        w0 = np.array([1.0, 1.0], dtype=np.float64)
+        g1 = np.array([1.0, 1.0], dtype=np.float64)
+        g2 = np.array([0.1, 0.1], dtype=np.float64)
+        lr, b1, b2, eps = 0.1, 0.9, 0.999, 1e-8
+        p = {"w": w0.astype(np.float32).copy()}
+        opt = Adam(p, lr=lr, betas=(b1, b2), eps=eps, amsgrad=True)
+        m = np.zeros_like(w0)
+        v = np.zeros_like(w0)
+        vmax = np.zeros_like(w0)
+        want = w0.copy()
+        for t, g in enumerate((g1, g2), start=1):
+            m = b1 * m + (1.0 - b1) * g
+            v = b2 * v + (1.0 - b2) * g * g
+            vmax = np.maximum(vmax, v)
+            m_hat = m / (1.0 - b1**t)
+            v_hat = vmax / (1.0 - b2**t)
+            want = want - lr * m_hat / (np.sqrt(v_hat) + eps)
+            opt.step({"w": g.astype(np.float32)})
+        np.testing.assert_allclose(p["w"], want, rtol=1e-5)
+        self.assertEqual(set(opt.state_dict()["slots"]), {"m", "v", "vmax"})
+        self.assertIs(opt.hyperparams()["amsgrad"], True)
+
+    def test_amsgrad_state_is_not_interchangeable_with_plain_adam(self):
+        """vmax 槽位与 amsgrad 超参只在开启时存在，两个方向的加载都必须拒绝。"""
+        plain = Adam({"w": np.ones(1, dtype=np.float32)}, lr=0.1)
+        plain.step({"w": np.ones(1, dtype=np.float32)})
+        self.assertNotIn("amsgrad", plain.hyperparams())
+        self.assertEqual(set(plain.state_dict()["slots"]), {"m", "v"})
+
+        ams = Adam({"w": np.ones(1, dtype=np.float32)}, lr=0.1, amsgrad=True)
+        ams.step({"w": np.ones(1, dtype=np.float32)})
+
+        with self.assertRaisesRegex(ValueError, "超参"):
+            plain.load_state_dict(ams.state_dict())
+        with self.assertRaisesRegex(ValueError, "超参"):
+            ams.load_state_dict(plain.state_dict())
+        with self.assertRaises(TypeError):
+            Adam({"w": np.ones(1, dtype=np.float32)}, amsgrad=1)
 
 
 # --------------------------------------------------------------------------
@@ -849,6 +959,141 @@ class TestDataLoader(unittest.TestCase):
             DataLoader({"x": np.zeros((4, 2))}, batch_size=0)
         with self.assertRaises(ValueError):
             DataLoader({"x": np.float32(1.0)}, batch_size=1)
+
+    def test_map_style_dataset_uses_strict_collate(self):
+        """map-style 的默认组批是逐键堆叠，产出与数组模式同构。"""
+        values = np.arange(10, dtype=np.float32).reshape(10, 1)
+
+        class Dataset:
+            def __len__(self):
+                return len(values)
+
+            def __getitem__(self, index):
+                return {"x": values[index]}
+
+        loader = DataLoader(Dataset(), batch_size=4)
+        self.assertEqual(loader.size, 10)
+        self.assertEqual(len(loader), 3)
+        batches = list(loader)
+        np.testing.assert_array_equal(
+            np.concatenate([b["x"] for b in batches]), values
+        )
+        self.assertIn("mode='samples'", repr(loader))
+
+    def test_map_style_custom_collate_handles_variable_length(self):
+        """变长样本必须显式给 collate；哪一侧补零是模型语义，框架不猜。"""
+
+        class Dataset:
+            def __init__(self):
+                self.items = [np.arange(3), np.arange(1), np.arange(2)]
+
+            def __len__(self):
+                return len(self.items)
+
+            def __getitem__(self, index):
+                return {"tokens": self.items[index]}
+
+        def pad(samples):
+            width = max(len(s["tokens"]) for s in samples)
+            out = np.zeros((len(samples), width), dtype=np.float32)
+            for row, sample in enumerate(samples):
+                out[row, : len(sample["tokens"])] = sample["tokens"]
+            return {"tokens": out}
+
+        loader = DataLoader(Dataset(), batch_size=3, collate_fn=pad)
+        batch = next(iter(loader))
+        np.testing.assert_array_equal(batch["tokens"], [[0, 1, 2], [0, 0, 0], [0, 1, 0]])
+
+    def test_map_style_default_collate_rejects_ragged_shapes(self):
+        class Dataset:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, index):
+                return {"x": np.zeros(index + 1, dtype=np.float32)}
+
+        with self.assertRaisesRegex(ValueError, "collate_fn"):
+            list(DataLoader(Dataset(), batch_size=2))
+
+    def test_map_style_shuffle_is_reproducible_and_advances(self):
+        class Dataset:
+            def __len__(self):
+                return 8
+
+            def __getitem__(self, index):
+                return {"x": np.array([index], dtype=np.float32)}
+
+        first = DataLoader(Dataset(), batch_size=4, shuffle=True, seed=11)
+        second = DataLoader(Dataset(), batch_size=4, shuffle=True, seed=11)
+        epoch0 = [b["x"].reshape(-1) for b in first]
+        np.testing.assert_array_equal(
+            np.concatenate(epoch0), np.concatenate([b["x"].reshape(-1) for b in second])
+        )
+        epoch1 = [b["x"].reshape(-1) for b in first]
+        self.assertFalse(np.array_equal(np.concatenate(epoch0), np.concatenate(epoch1)))
+
+    def test_map_style_state_resumes_mid_epoch(self):
+        """中途存档后用同一配置重建 loader，必须从下一批接上原顺序。"""
+
+        class Dataset:
+            def __len__(self):
+                return 7
+
+            def __getitem__(self, index):
+                return {"x": np.array([index], dtype=np.float32)}
+
+        whole = [b["x"].reshape(-1) for b in DataLoader(
+            Dataset(), batch_size=3, shuffle=True, seed=5
+        )]
+
+        loader = DataLoader(Dataset(), batch_size=3, shuffle=True, seed=5)
+        it = iter(loader)
+        head = next(it)
+        state = loader.state_dict()
+        del it
+        self.assertEqual((state["epoch"], state["batch"]), (1, 1))
+        self.assertEqual(state["mode"], "samples")
+
+        resumed = DataLoader(Dataset(), batch_size=3, shuffle=True, seed=5)
+        resumed.validate_state_dict(state)
+        resumed.load_state_dict(state)
+        tail = [b["x"].reshape(-1) for b in resumed]
+        np.testing.assert_array_equal(head["x"].reshape(-1), whole[0])
+        self.assertEqual(len(tail), len(whole) - 1)
+        for got, want in zip(tail, whole[1:]):
+            np.testing.assert_array_equal(got, want)
+
+    def test_loader_modes_do_not_share_state(self):
+        """同一个游标在两种模式下指向不同的批，存档必须认模式。"""
+        arrays = {"x": np.arange(6, dtype=np.float32)}
+
+        class Dataset:
+            def __len__(self):
+                return 6
+
+            def __getitem__(self, index):
+                return {"x": np.array([index], dtype=np.float32)}
+
+        state = DataLoader(arrays, batch_size=2).state_dict()
+        with self.assertRaisesRegex(ValueError, "模式"):
+            DataLoader(Dataset(), batch_size=2).load_state_dict(state)
+
+    def test_map_style_input_contract_rejections(self):
+        class NotAMapping:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, index):
+                return np.zeros(2, dtype=np.float32)
+
+        with self.assertRaises(TypeError):
+            list(DataLoader(NotAMapping(), batch_size=2))
+        with self.assertRaises(TypeError):
+            DataLoader(object(), batch_size=2)
+        with self.assertRaises(ValueError):
+            DataLoader({"x": np.zeros((2, 1))}, batch_size=2, collate_fn=lambda s: s)
+        with self.assertRaises(TypeError):
+            DataLoader(NotAMapping(), batch_size=2, collate_fn="not callable")
 
     def test_training_loop_consumes_batches(self):
         """DataLoader 产出的键必须能直接喂 store.feed：这是它与训练闭环的接口。
