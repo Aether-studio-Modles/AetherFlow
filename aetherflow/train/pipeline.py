@@ -14,8 +14,8 @@
     主机侧把各 micro-batch 的梯度按权重相加 → optimizer.step
     每段参数写回本段所在卡
 
-**重叠的边界。** 后端是单进程串行切卡（5.190 的边界），所以"前向的
-micro-batch 1 与反向的 micro-batch 0 并发"做不到；本实现给的是 **GPipe /
+**重叠的边界。** 默认路径是单进程串行切卡（5.190 的边界），所以"前向的
+micro-batch 1 与反向的 micro-batch 0 并发"做不到；这条路径给的是 **GPipe /
 1F1B 的调度骨架**：收益是**容量**（每段只占一块卡的显存/参数），不是吞吐。
 调度之外，本层把**拷贝的重叠**做实：
 
@@ -29,6 +29,27 @@ micro-batch 1 与反向的 micro-batch 0 并发"做不到；本实现给的是 *
 重叠。这里刻意只动**拷贝的时机**，不动段间 `dout` 的传输：它必须等主机
 拿到上一段的结果才能开始下一段的 execute，没有可重叠的空间。
 
+**段级并发（``concurrent=True``）。** 把每段交给一个常驻工作线程后，
+**不同段**的 execute 可以真正重叠（段 1 算 micro-batch 1 的前向时，段 0
+可以在算 micro-batch 0 的反向）。调度仍按三种顺序在**每段内部**展开：
+段 i 的第 k 个动作与串行路径完全同序，梯度也按 micro-batch 顺序累加，
+所以数值与串行逐位一致；区别只在"段间什么时候等"。代价与前提写清楚：
+
+- 后端必须把"当前设备"存成**线程局部**，且多线程同时 execute 不同设备
+  时，共享的编译 / 捕获缓存要能按设备重入。**目前只有参考后端验证过**：
+  本项目的 CUDA / HIP 后端把当前设备存成**进程级**一份，``set_device``
+  还会 ``_tiered.close()`` 丢弃绑在旧卡上的分层池与设备缓存；多个段共用一个
+  后端对象时，两个线程切卡会互相踩掉对方的缓存，**不安全**。真机要用这条
+  路径，得按段各建一个后端实例（设备号固定、互不切卡），或把后端改成线程
+  局部的设备态——这两种改法都**未实测**。做不到就留在默认串行路径；
+- Python 有 GIL：收益只在 ``execute`` 释放 GIL（设备后端、numpy 的
+  C 例程）时出现；在纯 Python 后端上并发只用于验证顺序与异常传播。
+
+段间激活仍走主机中转（产生段 ``to_host``、消费段 ``to_array``），不使用
+``copy_across_devices``：后者要在同一个调用里切两次设备，两个线程同时
+调用会把"当前设备"搅在一起。异常从工作线程原样抛回 ``step``；任一动作
+失败会沿依赖链唤醒等待者，不会留下阻塞的段。
+
 **数值上不要求逐位相同。** 整批一次算与 micro-batch 分别算再相加，矩阵乘
 内部的归约顺序不同，浮点结果会有 1e-7 量级的差异。判据因此是"与单卡整图
 在 f32 容差内一致"，而 ZeRO 分片那条"逐位一致"的强判据在这里不成立。
@@ -41,7 +62,9 @@ micro-batch 1 与反向的 micro-batch 0 并发"做不到；本实现给的是 *
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -114,6 +137,7 @@ class PipelineTrainer:
         devices: Sequence[int],
         reduction: str = "mean",
         schedule: str = "sequential",
+        concurrent: bool = False,
     ) -> None:
         if not isinstance(store, ParameterStore):
             raise TypeError(f"store 必须是 ParameterStore，得到 {type(store).__name__}")
@@ -129,6 +153,10 @@ class PipelineTrainer:
                 f"schedule 必须是 {_SCHEDULES} 之一，收到 {schedule!r}；"
                 "sequential 逐份走完全部段再逆序反向，gpipe 先全部前向后全部反向，"
                 "1f1b 在稳态里交替反向与下一份前向"
+            )
+        if not isinstance(concurrent, bool):
+            raise TypeError(
+                f"concurrent 必须是 bool，收到 {type(concurrent).__name__}"
             )
         if isinstance(stages, (str, bytes)) or not isinstance(stages, Sequence):
             raise TypeError(f"stages 必须是 PipelineStage 序列，得到 {type(stages).__name__}")
@@ -165,6 +193,7 @@ class PipelineTrainer:
         self.devices = tuple(picked)
         self.reduction = reduction
         self.schedule = schedule
+        self.concurrent = concurrent
         self.name = f"pipeline_{len(stages)}"
         self.steps = 0
         # 最近一步里"前向已完成、反向还没做"的 micro-batch 峰值数。这是
@@ -365,6 +394,8 @@ class PipelineTrainer:
         origin = self.backend.current_device()
         if not self._params_on:
             self._replicate()
+        if self.concurrent:
+            return self._step_concurrent(chunk, data, micro_batches, origin)
 
         totals: Dict[str, np.ndarray] = {
             name: np.zeros_like(self.store[name]) for name in self.store.names
@@ -539,11 +570,211 @@ class PipelineTrainer:
         resident.remove(state)
         return float(state["loss"])
 
+    # -- 段级并发 -------------------------------------------------------
+
+    def _concurrent_order(self, micro_batches: int) -> List[Tuple[str, int]]:
+        """每段内部的动作顺序，与串行路径逐个动作同序。
+
+        "同序"是数值逐位一致的前提：同一段对同一参数的梯度按 micro-batch
+        升序累加，浮点加法顺序不变。跨段的先后由依赖自然决定，不在这里写死。
+        """
+        stages = len(self._stages)
+        if self.schedule == "sequential":
+            return [
+                action
+                for mb in range(micro_batches)
+                for action in (("fwd", mb), ("bwd", mb))
+            ]
+        if self.schedule == "gpipe":
+            return [("fwd", mb) for mb in range(micro_batches)] + [
+                ("bwd", mb) for mb in range(micro_batches)
+            ]
+        if stages == 1:
+            # 1F1B 只有一段时没有可交替的对象，退化成逐份前向 + 反向。
+            return [
+                action
+                for mb in range(micro_batches)
+                for action in (("fwd", mb), ("bwd", mb))
+            ]
+        warmup = min(stages - 1, micro_batches)
+        order: List[Tuple[str, int]] = [("fwd", mb) for mb in range(warmup)]
+        for mb in range(micro_batches):
+            order.append(("bwd", mb))
+            if mb + warmup < micro_batches:
+                order.append(("fwd", mb + warmup))
+        return order
+
+    def _step_concurrent(
+        self,
+        chunk: int,
+        data: Mapping[str, np.ndarray],
+        micro_batches: int,
+        origin: int,
+    ) -> float:
+        """每段一个工作线程，段间只交换主机数组。
+
+        产生段做完 D2H 才 ``put``，消费段在自己的设备上 H2D；任何线程都只
+        切自己的设备，不共享"当前设备"。异常经 :class:`_Slot` 沿依赖链
+        传播：某个动作失败会把**自己的输出槽**置为错误，等待者醒来后重新
+        抛出，因此不会留下永远阻塞的工作线程。
+        """
+        stage_count = len(self._stages)
+        order = self._concurrent_order(micro_batches)
+
+        totals: Dict[str, np.ndarray] = {
+            name: np.zeros_like(self.store[name]) for name in self.store.names
+        }
+        stage_totals: Dict[int, Dict[str, np.ndarray]] = {
+            index: {name: np.zeros_like(self.store[name]) for name in stage.params}
+            for index, stage in enumerate(self._stages)
+        }
+        fwd_slots = {
+            (index, mb): _Slot()
+            for index in range(stage_count)
+            for mb in range(micro_batches)
+        }
+        bwd_slots = {
+            (index, mb): _Slot()
+            for index in range(stage_count)
+            for mb in range(micro_batches)
+        }
+        # 段间激活也用槽：前向失败时槽里带的是错误，而不是让下游读到一个
+        # 缺失的 key（那样会把真正的失败原因盖成 KeyError）。
+        activations = {
+            (index, mb): _Slot()
+            for index in range(stage_count)
+            for mb in range(micro_batches)
+        }
+        pieces: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        live = [0]
+        peak = [0]
+        counter = threading.Lock()
+        seed = 1.0 / micro_batches if self.reduction == "mean" else float(chunk)
+
+        def piece_at(index: int, mb: int) -> Dict[str, Any]:
+            """本段本份的数据：首次用时上传，反向结束后由 ``backward`` 释放。"""
+            key = (index, mb)
+            cached = pieces.get(key)
+            if cached is None:
+                start = mb * chunk
+                cached = {
+                    name: self.backend.to_array(data[name][start : start + chunk])
+                    for name in self._stage_data[index]
+                }
+                pieces[key] = cached
+            return cached
+
+        def forward(index: int, mb: int) -> None:
+            self.backend.set_device(self.devices[index])
+            stage = self._stages[index]
+            params = self._params_on[self.devices[index]]
+            if index == 0:
+                feed = dict(params)
+            else:
+                upstream = fwd_slots[(index - 1, mb)].get()
+                feed = dict(params)
+                feed[stage.inputs[0]] = self.backend.to_array(upstream)
+            feed.update(piece_at(index, mb))
+            out = self.backend.execute(stage.graph, feed)[stage.output]
+            if index < stage_count - 1:
+                # 留给**下一段**的反向；先入槽再交主机结果。
+                activations[(index, mb)].put(out)
+            fwd_slots[(index, mb)].put(self.backend.to_host(out))
+            if index == stage_count - 1:
+                with counter:
+                    live[0] += 1
+                    peak[0] = max(peak[0], live[0])
+
+        def backward(index: int, mb: int) -> None:
+            self.backend.set_device(self.devices[index])
+            stage = self._stages[index]
+            feed = dict(self._params_on[self.devices[index]])
+            if index:
+                feed[stage.inputs[0]] = activations.pop((index - 1, mb)).get()
+            feed.update(piece_at(index, mb))
+            if index == stage_count - 1:
+                feed["d" + stage.output] = np.asarray(
+                    seed, dtype=self._loss_dtype
+                )
+            else:
+                dout = bwd_slots[(index + 1, mb)].get()
+                feed["d" + stage.output] = self.backend.to_array(dout)
+            result = self.backend.execute(self._bwd[index], feed)
+            for name in stage.params:
+                stage_totals[index][name] += self.backend.to_host(result["d" + name])
+            if index:
+                bwd_slots[(index, mb)].put(
+                    self.backend.to_host(result["d" + stage.inputs[0]])
+                )
+            else:
+                bwd_slots[(index, mb)].put(None)
+                with counter:
+                    live[0] -= 1
+            pieces.pop((index, mb), None)
+
+        def guarded(action: Any, owners: Tuple[_Slot, ...], *args: Any) -> None:
+            """把动作的失败写进它自己的全部输出槽，让依赖者能醒来重抛。"""
+            try:
+                action(*args)
+            except BaseException as exc:
+                for owner in owners:
+                    owner.fail(exc)
+                raise
+
+        executors = [
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"af-pipe-{index}")
+            for index in range(stage_count)
+        ]
+        try:
+            futures = []
+            for index in range(stage_count):
+                executor = executors[index]
+                for kind, mb in order:
+                    if kind == "fwd":
+                        owners = (
+                            fwd_slots[(index, mb)],
+                            activations[(index, mb)],
+                        )
+                        futures.append(
+                            executor.submit(guarded, forward, owners, index, mb)
+                        )
+                    else:
+                        owners = (bwd_slots[(index, mb)],)
+                        futures.append(
+                            executor.submit(guarded, backward, owners, index, mb)
+                        )
+            error: Optional[BaseException] = None
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as exc:  # 先等全部结束，再抛第一个失败
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+
+            for index in range(stage_count):
+                totals.update(stage_totals[index])
+            self.optimizer.step(totals)
+            self._replicate()
+        finally:
+            for executor in executors:
+                executor.shutdown(wait=True)
+            self.backend.set_device(origin)
+
+        losses = [
+            float(fwd_slots[(stage_count - 1, mb)].get())
+            for mb in range(micro_batches)
+        ]
+        self.last_resident_peak = peak[0]
+        self.steps += 1
+        return float(np.mean(losses))
+
     def __repr__(self) -> str:
         return (
             f"PipelineTrainer(stages={len(self._stages)}, devices={self.devices}, "
             f"params={len(self.store)}, reduction={self.reduction!r}, "
-            f"schedule={self.schedule!r})"
+            f"schedule={self.schedule!r}, concurrent={self.concurrent!r})"
         )
 
 
@@ -567,3 +798,33 @@ class _ResidentTracker:
 
     def remove(self, state: dict) -> None:
         self.live -= 1
+
+
+class _Slot:
+    """一次跨线程交接：要么一个值，要么一个异常，谁先到算谁。
+
+    不能用 ``Future``：消费者可能先于生产者的 ``submit`` 执行（依赖链上的
+    任务由协调者按段依次提交），而 ``Future`` 只能在提交时拿到。槽对象在
+    派发前就建好，生产者 ``put`` / ``fail``，消费者 ``get`` 阻塞等待。
+    """
+
+    __slots__ = ("_event", "_value", "_error")
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._value: Any = None
+        self._error: Optional[BaseException] = None
+
+    def put(self, value: Any) -> None:
+        self._value = value
+        self._event.set()
+
+    def fail(self, exc: BaseException) -> None:
+        self._error = exc
+        self._event.set()
+
+    def get(self) -> Any:
+        self._event.wait()
+        if self._error is not None:
+            raise self._error
+        return self._value

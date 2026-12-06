@@ -237,7 +237,7 @@ GPU 作业仍未接上真实 runner。
 | 后端接入 | 两个必需方法 + 六个可选契约；新硬件写一个包即可（HIP 为证），IR / 前端 / 优化零改动 | PyTorch 需 PrivateUse1 / dispatch key；JAX 需 PJRT plugin；ONNX Runtime 需 Execution Provider；TVM 需 BYOC | 接入面更窄，代价是生态工具要自己写 |
 | 算子覆盖 | 120 个 IR 算子；前端代码里出现 116 个 `aten.*` 名字（含拒绝面） | PyTorch 的 aten 是全集量级；JAX 以 Primitive 为基；ONNX Runtime 按 ONNX op 集 | 我们是**子集**，缺的算子显式拒绝，不静默降级 |
 | 精度 | f32 / f16 全覆盖（65 个设备算子），bf16 32 个，f64 与复数部分承接 | 各家覆盖更宽，且已有 FP8 / FP4 等低精度格式 | 量化有 weight-only int8 与 W8A8（int8 输入、int32 累加的设备内核，5.309），对称与非对称零点两套主机侧语义（非对称见 5.315、量化 / 反量化内核见 5.322、融合线性层见 5.323；逐组的非对称 `dequantize_i8_group_zp` 见 5.321），逐组（per-group）weight-only 反量化（`dequantize_i8_group` / `_zp`，5.317 语义、5.321 设备内核），以及 QAT 的假量化算子（5.311，scale 不可学）与 LSQ 的可学步长版本（5.312），fp8 的 cast 已落到设备端（5.325，载体仍是 f32、不省带宽），但没有 fp8 GEMM |
-| 分布式 | DP（主机中转 / 设备侧 NCCL）、ZeRO-1/2/3、GPipe / 1F1B、张量并行（仅前向） | PyTorch 有 FSDP / DTensor / 专家并行；JAX 有 `pjit` / sharding | 缺专家并行、P2P 与 FSDP 等价物 |
+| 分布式 | DP（主机中转 / 设备侧 NCCL）、ZeRO-1/2/3、GPipe / 1F1B（含段级并发）、张量并行（前向 + 反向）、三维并行 rank 布局与通信组划分、多机 unique id 分发与进程拉起 | PyTorch 有 FSDP / DTensor / 专家并行；JAX 有 `pjit` / sharding | 缺专家并行、P2P 与 FSDP 等价物；段级并发仅在参考后端验证 |
 | 推理服务 | OpenAI 兼容 HTTP、连续批处理、设备态解码、分页 KV cache（`PagedGenerator` 的 token→token 闭环与自动前缀缓存，5.310 / 5.335；未接 `LMRunner`）、贪心投机解码 | PyTorch 生态靠 vLLM / TGI 等；ONNX Runtime 有 Serving | 自带服务面；权重能读 safetensors（5.313）与 GGUF（5.348，v2/v3 + 主流 ggml 量化块）、文本能过 ByteLevel BPE（5.314）、WordPiece（5.345）与 Unigram / SentencePiece（5.347，含 `Metaspace` 与 precompiled 字符映射），但没有内置 HF 权重转换表、不解 IQ / TQ 量化 |
 | 生态 | 能读 safetensors（5.313，按需读取 + 名字 / 布局显式映射）与 GGUF（5.348，mmap 按需解码）；能读 HF `tokenizer.json` 的 ByteLevel BPE 谱系（5.314）；无预训练权重分发、无 Hub、无第三方算子库 | 各自有完整生态 | 权重与分词入口已通，分发仍然缺位 |
 | 失败语义 | 能力未覆盖即显式报错（构图期拒绝或 `BackendCapabilityError`），捕获期登记、replay 后复查 | 常见做法是回落或静默降级 | 这是设计差异，不是能力差异 |
@@ -519,7 +519,20 @@ aetherflow/
 │   │   ├── ema.py          参数滑动平均：初始化即复制，原地写回
 │   │   ├── lm.py           语言模型数据侧：left padding + mask + reset；标签可编码成 one-hot 或 `(B,T)` 整数扁平下标（5.120、5.179、5.188）
 │   │   ├── loop.py         训练循环：反向图建一次，step/run 负责种子与梯度名（5.66）；设备态常驻见 5.84；训练状态存档与续训见 5.180
-│   │   └── parallel.py     多卡最小闭环：跨卡拷贝（主机中转）+ 主机侧 allreduce + 数据并行 Trainer（5.190）
+│   │   ├── parallel.py     多卡最小闭环：跨卡拷贝（主机中转）+ 主机侧 allreduce + 数据并行 Trainer（5.190）
+│   │   ├── sharded.py      ZeRO-1：优化器状态按参数名分片
+│   │   ├── zero.py / zero2.py / zero3.py   跨进程 ZeRO 三级：槽位 / 梯度 / 参数分片（5.229 / 5.231 / 5.233）
+│   │   ├── shard_io.py     分布式存档合并与重分片（N 分片 ↔ 一份完整状态）
+│   │   ├── tensor_parallel.py  张量并行：列 / 行并行线性层、attention 头切分、TP 构建器，含反向集合通信（5.240）
+│   │   ├── pipeline.py     GPipe / 1F1B 流水：每段一块卡；可选 ``concurrent=True`` 段级线程并发
+│   │   ├── parallel_plan.py    三维并行 rank 布局与 DP / TP / PP 通信组划分
+│   │   ├── distributed.py  多 rank 启动：环境变量约定、unique id 分发与进程拉起（5.232）
+│   │   ├── host_collective.py  跨进程主机中转集合通信（父进程汇总后散回）
+│   │   ├── nccl.py         NCCL / RCCL 集合通信：AllReduce / ReduceScatter / AllGather / Broadcast（5.228 / 5.244）
+│   │   ├── recompute.py    激活重算（梯度检查点）：分段重放的反向
+│   │   ├── bn.py           训练态 BatchNorm 的 running stats 维护
+│   │   ├── dataset.py      memmap token 流、跨文档打包、多 worker 分片
+│   │   └── monitor.py      训练日志回调：平滑损失、吞吐、剩余时间与 JSONL 落盘
 │   ├── conformance.py      后端一致性套件：固定图集 + 五条契约检查
 │   ├── fuzz.py             IR 差分模糊测试：随机图 + 五条不变量 + 非法属性变异 + 运行期语义错误（8 条固定用例），可选与 CUDA / HIP 逐例对拍（5.38、5.139、5.158、5.175）
 │   └── plugin.py           插件算子扩展面：命名空间护栏 + 可卸载 + 内置保护
@@ -10840,7 +10853,11 @@ codegen / tuning / memory / stream。
   跨卡拷贝与数据并行最小闭环，仍不是 peer-to-peer，也没有真正的并发。
 - 枚举会临时切换当前设备读显存，结束后还原；如果另一个线程同时依赖
   "当前设备"这一进程级状态，两者仍需外部加锁。HIP 与 CUDA 的都是进程级
-  当前设备，这一点不会因为本文档的封装而改变。
+  当前设备，这一点不会因为本文档的封装而改变。流水的段级并发
+  （``PipelineTrainer(concurrent=True)``）因此只在参考后端验证过：它要求
+  "当前设备"按线程隔离，而本家 CUDA / HIP 后端切卡还会丢弃绑在旧卡上的
+  分层池与缓存，多段共用一个后端对象并不安全；真机需按段各建后端实例或
+  改切卡语义，两者均未实测。
 
 
 ### 5.165　分组 / depthwise 卷积：不再逐组 im2col

@@ -4872,3 +4872,46 @@ test_train` 127 tests OK；ruff 通过。
 
 
 
+
+## 流水段级并发：concurrent=True（2026-12-06）
+
+**动机**：默认流水路径是单进程串行切卡，收益只在容量，不在吞吐——段 1 在算
+micro-batch 1 的前向时，段 0 只能空等。段之间本就没有数据依赖以外的耦合，
+缺的只是一个"让不同段同时 execute"的载体。
+
+**接口**（`train/pipeline.py`）：
+- `PipelineTrainer(..., concurrent=True)`，默认 False 保持原行为；非 bool 在
+  构造期 `TypeError`。
+- 每段一个常驻 `ThreadPoolExecutor(max_workers=1)`；调度仍按
+  sequential / gpipe / 1f1b 在**每段内部**展开，段 i 的第 k 个动作与串行路径
+  同序，因此梯度按 micro-batch 升序累加，数值与串行**逐位一致**。
+- 跨段交接用 `_Slot`（`threading.Event` + value/error）：
+  - 前向产生段 `to_host` 后 `put`，消费段 `to_array` 后取；
+  - 反向 `dout` 同理，从后往前传；
+  - 激活也放进槽（`activations[(index, mb)]`），反向 `pop().get()`。
+- 失败时 `guarded(action, owners)` 对依赖它的全部槽 `fail(exc)`，等待者
+  立即抛同一个异常，不会留下阻塞线程；`step` 收齐所有 future 后抛第一个
+  异常，参数不更新。
+- 段间只交换**主机数组**，不用 `copy_across_devices`：后者单次调用内切两次
+  设备，两个线程并发会把"当前设备"搅在一起。
+- 结束后 `executor.shutdown(wait=True)` 并 `set_device(origin)` 还原。
+
+**验证**：`tests.test_pipeline` 32 tests OK，其中 `PipelineConcurrencyTest` 5 条：
+- 三种调度 × 3 段 × micro=2 × 2 步，参数与串行逐位 `array_equal`，loss 与
+  `last_resident_peak` 相等；
+- gpipe 下用 `threading.Barrier` 证明"段 0 第二份前向"与"段 1 第一份前向"
+  确实在两个线程同时执行（不是顺序假并发）；
+- 工作线程异常原样抛回、参数不变、设备回 0；
+- 1f1b 下三块设备都被切到过，结束回 0；
+- `concurrent="yes"` → TypeError。
+定向跑 `tests.test_pipeline + test_parallel + test_tensor_parallel +
+test_parallel_plan` 共 126 tests OK（skip 5）；ruff 通过。
+
+**边界（未实测，别当成已支持）**：
+- 只有**参考后端**验证过。本家 CUDA / HIP 后端把当前设备存成进程级一份，
+  `set_device` 还会 `_tiered.close()` 丢弃绑在旧卡上的分层池与设备缓存；
+  多段共用一个后端对象、两线程切卡会互相踩缓存，**不安全**。
+- 真机要用：按段各建一个后端实例（设备号固定、不切卡），或把设备态改成
+  线程局部——两种改法都未实测，也未接入 conformance。
+- Python GIL 下，收益只在 `execute` 释放 GIL（设备后端 / numpy C 例程）时
+  出现；纯 Python 后端上并发只用于验证顺序与异常传播。

@@ -8,6 +8,7 @@
 的梯度按 1/份数 加权、一次 step 结束后后端回到调用前的设备。
 """
 
+import threading
 import unittest
 
 import numpy as np
@@ -649,6 +650,146 @@ class PipelineOverlapTest(unittest.TestCase):
                 rtol=1e-6,
                 atol=1e-7,
                 err_msg=f"重叠改动了 {name}：拷贝时机不应影响数值",
+            )
+
+
+class _GateDevices(_FakeDevices):
+    """在"段 0 的第二份前向"与"段 1 的第一份前向"架一道双人闸。
+
+    这两个动作没有先后依赖（前者不依赖任何段，后者的上游是段 0 的**第一**
+    份前向），所以只有两个段的工作线程真并发时，闸才会同时等到两个人。
+    串行实现会在这里超时——这正是本用例要区分的。
+    """
+
+    def __init__(self, count=3, timeout=5.0):
+        super().__init__(count)
+        self.gate = threading.Barrier(2, timeout=timeout)
+        self.seen = {}
+        self.lock = threading.Lock()
+        self.met = []
+
+    def execute(self, graph, inputs):
+        with self.lock:
+            count = self.seen.get(graph.name, 0) + 1
+            self.seen[graph.name] = count
+        if (graph.name, count) in (("stage0", 2), ("stage_mid", 1)):
+            self.met.append((graph.name, threading.current_thread().name))
+            self.gate.wait()
+        return super().execute(graph, inputs)
+
+
+class _ExplodingDevices(_FakeDevices):
+    """第一次中间段前向正常，第二次抛错；用来验证异常能从工作线程抛回。"""
+
+    def __init__(self, count=3):
+        super().__init__(count)
+        self.seen = {}
+        self.lock = threading.Lock()
+
+    def execute(self, graph, inputs):
+        with self.lock:
+            count = self.seen.get(graph.name, 0) + 1
+            self.seen[graph.name] = count
+        if graph.name == "stage_mid" and count == 2:
+            raise RuntimeError("中间段第二次前向失败")
+        return super().execute(graph, inputs)
+
+
+class PipelineConcurrencyTest(unittest.TestCase):
+    """``concurrent=True``：段级真并发，但数值与串行逐位一致。"""
+
+    def _stages3(self, batch=4):
+        return [
+            PipelineStage(_stage0(batch), params=("w1", "b1"), output="h1"),
+            PipelineStage(
+                _stage_mid(batch), params=("w2", "b2"), inputs=("h1",), output="h2"
+            ),
+            PipelineStage(
+                _stage_last(batch, incoming="h2"),
+                params=("w3", "b3"),
+                inputs=("h2",),
+                output="loss",
+            ),
+        ]
+
+    def _make(self, store, schedule, backend=None, concurrent=True):
+        return PipelineTrainer(
+            self._stages3(),
+            store,
+            Adam(store.arrays(), lr=1e-2),
+            backend=_FakeDevices(3) if backend is None else backend,
+            devices=[0, 1, 2],
+            schedule=schedule,
+            concurrent=concurrent,
+        )
+
+    def test_matches_serial_bitwise_for_every_schedule(self):
+        batch, micro, steps = 4, 2, 2
+        data = _batch(batch * micro * steps)
+        for schedule in ("sequential", "gpipe", "1f1b"):
+            serial_store = _store3()
+            serial = self._make(serial_store, schedule, concurrent=False)
+            concurrent_store = _store3()
+            trainer = self._make(concurrent_store, schedule)
+            for step in range(steps):
+                start = step * batch * micro
+                piece = {
+                    "x": data["x"][start : start + batch * micro],
+                    "target": data["target"][start : start + batch * micro],
+                }
+                serial_loss = serial.step(piece, micro_batches=micro)
+                loss = trainer.step(piece, micro_batches=micro)
+                self.assertEqual(loss, serial_loss, msg=f"{schedule} 第 {step} 步损失不同")
+                self.assertEqual(
+                    trainer.last_resident_peak,
+                    serial.last_resident_peak,
+                    msg=f"{schedule} 的驻留峰值与串行不同",
+                )
+            for name in serial_store.names:
+                self.assertTrue(
+                    np.array_equal(concurrent_store[name], serial_store[name]),
+                    msg=f"{schedule} 的 {name} 与串行不逐位一致",
+                )
+
+    def test_stages_really_overlap(self):
+        # gpipe 的段内顺序是"先全前向"：段 0 的第二份前向与段 1 的第一份
+        # 前向互不依赖，必须能同时进入 execute。
+        backend = _GateDevices(3)
+        store = _store3()
+        trainer = self._make(store, "gpipe", backend=backend)
+        trainer.step(_batch(8), micro_batches=2)
+        self.assertEqual(len(backend.met), 2, msg="两段没有在闸上会合")
+        self.assertNotEqual(backend.met[0][1], backend.met[1][1], msg="两个动作跑在同一线程上")
+
+    def test_worker_exception_propagates_and_does_not_step(self):
+        backend = _ExplodingDevices(3)
+        store = _store3()
+        before = {name: store[name].copy() for name in store.names}
+        trainer = self._make(store, "gpipe", backend=backend)
+        with self.assertRaisesRegex(RuntimeError, "中间段第二次前向失败"):
+            trainer.step(_batch(8), micro_batches=2)
+        for name in store.names:
+            np.testing.assert_array_equal(store[name], before[name])
+        self.assertEqual(backend.current_device(), 0, msg="失败后没有回到调用前的设备")
+
+    def test_workers_switch_all_devices_and_restore_origin(self):
+        backend = _FakeDevices(3)
+        store = _store3()
+        trainer = self._make(store, "1f1b", backend=backend)
+        trainer.step(_batch(8), micro_batches=2)
+        self.assertEqual(set(backend.switches), {0, 1, 2})
+        self.assertEqual(backend.current_device(), 0)
+
+    def test_concurrent_must_be_bool(self):
+        store = _store3()
+        with self.assertRaises(TypeError):
+            PipelineTrainer(
+                self._stages3(),
+                store,
+                Adam(store.arrays(), lr=1e-2),
+                backend=_FakeDevices(3),
+                devices=[0, 1, 2],
+                concurrent="yes",
             )
 
 
