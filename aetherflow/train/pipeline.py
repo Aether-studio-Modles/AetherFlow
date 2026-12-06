@@ -14,10 +14,20 @@
     主机侧把各 micro-batch 的梯度按权重相加 → optimizer.step
     每段参数写回本段所在卡
 
-**这不是重叠式流水。** 后端是单进程串行切卡（5.190 的边界），所以"前向的
-micro-batch 1 与反向的 micro-batch 0 并发"做不到；本实现给的是 **GPipe 的
-调度骨架**：micro-batch 逐个走完全部段，再逆序反向。收益是**容量**（每段
-只占一块卡的显存/参数），不是吞吐。如实写在接口上，不假装能重叠。
+**重叠的边界。** 后端是单进程串行切卡（5.190 的边界），所以"前向的
+micro-batch 1 与反向的 micro-batch 0 并发"做不到；本实现给的是 **GPipe /
+1F1B 的调度骨架**：收益是**容量**（每段只占一块卡的显存/参数），不是吞吐。
+调度之外，本层把**拷贝的重叠**做实：
+
+- 损失的 D2H 在最后一段前向结束时发起，直到本份反向结束才取值——反向的
+  种子是常量，不读损失值，所以这次传输可以和后向的 execute 排在一起；
+- 每段参数梯度的 D2H 在段反向 execute 之后立即发起，与更早段的反向计算
+  重叠，等本份所有段都排完再逐块累加。
+
+没有异步 D2H 的后端（numpy / 普通页内存）上这两个动作退化为同步拷贝，
+语义与数值都不变；写法仍然是"发起 → 继续排计算 → 最后取值"，只是等不到
+重叠。这里刻意只动**拷贝的时机**，不动段间 `dout` 的传输：它必须等主机
+拿到上一段的结果才能开始下一段的 execute，没有可重叠的空间。
 
 **数值上不要求逐位相同。** 整批一次算与 micro-batch 分别算再相加，矩阵乘
 内部的归约顺序不同，浮点结果会有 1e-7 量级的差异。判据因此是"与单卡整图
@@ -38,6 +48,7 @@ import numpy as np
 
 from ..ir.grad import backward
 from ..ir.graph import Graph
+from ..runtime.executor import _HostCopy
 from .optim import Optimizer
 from .parallel import (
     _REDUCTIONS,
@@ -54,6 +65,18 @@ __all__ = ["PipelineStage", "PipelineTrainer"]
 #: 预热"段数-1"份后交替"反向一份、前向下一份"（驻留 = 段数-1）。
 #: 三者数值等价，差别只在"有几份段间激活同时活着"。
 _SCHEDULES = ("sequential", "gpipe", "1f1b")
+
+
+def _host_async(backend: Any, value: Any) -> _HostCopy:
+    """发起一次 D2H 并返回句柄；后端没有异步面时退回同步拷贝。
+
+    ``to_host_async`` 不是后端契约的一部分（5.271）：第三方后端只要给出
+    ``to_host`` 就能训练，异步只是本家设备后端的优化，不实现也不会错。
+    """
+    fn = getattr(backend, "to_host_async", None)
+    if fn is None:
+        return _HostCopy(backend.to_host(value))
+    return fn(value)
 
 
 @dataclass(frozen=True)
@@ -430,6 +453,9 @@ class PipelineTrainer:
 
         段间激活留在**产生它的那张卡**上，反向到该段时直接用，不再从主机
         重新上传——否则每段要两头往返一趟，而这段激活本来就是这张卡算出来的。
+
+        最后一段的损失只发起 D2H、不等待：反向的种子是常量，不读损失值，
+        取值推迟到 :meth:`_backward_micro` 返回时。
         """
         start = index * chunk
         piece = {
@@ -454,7 +480,8 @@ class PipelineTrainer:
             feed.update({name: piece[name] for name in self._stage_data[stage_index]})
             out = self.backend.execute(stage.graph, feed)[stage.output]
             if stage_index == count - 1:
-                loss = float(self.backend.to_host(out))
+                # 只发起，不等：这次 D2H 与后面的反向 execute 重叠。
+                loss = _host_async(self.backend, out)
             else:
                 activations[stage_index] = out
         state = {"index": index, "piece": piece, "activations": activations, "loss": loss}
@@ -468,11 +495,17 @@ class PipelineTrainer:
         seed: float,
         resident: "_ResidentTracker",
     ) -> float:
-        """逆序反向，dout 沿段间边界传回去；结束后立刻释放该份的激活。"""
+        """逆序反向，dout 沿段间边界传回去；结束后立刻释放该份的激活。
+
+        每段的参数梯度只发起 D2H，不在这里等：更早段的反向 execute 可以
+        先排上去。设备数组由 ``pending`` 的第三项持有，避免异步拷贝还没
+        完成、arena 就把这块内存回收。
+        """
         activations = state["activations"]
         piece = state["piece"]
         count = len(self._stages)
         dout: Any = None
+        pending: List[Tuple[str, _HostCopy, Any]] = []
         for stage_index in reversed(range(count)):
             stage = self._stages[stage_index]
             self.backend.set_device(self.devices[stage_index])
@@ -494,13 +527,17 @@ class PipelineTrainer:
                 )
             result = self.backend.execute(self._bwd[stage_index], feed)
             for name in stage.params:
-                totals[name] += self.backend.to_host(result["d" + name])
+                value = result["d" + name]
+                pending.append((name, _host_async(self.backend, value), value))
             if stage_index > 0:
                 dout = result["d" + stage.inputs[0]]
+        # 全部段的反向都排完了，这时才逐块等拷贝结束并累加。
+        for name, handle, _keep in pending:
+            totals[name] += handle.value()
         # 这一份的段间激活到这里就没人再读了：马上放掉，峰值才有意义。
         state["activations"] = []
         resident.remove(state)
-        return state["loss"]
+        return float(state["loss"])
 
     def __repr__(self) -> str:
         return (

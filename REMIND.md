@@ -4799,6 +4799,54 @@ amsgrad 的手算与存档互斥、OneCycle 端点/升段/降段单调/非法参
 Plateau 的耐心计数/下限/NaN/存档往返，以及 map-style 的默认与自定义
 collate、可复现洗牌、跨轮不同、中途续批、模式互斥与拒绝面。
 
+## 张量并行反向：列并行先归约、行并行本地切（2026-12-06）
+
+**动机**：TP 前向只能证明"切开的权重算得出同一个结果"，能不能训大模型
+还要看反向的通信边界对不对——少一次 `all_reduce` 就是 `1/W` 的梯度，
+多一次就是白跑一遍集合通信。
+
+**接口**（`train/tensor_parallel.py`）：
+- `TensorParallelGraphs(forward=(attn, ff), backward_attn_params,
+  backward_attn_norm, backward_ff_params, backward_ff_norm)`；
+  `TensorParallelBlock.build_graphs()` 一次构建、可跨步复用。
+- `forward(collective, x, params, *, backend=None, graphs=None)`：
+  返回 `(y, x1)`，`x1` 是 FF 段之前的残差，反向要接上。
+- `backward(collective, dy, x, params, *, x1=None, backend=None,
+  graphs=None)`：返回 `(dx, grads)`，`grads` 只有本 rank 的本地分片 /
+  完整复制参数，键为 `ln1_g/ln1_b/wq/wk/wv/wo/ln2_g/ln2_b/w1/w2`。
+- `all_gather_grads(collective, local_grads)`：复制参数直接取本地值，
+  分片参数扁平 `all_gather` 后 reshape 并沿 `shard_axes` 拼接；缺名 /
+  多名 / 形状不符都显式 `ValueError`。
+- `non_trainable`：非 fused attention 的 `scale` 是图输入但固定为
+  `1/sqrt(head_dim)`，不参与求导，也不进梯度汇总。
+
+**通信语义**（与 Megatron 一致）：
+1. 每段反向拆两张图——"参数图"对 `w*` 与 LayerNorm 输出求导，得到本地
+   参数梯度与**部分和**形式的 `dh`；先 `all_reduce` 这个 `dh`，再以完整
+   梯度为种子跑"归一化图"，拿 `dx` 与 `dln_*`。每份共 2 次 `all_reduce`
+   （FF 段的 `dh2`、attn 段的 `dh1`）。
+2. 行并行层（`wo`/`w2`）的输入 / 权重梯度是本地切片，不通信；列并行层
+   （`wq/wk/wv/w1`）的输入梯度是部分和，归约后 LayerNorm 才看得到完整值。
+3. IR 里仍然没有 collective 节点；通信全部发生在图与图之间。
+
+**流水重叠**（`train/pipeline.py`）：
+- 单进程串行切卡的前提没变（前向 micro-batch 与反向 micro-batch 无法
+  并发），重叠的是**拷贝**：最后一段的损失 `to_host_async` 在最后一段
+  前向结束时发起，取值推迟到本份反向结束（反向种子是常量，不读损失）；
+  各段参数梯度的 D2H 在段反向 `execute` 后立即发起，与更早段反向重叠，
+  全部段排完才逐块累加。
+- 设备数组由 pending 的第三项持有到取值之后，防止异步拷贝完成前 arena
+  回收；没有 `to_host_async` 的后端退回 `to_host`，数值语义不变。
+- 段间 `dout` 的传输**不重叠**：下一段 `execute` 必须等主机拿到结果，
+  没有可重叠的空间。
+
+**验证**：`tests.test_tensor_parallel` 36 tests OK（world=1/2/4、
+fused、缓存图复用、`dx` 与全部参数梯度对拍稠密分析反向、复制参数的
+各 rank 本地梯度逐位相同、拒绝面）；`tests.test_pipeline` 27 tests OK
+（含 3 条重叠用例：损失拷贝早于首段反向、每段梯度拷贝落在下一段反向
+之前、重叠前后参数逐位一致）；`tests.test_zero + test_parallel +
+test_train` 127 tests OK；ruff 通过。
+
 
 
 

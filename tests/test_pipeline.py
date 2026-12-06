@@ -14,6 +14,7 @@ import numpy as np
 
 from aetherflow import Graph, ReferenceBackend, backward, f32
 from aetherflow.backends.contracts import DeviceInfo
+from aetherflow.runtime.executor import _HostCopy
 from aetherflow.train import (
     Adam,
     ParameterStore,
@@ -57,6 +58,31 @@ class _FakeDevices:
 
     def execute(self, graph, inputs):
         return self._ref.execute(graph, inputs)
+
+
+class _RecordingDevices(_FakeDevices):
+    """记录 ``execute`` 与 D2H 的先后顺序；异步面用已完成的句柄模拟。
+
+    句柄本身是同步的，但"发起"这一事件被记下来了——用例验证的正是重叠
+    的**时机**：损失拷贝排进反向之前、梯度拷贝排进更早段反向之前。
+    """
+
+    def __init__(self, count=2):
+        super().__init__(count)
+        self.events = []
+
+    def execute(self, graph, inputs):
+        self.events.append(("execute", graph.name))
+        return super().execute(graph, inputs)
+
+    def to_host(self, value):
+        self.events.append(("to_host", np.asarray(value).shape))
+        return super().to_host(value)
+
+    def to_host_async(self, value, stream=None):
+        array = np.asarray(value)
+        self.events.append(("host_async", array.shape))
+        return _HostCopy(array)
 
 
 def _store(seed=0):
@@ -537,6 +563,93 @@ class PipelineScheduleTest(unittest.TestCase):
         store = _store()
         with self.assertRaises(ValueError):
             self._make(_stages(), store, 2, "interleaved")
+
+
+class PipelineOverlapTest(unittest.TestCase):
+    """拷贝的重叠：发起时机推到真正需要取值之前，不与计算串成一条队。"""
+
+    def _stages3(self, batch=4):
+        return [
+            PipelineStage(_stage0(batch), params=("w1", "b1"), output="h1"),
+            PipelineStage(
+                _stage_mid(batch), params=("w2", "b2"), inputs=("h1",), output="h2"
+            ),
+            PipelineStage(
+                _stage_last(batch, incoming="h2"),
+                params=("w3", "b3"),
+                inputs=("h2",),
+                output="loss",
+            ),
+        ]
+
+    def _trainer(self, backend):
+        store = _store3()
+        return PipelineTrainer(
+            self._stages3(),
+            store,
+            Adam(store.arrays(), lr=1e-2),
+            backend=backend,
+            devices=[0, 1, 2],
+        )
+
+    def test_loss_copy_is_issued_before_backward(self):
+        backend = _RecordingDevices(3)
+        trainer = self._trainer(backend)
+        trainer.step(_batch(4), micro_batches=1)
+        events = backend.events
+        forward_last = events.index(("execute", "stage_last"))
+        backward_last = events.index(("execute", "stage_last_backward"))
+        copies = [i for i, event in enumerate(events) if event[0] == "host_async"]
+        # 第一份、唯一一份前向结束后，紧接着发起的拷贝就是损失
+        self.assertEqual(copies[0], forward_last + 1)
+        # 取值推迟到反向之后：拷贝排进了最后一段反向之前
+        self.assertLess(copies[0], backward_last)
+
+    def test_gradient_copies_overlap_earlier_stage_backward(self):
+        backend = _RecordingDevices(3)
+        trainer = self._trainer(backend)
+        trainer.step(_batch(4), micro_batches=1)
+        events = backend.events
+        positions = [
+            i
+            for i, event in enumerate(events)
+            if event[0] == "execute" and event[1].endswith("_backward")
+        ]
+        self.assertEqual(len(positions), 3)
+        # 每段反向 execute 之后、下一段反向 execute 之前，发起本段两个参数的
+        # D2H；它并不在这里等待，而是与更早段的反向计算重叠。
+        for index, start in enumerate(positions):
+            end = positions[index + 1] if index + 1 < len(positions) else len(events)
+            copies = [e for e in events[start + 1 : end] if e[0] == "host_async"]
+            self.assertEqual(len(copies), 2)
+        # 三段的两个参数，加上一次损失：全部是"发起"而不是同步拷贝
+        self.assertEqual(
+            sum(1 for event in events if event[0] == "host_async"), 1 + 2 * 3
+        )
+
+    def test_overlap_does_not_change_numerics(self):
+        """异步面只是把同步点后移；参数更新必须与逐段同步拷贝一致。"""
+        data = _batch(4)
+        stores = {}
+        for label, backend in (("sync", _FakeDevices(3)), ("async", _RecordingDevices(3))):
+            store = _store3()
+            trainer = PipelineTrainer(
+                self._stages3(),
+                store,
+                Adam(store.arrays(), lr=1e-2),
+                backend=backend,
+                devices=[0, 1, 2],
+            )
+            trainer.step(data, micro_batches=1)
+            stores[label] = store
+        for name in stores["sync"].names:
+            np.testing.assert_allclose(
+                stores["async"][name],
+                stores["sync"][name],
+                rtol=1e-6,
+                atol=1e-7,
+                err_msg=f"重叠改动了 {name}：拷贝时机不应影响数值",
+            )
 
 
 if __name__ == "__main__":

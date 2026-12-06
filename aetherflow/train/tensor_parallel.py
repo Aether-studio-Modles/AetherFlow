@@ -29,10 +29,21 @@
 ``all_reduce``，再拼上残差。图外面只剩两次加法，其余（LayerNorm、matmul、
 softmax、SiLU）全部在 IR 里。
 
-**这一层只做前向。** 反向的集合通信（行并行输入梯度求和、列并行权重梯度按列
-拼接）与优化器状态分片属于 Zero / FSDP 的范畴，未接入；不要把它当成可训练的
-张量并行实现。切分后的参数仍是普通 numpy 数组，交给 ``ParameterStore`` 的
-只是"每个 rank 各自的那一份"。
+**反向的集合通信与 Megatron 一致。** 每段反向要做两件事：
+
+1. 列并行层（``wq``/``wk``/``wv``/``w1``）的输入梯度是**部分和**，必须
+   ``all_reduce`` 后才能继续往 LayerNorm 传；
+2. 行并行层（``wo``/``w2``）的输入梯度与权重梯度都是本地切片，不需要通信。
+
+实现上把每段再拆成"参数图"与"归一化图"：参数图对 ``w*`` 与 LayerNorm 输出
+求导，拿到部分和形式的归一化输出梯度后先归约，再把完整梯度喂给归一化图，
+得到 ``dx`` 与 ``dln_*``。这样 LayerNorm 的反向看到的永远是完整张量，不需要
+在 IR 里发明 collective 节点。:meth:`TensorParallelBlock.all_gather_grads`
+用 ``all_gather`` 把各 rank 的本地分片梯度拼回完整梯度，供需要整份参数的
+调用方（校验、非分片优化器）使用。
+
+优化器状态分片属于 Zero / FSDP 的范畴，不在本层；切分后的参数仍是普通 numpy
+数组，交给 ``ParameterStore`` 的只是"每个 rank 各自的那一份"。
 """
 
 from __future__ import annotations
@@ -43,6 +54,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ..backends.reference_backend import ReferenceBackend
+from ..ir.grad import backward
 from ..ir.graph import Graph, Value
 from ..ir.types import f32
 from ..models.transformer import BlockSpec
@@ -55,6 +67,7 @@ __all__ = [
     "row_parallel_linear",
     "build_tensor_parallel_attention",
     "TensorParallelBlock",
+    "TensorParallelGraphs",
 ]
 
 
@@ -281,6 +294,21 @@ def build_tensor_parallel_attention(
 
 
 @dataclass(frozen=True)
+class TensorParallelGraphs:
+    """一段 TP block 的前向与反向图缓存。
+
+    ``forward`` 仍是 ``(attn, ff)`` 两张图；四张反向图分别负责"参数 + 归一化
+    输出梯度"和"归一化输入梯度"两段。构图没有数值依赖，可以跨步复用。
+    """
+
+    forward: Tuple[Graph, Graph]
+    backward_attn_params: Graph
+    backward_attn_norm: Graph
+    backward_ff_params: Graph
+    backward_ff_norm: Graph
+
+
+@dataclass(frozen=True)
 class TensorParallelBlock:
     """一个 pre-norm Transformer block 的张量并行版本。
 
@@ -370,6 +398,16 @@ class TensorParallelBlock:
             shapes["scale"] = (1,)
         return shapes
 
+    @property
+    def non_trainable(self) -> Tuple[str, ...]:
+        """作为图输入、但固定为超参的参数名（不参与求导）。
+
+        非 fused 的 attention 要把 ``1/sqrt(head_dim)`` 作为图输入送进去，
+        因为缩放发生在 softmax 之前、IR 里没有对应的常量折叠；它不是可训练
+        权重，反向与梯度汇总都不应包含它。
+        """
+        return () if self.spec.fused_attention else ("scale",)
+
     def split_dense(self, params: Mapping[str, np.ndarray]) -> Dict[str, np.ndarray]:
         """把一份完整（不分片）参数切成"本 rank 的那一份"。
 
@@ -406,7 +444,18 @@ class TensorParallelBlock:
     # -- 构图 ---------------------------------------------------------
 
     def build(self) -> Tuple[Graph, Graph]:
-        """构建两段图：``attn``（输出部分和）与 ``ff``（输出部分和）。"""
+        """构建两段图：``attn``（输出部分和）与 ``ff``（输出部分和）。
+
+        两段图还各自把 LayerNorm 输出（``h1`` / ``h2``）声明为副输出：反向
+        要以它为种子注入归约后的完整梯度，只有图输出别名才能被
+        :func:`~aetherflow.ir.grad.backward` 的 ``active`` / ``seeds`` 引用。
+        """
+        g_attn, g_ff, *_ = self._build_parts()
+        return g_attn, g_ff
+
+    def _build_parts(
+        self,
+    ) -> Tuple[Graph, Graph, Dict[str, Value], Dict[str, Value], Value, Value]:
         spec = self.spec
         shapes = self.param_shapes
 
@@ -438,6 +487,7 @@ class TensorParallelBlock:
             fused_attention=spec.fused_attention,
         )
         g_attn.output(attn_partial, "attn")
+        g_attn.output(h1, "h1")
 
         g_ff = Graph("tp_ff")
         x1 = g_ff.input("x1", f32[spec.batch, spec.seq, spec.d_model])
@@ -450,8 +500,56 @@ class TensorParallelBlock:
         act = g_ff.silu(column_parallel_linear(g_ff, h2, ff_inputs["w1"]))
         ff_partial = row_parallel_linear(g_ff, act, ff_inputs["w2"])
         g_ff.output(ff_partial, "ff")
+        g_ff.output(h2, "h2")
 
-        return g_attn, g_ff
+        return g_attn, g_ff, attn_inputs, ff_inputs, h1, h2
+
+    def build_graphs(self) -> TensorParallelGraphs:
+        """构建反向图：每段拆成"参数图 + 归一化图"两张。
+
+        参数图对 ``w*`` 与 LayerNorm 输出求导（``h1`` / ``h2`` 作为 ``wrt``
+        中间值），输出本 rank 的本地参数梯度与**部分和**形式的归一化输出
+        梯度；归一化图以归约后的完整梯度为种子，只重放 LayerNorm，输出
+        ``dx`` 与 ``dln_*``。这样 LayerNorm 的反向永远看到完整张量。
+        """
+        g_attn, g_ff, attn_inputs, ff_inputs, h1, h2 = self._build_parts()
+        b_attn_params = backward(
+            g_attn,
+            wrt=[
+                attn_inputs["wq"],
+                attn_inputs["wk"],
+                attn_inputs["wv"],
+                attn_inputs["wo"],
+                h1,
+            ],
+            active=["attn"],
+            name="tp_attn_params_backward",
+        )
+        b_attn_norm = backward(
+            g_attn,
+            wrt=[attn_inputs["x"], attn_inputs["ln1_g"], attn_inputs["ln1_b"]],
+            active=["h1"],
+            name="tp_attn_norm_backward",
+        )
+        b_ff_params = backward(
+            g_ff,
+            wrt=[ff_inputs["w1"], ff_inputs["w2"], h2],
+            active=["ff"],
+            name="tp_ff_params_backward",
+        )
+        b_ff_norm = backward(
+            g_ff,
+            wrt=[ff_inputs["x1"], ff_inputs["ln2_g"], ff_inputs["ln2_b"]],
+            active=["h2"],
+            name="tp_ff_norm_backward",
+        )
+        return TensorParallelGraphs(
+            forward=(g_attn, g_ff),
+            backward_attn_params=b_attn_params,
+            backward_attn_norm=b_attn_norm,
+            backward_ff_params=b_ff_params,
+            backward_ff_norm=b_ff_norm,
+        )
 
     # -- 前向 ---------------------------------------------------------
 
@@ -469,6 +567,22 @@ class TensorParallelBlock:
         ``params`` 是本 rank 的切片（``split_dense`` 或等价产物）。所有 rank
         必须用同一个 ``collective``、按相同顺序各调用一次本方法，否则
         ``all_reduce`` 会永远等不齐。
+        """
+        return self.forward(collective, x, params, backend=backend, graphs=graphs)[0]
+
+    def forward(
+        self,
+        collective: Any,
+        x: np.ndarray,
+        params: Mapping[str, np.ndarray],
+        *,
+        backend: Any = None,
+        graphs: Optional[Tuple[Graph, Graph]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """前向并返回 ``(y, x1)``。
+
+        ``x1`` 是 attention 子层的残差输出，反向的 FF 段需要它；训练循环把
+        它原样传回 :meth:`backward` 就能省掉一次前向重算。
         """
         backend = backend or ReferenceBackend()
         g_attn, g_ff = graphs or self.build()
@@ -497,7 +611,163 @@ class TensorParallelBlock:
             feed_ff[name] = np.asarray(params[name])
         ff_partial = backend.execute(g_ff, feed_ff)["ff"]
         ff_full = _all_reduce(collective, ff_partial, what="前馈输出")
-        return x1 + ff_full
+        return x1 + ff_full, x1
+
+    # -- 反向 ---------------------------------------------------------
+
+    def backward(
+        self,
+        collective: Any,
+        dy: np.ndarray,
+        x: np.ndarray,
+        params: Mapping[str, np.ndarray],
+        *,
+        x1: Optional[np.ndarray] = None,
+        backend: Any = None,
+        graphs: Optional[TensorParallelGraphs] = None,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """本 rank 的反向，返回 ``(dx, grads)``。
+
+        ``dy`` 是完整输出梯度（每个 rank 同一份，行并行求和的伴随）。
+        ``grads`` 是本 rank 分片形状的参数梯度：列并行层是本地列片，行并行
+        层是本地行片，都不跨 rank 求和。
+
+        通信点每段两次：列并行层与 LayerNorm 输出之间的梯度是部分和，先
+        ``all_reduce`` 再继续；行并行层的输入 / 权重梯度都是本地切片，直接
+        使用。所有 rank 必须按相同的段序调用。
+        """
+        backend = backend or ReferenceBackend()
+        graphs = graphs or self.build_graphs()
+        if not isinstance(graphs, TensorParallelGraphs):
+            raise TypeError(
+                "反向需要 build_graphs() 的产物；前向的两张图不含归一化反向"
+            )
+        values = np.asarray(x)
+        grad_y = np.asarray(dy)
+        if grad_y.shape != values.shape:
+            raise ValueError(
+                f"输出梯度形状 {grad_y.shape} 必须与输入 {values.shape} 一致"
+            )
+        if grad_y.dtype != values.dtype:
+            raise ValueError(
+                f"输出梯度 dtype {grad_y.dtype} 必须与输入 {values.dtype} 一致"
+            )
+        full = self.param_shapes
+        missing = sorted(set(full) - set(params))
+        if missing:
+            raise ValueError(f"缺少本 rank 的参数：{missing}")
+
+        feed_attn = {"x": values}
+        for name in ("ln1_g", "ln1_b", "wq", "wk", "wv", "wo", "scale"):
+            if name in full:
+                feed_attn[name] = np.asarray(params[name])
+        if x1 is None:
+            attn_partial = backend.execute(graphs.forward[0], feed_attn)["attn"]
+            x1_value = values + _all_reduce(
+                collective, attn_partial, what="attention 输出（反向重建 x1）"
+            )
+        else:
+            x1_value = np.asarray(x1)
+            if x1_value.shape != values.shape:
+                raise ValueError(
+                    f"缓存的 x1 形状 {x1_value.shape} 与输入 {values.shape} 不一致"
+                )
+
+        # FF 段：先求本地参数梯度与 h2 的部分和梯度，归约后再回传到 x1。
+        feed_ff = {"x1": x1_value}
+        for name in ("ln2_g", "ln2_b", "w1", "w2"):
+            feed_ff[name] = np.asarray(params[name])
+        feed_ff_params = dict(feed_ff)
+        feed_ff_params["dff"] = grad_y
+        r_ff = backend.execute(graphs.backward_ff_params, feed_ff_params)
+        ff_names = graphs.backward_ff_params.output_names
+        dw1, dw2, dh2_partial = (r_ff[name] for name in ff_names)
+        dh2 = _all_reduce(collective, dh2_partial, what="LayerNorm2 输出的梯度")
+
+        feed_ff_norm = dict(feed_ff)
+        feed_ff_norm["dh2"] = dh2
+        r_ff_norm = backend.execute(graphs.backward_ff_norm, feed_ff_norm)
+        ff_norm_names = graphs.backward_ff_norm.output_names
+        dx1 = grad_y + r_ff_norm[ff_norm_names[0]]
+        dln2_g = r_ff_norm[ff_norm_names[1]]
+        dln2_b = r_ff_norm[ff_norm_names[2]]
+
+        # attn 段：同样的两段式；残差直连的梯度是 dx1 本身。
+        feed_attn_params = dict(feed_attn)
+        feed_attn_params["dattn"] = dx1
+        r_attn = backend.execute(graphs.backward_attn_params, feed_attn_params)
+        attn_names = graphs.backward_attn_params.output_names
+        dwq, dwk, dwv, dwo, dh1_partial = (r_attn[name] for name in attn_names)
+        dh1 = _all_reduce(collective, dh1_partial, what="LayerNorm1 输出的梯度")
+
+        feed_attn_norm = dict(feed_attn)
+        feed_attn_norm["dh1"] = dh1
+        r_attn_norm = backend.execute(graphs.backward_attn_norm, feed_attn_norm)
+        attn_norm_names = graphs.backward_attn_norm.output_names
+        dx = dx1 + r_attn_norm[attn_norm_names[0]]
+
+        grads = {
+            "ln1_g": r_attn_norm[attn_norm_names[1]],
+            "ln1_b": r_attn_norm[attn_norm_names[2]],
+            "wq": dwq,
+            "wk": dwk,
+            "wv": dwv,
+            "wo": dwo,
+            "ln2_g": dln2_g,
+            "ln2_b": dln2_b,
+            "w1": dw1,
+            "w2": dw2,
+        }
+        return dx, grads
+
+    def all_gather_grads(
+        self,
+        collective: Any,
+        local_grads: Mapping[str, np.ndarray],
+    ) -> Dict[str, np.ndarray]:
+        """用 ``all_gather`` 把各 rank 的本地分片梯度拼回完整梯度。
+
+        复制参数（LayerNorm 的 ``ln_*``）各 rank 相同，直接透传；分片参数按
+        rank 顺序把扁平分片拼回原张量，再沿 ``shard_axes`` 拼接，与
+        :func:`split_dense` 的切法互逆。
+        """
+        if collective is None or not hasattr(collective, "all_gather"):
+            raise TypeError("collective 必须提供 all_gather(send, recv)")
+        world = int(collective.world_size)
+        if world != self.world_size:
+            raise ValueError(
+                f"collective 的 world_size={world} 与 block 的 {self.world_size} 不一致"
+            )
+        full = {
+            name: shape
+            for name, shape in self.param_shapes.items()
+            if name not in self.non_trainable
+        }
+        missing = sorted(set(full) - set(local_grads))
+        extra = sorted(set(local_grads) - set(full))
+        if missing or extra:
+            raise ValueError(f"梯度名不匹配：缺少 {missing}，多出 {extra}")
+
+        out: Dict[str, np.ndarray] = {}
+        for name, shape in full.items():
+            local = np.asarray(local_grads[name])
+            if local.shape != shape:
+                raise ValueError(
+                    f"{name} 的本地梯度形状 {local.shape} 应为 {shape}"
+                )
+            axis = self.shard_axes.get(name)
+            if axis is None:
+                out[name] = np.array(local, copy=True)
+                continue
+            flat = np.ascontiguousarray(local).reshape(-1)
+            recv = np.empty(flat.size * world, dtype=flat.dtype)
+            collective.all_gather(flat, recv)
+            parts = [
+                recv[index * flat.size : (index + 1) * flat.size].reshape(shape)
+                for index in range(world)
+            ]
+            out[name] = np.concatenate(parts, axis=axis)
+        return out
 
     def __repr__(self) -> str:
         return (
