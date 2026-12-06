@@ -3321,9 +3321,87 @@ class TestEinsum(unittest.TestCase):
         with self.assertRaises(NoGradientError):
             backward(g, wrt=[x, y, z])
 
+    def test_ellipsis_batched_matmul(self):
+        rng = np.random.default_rng(15)
+        a = rng.standard_normal((2, 3, 4))
+        b = rng.standard_normal((2, 4, 5))
+        g = Graph("einsum_ellipsis")
+        x = g.input("a", f64[2, 3, 4])
+        y = g.input("b", f64[2, 4, 5])
+        g.output(
+            g.add_node("einsum", [x, y], {"equation": "...ij,...jk->...ik"}), "out"
+        )
+        self.assertEqual(g.outputs[0].type, f64[2, 3, 5])
+        got = _run(g, {"a": a, "b": b})["out"]
+        np.testing.assert_allclose(got, np.einsum("...ij,...jk->...ik", a, b), rtol=1e-12)
+
+    def test_ellipsis_shorter_operand_aligns_right(self):
+        rng = np.random.default_rng(16)
+        a = rng.standard_normal((2, 3, 4))
+        b = rng.standard_normal((4, 5))
+        g = Graph("einsum_ellipsis_short")
+        x = g.input("a", f64[2, 3, 4])
+        y = g.input("b", f64[4, 5])
+        g.output(g.add_node("einsum", [x, y], {"equation": "...ij,jk->...ik"}), "out")
+        self.assertEqual(g.outputs[0].type, f64[2, 3, 5])
+        got = _run(g, {"a": a, "b": b})["out"]
+        np.testing.assert_allclose(got, np.einsum("...ij,jk->...ik", a, b), rtol=1e-12)
+
+    def test_ellipsis_transpose(self):
+        rng = np.random.default_rng(17)
+        a = rng.standard_normal((2, 3, 4))
+        g = Graph("einsum_ellipsis_transpose")
+        x = g.input("a", f64[2, 3, 4])
+        g.output(g.add_node("einsum", [x], {"equation": "...ij->...ji"}), "out")
+        self.assertEqual(g.outputs[0].type, f64[2, 4, 3])
+        np.testing.assert_allclose(
+            _run(g, {"a": a})["out"], np.einsum("...ij->...ji", a), rtol=1e-12
+        )
+
+    def test_ellipsis_sums_explicit_axes(self):
+        rng = np.random.default_rng(18)
+        a = rng.standard_normal((2, 3, 4))
+        g = Graph("einsum_ellipsis_sum")
+        x = g.input("a", f64[2, 3, 4])
+        g.output(g.add_node("einsum", [x], {"equation": "...ij->..."}), "out")
+        self.assertEqual(g.outputs[0].type, f64[2])
+        np.testing.assert_allclose(
+            _run(g, {"a": a})["out"], np.einsum("...ij->...", a), rtol=1e-12
+        )
+
+    def test_ellipsis_output_must_keep_it(self):
+        """与 numpy 一致：输出不写 ``...`` 时不能把省略号维求和掉。"""
+        g = Graph("einsum_ellipsis_drop")
+        x = g.input("a", f64[2, 3, 4])
+        with self.assertRaises(ValueError):
+            g.add_node("einsum", [x], {"equation": "...ij->ij"})
+
+    def test_ellipsis_rejects_unequal_batch(self):
+        g = Graph("einsum_ellipsis_bad")
+        x = g.input("a", f64[2, 3, 4])
+        y = g.input("b", f64[3, 4, 5])
+        with self.assertRaises(ValueError):
+            g.add_node("einsum", [x, y], {"equation": "...ij,...jk->...ik"})
+
+    def test_ellipsis_rejects_more_explicit_than_rank(self):
+        g = Graph("einsum_ellipsis_rank")
+        x = g.input("a", f64[3, 3])
+        with self.assertRaises(ValueError):
+            g.add_node("einsum", [x], {"equation": "...ijk->ijk"})
+
+    def test_ellipsis_vjp_is_refused(self):
+        g = Graph("einsum_ellipsis_grad")
+        x = g.input("a", f64[2, 3, 4])
+        y = g.input("b", f64[2, 4, 5])
+        g.output(
+            g.add_node("einsum", [x, y], {"equation": "...ij,...jk->...ik"}), "out"
+        )
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[x, y])
+
     def test_rejects_unsupported_equations(self):
         for equation, note in (
-            ("...ij->ij", "省略号"),
+            ("...i...->i", "同一操作数内两个省略号"),
             ("ij->ii", "输出下标重复"),
             ("ij,jk", "没有 ->"),
             ("ii->i", "单个操作数内重复下标"),

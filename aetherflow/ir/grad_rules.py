@@ -1200,6 +1200,11 @@ def _einsum(ctx):
 
     要求操作数与输出都是静态形状：补维/广播的形状要写进图里。
     """
+    if "..." in ctx.attrs["equation"]:
+        raise NoGradientError(
+            "einsum 的 VJP 暂不支持省略号：请把下标写全，"
+            "或先把 batch 维 reshape / 拆开再求导"
+        )
     b = ctx.b
     terms, out_sub = _einsum_labels(ctx.attrs["equation"])
     operands = [ctx.input(i) for i in range(len(ctx.node.inputs))]

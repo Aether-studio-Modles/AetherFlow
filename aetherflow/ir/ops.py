@@ -8134,18 +8134,71 @@ register(
 _EINSUM_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
-def _parse_einsum_equation(equation, n_operands: int):
-    """解析并校验 einsum 的显式下标式。
+def _expand_einsum_ellipsis(terms, out, shapes):
+    """把每个操作数与输出里的 ``...`` 展开成显式字母。
 
-    第一版只接受"显式 ``->``、无省略号、每个操作数内下标不重复"的子集：
-    隐式输出顺序和省略号在参考实现里都依赖 numpy 的特定规则，写成显式
-    形式能避免"同一个式子在不同框架里求和顺序不同"；重复下标（对角/迹）
-    的反向需要额外的索引变换，先明确拒绝而不是给出一个可能错的规则。
+    规则与 numpy 一致：省略号维数 = 秩 - 显式下标数；短的那些从右对齐、
+    共享同一组隐式字母。于是 ``...ij,jk->...ik`` 里第二个操作数不占省略号维，
+    而 ``...ij,...jk->...ik`` 的两个 batch 维必须等长——IR 不为省略号做 1 维
+    广播（那需要一张"广播后的维"类型，IR 里没有），需要时请显式 broadcast_to。
+
+    展开发生在构图期：参考实现拿到的仍是带 ``...`` 的原式（numpy 自己会展开），
+    而 IR 的类型推导、序列化与设备端看到的都是显式字母式。
+    """
+    if shapes is None:
+        raise ValueError("einsum 含省略号时必须提供每个操作数的形状")
+    for term in terms:
+        if term.count("...") > 1:
+            raise ValueError(f"einsum 的每个操作数最多一个省略号，得到 {term!r}")
+    if out.count("...") > 1:
+        raise ValueError(f"einsum 的输出最多一个省略号，得到 {out!r}")
+
+    explicit = [len(term.replace("...", "")) for term in terms]
+    ranks = [len(shape) for shape in shapes]
+    if len(ranks) != len(terms):
+        raise ValueError(
+            f"einsum 的操作数个数 {len(terms)} 与形状个数 {len(ranks)} 不一致"
+        )
+    ellipsis_rank = [rank - count for rank, count in zip(ranks, explicit)]
+    if any(n < 0 for n in ellipsis_rank):
+        raise ValueError(
+            "einsum 的省略号无法展开：某个操作数的显式下标数超过它的秩 "
+            f"（下标 {terms!r}，形状 {[tuple(s) for s in shapes]!r}）"
+        )
+
+    used = {ch for term in terms for ch in term.replace("...", "")}
+    used |= {ch for ch in out.replace("...", "")}
+    pool = [ch for ch in sorted(_EINSUM_LETTERS) if ch not in used]
+    max_ellipsis = max(ellipsis_rank)
+    if max_ellipsis > 0 and "..." not in out:
+        raise ValueError(
+            "einsum 的输出必须保留省略号 ``...``：numpy 不允许靠输出缺省把省略号维"
+            "求和掉；要对该维求和请先显式 reshape 成普通维"
+        )
+    if max_ellipsis > len(pool):
+        raise ValueError(
+            f"einsum 的省略号需要 {max_ellipsis} 个隐式字母，"
+            f"可用字母只剩 {len(pool)} 个"
+        )
+
+    prefix = "".join(pool[:max_ellipsis])
+    expanded_terms = []
+    for term, n in zip(terms, ellipsis_rank):
+        letters = prefix[max_ellipsis - n:] if n else ""
+        expanded_terms.append(term.replace("...", letters))
+    return expanded_terms, out.replace("...", prefix)
+
+
+def _parse_einsum_equation(equation, n_operands: int, shapes=None):
+    """解析并校验 einsum 的下标式。
+
+    接受"显式 ``->``"，可选省略号 ``...``（每个操作数最多一个）。省略号按
+    :func:`_expand_einsum_ellipsis` 在构图期展开，后续校验仍只面对显式字母式；
+    同一操作数内的重复下标（对角/迹）依旧明确拒绝——它的反向需要额外的索引
+    变换，给出一个可能错的规则比拒绝更糟。
     """
     if not isinstance(equation, str):
         raise TypeError(f"einsum 的 equation 必须是字符串，得到 {equation!r}")
-    if "..." in equation:
-        raise ValueError("einsum 暂不支持省略号，请把每个下标写全")
     if "->" not in equation:
         raise ValueError("einsum 必须显式写出 '->'（隐式输出顺序容易读错）")
     lhs, out = equation.split("->")
@@ -8156,6 +8209,10 @@ def _parse_einsum_equation(equation, n_operands: int):
         raise ValueError(
             f"einsum 的下标式有 {len(terms)} 个操作数，实际收到 {n_operands} 个输入"
         )
+
+    if "..." in equation:
+        terms, out = _expand_einsum_ellipsis(terms, out, shapes)
+
     for term in terms:
         bad = [ch for ch in term if ch not in _EINSUM_LETTERS]
         if bad:
@@ -8179,7 +8236,9 @@ def _parse_einsum_equation(equation, n_operands: int):
 def _infer_einsum(inputs: Tuple[TensorType, ...], attrs: dict) -> TensorType:
     if not inputs:
         raise ValueError("einsum 至少需要 1 个输入")
-    terms, out = _parse_einsum_equation(attrs.get("equation"), len(inputs))
+    terms, out = _parse_einsum_equation(
+        attrs.get("equation"), len(inputs), [t.shape for t in inputs]
+    )
     dims: Dict[str, Dim] = {}
     for term, t in zip(terms, inputs):
         if t.rank != len(term):
@@ -8212,9 +8271,12 @@ register(
         infer=_infer_einsum,
         reference=_ref_einsum,
         attrs_schema=("equation",),
-        doc="显式下标的爱因斯坦求和：前向支持任意多个操作数（至少 1 个），"
-        "反向（VJP）目前只支持 1–2 个。不支持省略号、不支持同一操作数内"
-        "重复下标、必须写出 '->'。覆盖 ``bthd,thdq->bthq`` / ``bhqd,bhkd->bhqk`` "
-        "这类常见收缩，不必先 transpose+reshape 再 matmul。",
+        doc="显式下标的爱因斯坦求和：前向支持任意多个操作数与省略号 "
+        "``...``（每个操作数最多一个，按 numpy 的右对齐规则展开；省略号维"
+        "要求各操作数等长，不做 1 维广播，需要时请显式 broadcast_to）。"
+        "反向（VJP）只支持 1–2 个操作数且不含省略号。不支持同一操作数内"
+        "重复下标、必须写出 '->'。覆盖 ``bthd,thdq->bthq`` / "
+        "``bhqd,bhkd->bhqk`` / ``...ij,...jk->...ik`` 这类常见收缩，"
+        "不必先 transpose+reshape 再 matmul。",
     )
 )
