@@ -1853,6 +1853,29 @@ class TestTorchExport(unittest.TestCase):
                 _, expected, got = self._import_and_run(M().eval(), (x, index))
                 np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
 
+    def test_gather_matches_torch(self):
+        x2 = torch.randn(4, 6)
+        x3 = torch.randn(3, 6, 4)
+        cases = (
+            # dim=0，index 的行数比 input 少
+            (0, x2, torch.tensor([[3, 0, 2, 1, 3, 0], [1, 1, 0, 3, 2, 2]])),
+            # 负 dim，index 的列数比 input 少
+            (-1, x2, torch.tensor([[5, 1, 2], [0, 3, 4], [2, 2, 2], [1, 0, 5]])),
+            # dim 维比 input 长（torch 允许，index 值仍须在范围内）
+            (1, x2, torch.randint(0, 6, (4, 8))),
+            # 3 维 + 两个非 dim 维同时变小
+            (1, x3, torch.randint(0, 6, (2, 6, 3))),
+        )
+        for dim, x, index in cases:
+            with self.subTest(dim=dim, x=tuple(x.shape), index=tuple(index.shape)):
+
+                class M(nn.Module):
+                    def forward(self, v, idx):
+                        return torch.gather(v, dim, idx)
+
+                _, expected, got = self._import_and_run(M().eval(), (x, index))
+                np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
     def test_more_activation_decompositions_match_torch(self):
         x = torch.randn(3, 5)
         cases = (

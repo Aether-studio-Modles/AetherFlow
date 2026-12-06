@@ -4612,6 +4612,31 @@ scale 转 float 后原样交给 IR 的 `interpolate(mode="nearest")`（输出 `f
 `4120 tests / OK / 499 skipped`；ruff 通过。
 
 
+## 5.74 前端承接 aten.gather
+
+**背景**：IR 早有 `gather` 原语（含参考实现与反向），前端只在 `index_select` /
+`diagonal` / `cross_entropy` 内部用它，`torch.gather` 本身没有降级分支，导出即拒。
+
+**难点**：两者语义有缺口——
+- torch：index 与 input **同秩**；除 dim 外 `index.size(d) <= input.size(d)`；
+  输出形状 = index 形状；dim 维长度可大于 input（下标值仍须在范围内）。
+- IR：除 dim 外每一维**必须相等**；输出形状 = index 形状。
+
+**做法**（`frontend/torch_export.py`，紧邻 `index_select`）：
+1. 校验同秩；dim 用 `_norm_dim` 归一化（支持负 dim）。
+2. 对每个非 dim 维：index 更长 → 显式拒绝；更短 → 先用 `slice(start=0, stop=n)`
+   把 x 切到 index 的长度。切完后 gather 的输出形状自然等于 index 形状。
+3. `sparse_grad=True` 显式拒绝（IR 只有稠密反向）；dim 维不做切片，所以 index
+   在该维比 input 长也能直接落成 IR（符合 torch 语义）。
+4. 非 dim 维含符号维时显式拒绝（slice 的 stop 必须静态）。
+
+**验证**：`test_gather_matches_torch` 覆盖 dim=0/负 dim/dim 维更长/3 维双维收缩；
+`tests.test_frontend` 141 条全过；ruff 通过。
+全量（WSL HIP 环境）`4121 tests / 3 failures / 425 skipped`，3 条失败均在
+`test_hip_backend`（reduce block 选择与本机 gfx1102 的既有环境差异），与前端降级无关。
+
+
+
 
 
 

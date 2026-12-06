@@ -2305,6 +2305,47 @@ def _translate(g: Graph, node: Any, env: Dict[str, Any]) -> Any:
         )
         return g.gather(x, idx, dim=dim)
 
+    if target == "aten.gather.default":
+        _reject_unknown_kwargs(node, kwargs, {"dim", "sparse_grad"})
+        if kwargs.get("sparse_grad"):
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 gather 使用了 sparse_grad；IR 只有稠密反向"
+            )
+        x = a(0)
+        raw_dim = _aten_arg(args, kwargs, 1, "dim", None)
+        if raw_dim is None:
+            raise UnsupportedOperatorError(f"节点 {node.name} 的 gather 缺少 dim")
+        dim = _norm_dim(int(raw_dim), x.type.rank)
+        index = t(2, "index")
+        if index.type.rank != x.type.rank:
+            raise UnsupportedOperatorError(
+                f"节点 {node.name} 的 gather 要求 index 与 input 同秩，"
+                f"得到 input {x.type.shape}、index {index.type.shape}"
+            )
+        # IR 的 gather 比 torch 更严：除 dim 外每一维必须与 x 相等，输出形状
+        # 等于 index。torch 允许 index 在这些维上更小（输出形状 = index 形状），
+        # 所以先把 x 沿这些维切到 index 的长度，gather 的输出自然与 torch 一致。
+        x_shape = x.type.shape
+        idx_shape = index.type.shape
+        for d in range(x.type.rank):
+            if d == dim:
+                continue
+            extent = x_shape[d]
+            wanted = idx_shape[d]
+            if not isinstance(extent, int) or not isinstance(wanted, int):
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 gather 需要第 {d} 维静态，"
+                    f"得到 input {extent!r}、index {wanted!r}"
+                )
+            if wanted > extent:
+                raise UnsupportedOperatorError(
+                    f"节点 {node.name} 的 gather 在第 {d} 维上 index 长度 {wanted} "
+                    f"超过 input 的 {extent}"
+                )
+            if wanted != extent:
+                x = g.slice(x, dim=d, start=0, stop=wanted)
+        return g.gather(x, index, dim=dim)
+
     if target == "aten.hardtanh.default":
         lo = n(1) if len(args) > 1 else -1.0
         hi = n(2) if len(args) > 2 else 1.0
