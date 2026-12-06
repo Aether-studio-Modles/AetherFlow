@@ -3399,12 +3399,47 @@ class TestEinsum(unittest.TestCase):
         with self.assertRaises(NoGradientError):
             backward(g, wrt=[x, y])
 
+    def test_diagonal_via_repeated_subscript(self):
+        rng = np.random.default_rng(19)
+        a = rng.standard_normal((3, 3))
+        g = Graph("einsum_diag")
+        x = g.input("a", f64[3, 3])
+        g.output(g.add_node("einsum", [x], {"equation": "ii->i"}), "out")
+        self.assertEqual(g.outputs[0].type, f64[3])
+        np.testing.assert_allclose(
+            _run(g, {"a": a})["out"], np.einsum("ii->i", a), rtol=1e-12
+        )
+
+    def test_trace_via_repeated_subscript(self):
+        rng = np.random.default_rng(20)
+        a = rng.standard_normal((3, 3))
+        g = Graph("einsum_trace")
+        x = g.input("a", f64[3, 3])
+        g.output(g.add_node("einsum", [x], {"equation": "ii->"}), "out")
+        self.assertEqual(g.outputs[0].type, f64[()])
+        np.testing.assert_allclose(
+            _run(g, {"a": a})["out"], np.einsum("ii->", a), rtol=1e-12
+        )
+
+    def test_repeated_subscript_requires_equal_dims(self):
+        g = Graph("einsum_diag_bad")
+        x = g.input("a", f64[2, 3])
+        with self.assertRaises(ValueError):
+            g.add_node("einsum", [x], {"equation": "ii->i"})
+
+    def test_repeated_subscript_vjp_is_refused(self):
+        g = Graph("einsum_diag_grad")
+        x = g.input("a", f64[3, 3])
+        g.output(g.add_node("einsum", [x], {"equation": "ii->i"}), "out")
+        with self.assertRaises(NoGradientError):
+            backward(g, wrt=[x])
+
     def test_rejects_unsupported_equations(self):
         for equation, note in (
             ("...i...->i", "同一操作数内两个省略号"),
             ("ij->ii", "输出下标重复"),
+            ("i->ij", "输出下标不在任何输入里"),
             ("ij,jk", "没有 ->"),
-            ("ii->i", "单个操作数内重复下标"),
         ):
             with self.subTest(equation=equation, note=note):
                 g = Graph("einsum_bad")

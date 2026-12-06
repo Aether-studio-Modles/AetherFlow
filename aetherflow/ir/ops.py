@@ -8192,10 +8192,11 @@ def _expand_einsum_ellipsis(terms, out, shapes):
 def _parse_einsum_equation(equation, n_operands: int, shapes=None):
     """解析并校验 einsum 的下标式。
 
-    接受"显式 ``->``"，可选省略号 ``...``（每个操作数最多一个）。省略号按
-    :func:`_expand_einsum_ellipsis` 在构图期展开，后续校验仍只面对显式字母式；
-    同一操作数内的重复下标（对角/迹）依旧明确拒绝——它的反向需要额外的索引
-    变换，给出一个可能错的规则比拒绝更糟。
+    接受"显式 ``->``"与可选省略号 ``...``（每个操作数最多一个）。省略号按
+    :func:`_expand_einsum_ellipsis` 在构图期展开，后续校验仍只面对显式字母式。
+    同一操作数内的重复下标（对角/迹）允许出现在**前向**：numpy 把它解释成
+    取对角再求和，``_infer_einsum`` 只要求重复出现的轴等长；反向仍拒绝
+    （见 ``grad_rules._einsum``），因为对角/迹的梯度需要额外的索引变换。
     """
     if not isinstance(equation, str):
         raise TypeError(f"einsum 的 equation 必须是字符串，得到 {equation!r}")
@@ -8217,10 +8218,6 @@ def _parse_einsum_equation(equation, n_operands: int, shapes=None):
         bad = [ch for ch in term if ch not in _EINSUM_LETTERS]
         if bad:
             raise ValueError(f"einsum 的下标只能是字母，得到 {bad}（式: {equation!r}）")
-        if len(set(term)) != len(term):
-            raise ValueError(
-                f"einsum 暂不支持同一操作数内的重复下标（对角/迹）：{term!r}"
-            )
     bad = [ch for ch in out if ch not in _EINSUM_LETTERS]
     if bad:
         raise ValueError(f"einsum 的输出下标只能是字母，得到 {bad}")
@@ -8271,12 +8268,12 @@ register(
         infer=_infer_einsum,
         reference=_ref_einsum,
         attrs_schema=("equation",),
-        doc="显式下标的爱因斯坦求和：前向支持任意多个操作数与省略号 "
-        "``...``（每个操作数最多一个，按 numpy 的右对齐规则展开；省略号维"
-        "要求各操作数等长，不做 1 维广播，需要时请显式 broadcast_to）。"
-        "反向（VJP）只支持 1–2 个操作数且不含省略号。不支持同一操作数内"
-        "重复下标、必须写出 '->'。覆盖 ``bthd,thdq->bthq`` / "
-        "``bhqd,bhkd->bhqk`` / ``...ij,...jk->...ik`` 这类常见收缩，"
-        "不必先 transpose+reshape 再 matmul。",
+        doc="显式下标的爱因斯坦求和：前向支持任意多个操作数、省略号 ``...``"
+        "（每个操作数最多一个，按 numpy 的右对齐规则展开；省略号维要求各操作数"
+        "等长，不做 1 维广播，需要时请显式 broadcast_to）与同一操作数内的重复"
+        "下标（对角/迹，如 ``ii->i`` / ``ii->``）。反向（VJP）只支持 1–2 个"
+        "操作数，且不含省略号与重复下标。必须写出 '->'。覆盖 "
+        "``bthd,thdq->bthq`` / ``bhqd,bhkd->bhqk`` / ``...ij,...jk->...ik`` 这类"
+        "常见收缩，不必先 transpose+reshape 再 matmul。",
     )
 )

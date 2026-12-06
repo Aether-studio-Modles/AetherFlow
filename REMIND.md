@@ -5080,4 +5080,23 @@ rank、算 MLP 并乘 gate 写回同一行。第二趟把结果原样 `all_to_al
 **边界**：省略号只在构图期展开，图里存的仍是原式；`einsum` 4 个及以上操作数
 的 VJP 也仍不支持（与省略号无关，见上一节）。
 
+## `einsum` 重复下标（对角/迹）前向支持（2026-12-06）
+
+**动机**：`ii->i`（取对角）与 `ii->`（求迹）是 numpy / torch 都支持的写法，IR
+此前在解析器里直接拒绝。前向补上之后，`trace` / `diagonal` 类表达不必先 slice
+再 transpose。
+
+**做法**：解析器不再拒绝同一操作数内的重复下标；`_infer_einsum` 的 dims 检查
+天然要求重复出现的轴等长（`(2,3)` 上的 `ii->i` 会报"两个不同长度"）。参考实现
+仍是一次 `np.einsum`，numpy 自己解释对角/迹。
+
+**边界**：反向仍拒绝——对角/迹的梯度要把 dout 放回对角位置，IR 里没有"scatter
+到对角"的现成算子；`_einsum` 的 VJP 遇到重复下标抛 `NoGradientError` 并提示
+先用 slice/reshape 抽出对角。
+
+**验证**：`tests.test_ops_extra` 243 tests OK（新增 4 条：`ii->i` 对角、`ii->`
+求迹、非方阵拒绝、VJP 拒绝）；与省略号、3 操作数、conformance 的显式用例一起
+跑 318 passed / 4 skipped。
+
+
 

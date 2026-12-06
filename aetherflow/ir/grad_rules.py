@@ -1205,6 +1205,14 @@ def _einsum(ctx):
             "einsum 的 VJP 暂不支持省略号：请把下标写全，"
             "或先把 batch 维 reshape / 拆开再求导"
         )
+    if any(
+        len(set(term)) != len(term)
+        for term in ctx.attrs["equation"].split("->", 1)[0].split(",")
+    ):
+        raise NoGradientError(
+            "einsum 的 VJP 暂不支持同一操作数内的重复下标（对角/迹）："
+            "请先用 slice/reshape 抽出对角再求导，或显式写全下标"
+        )
     b = ctx.b
     terms, out_sub = _einsum_labels(ctx.attrs["equation"])
     operands = [ctx.input(i) for i in range(len(ctx.node.inputs))]
