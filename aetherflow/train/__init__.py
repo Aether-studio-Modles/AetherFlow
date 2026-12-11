@@ -52,6 +52,7 @@ from .host_collective import HostCollective, HostRelay, launch
 from .loss import l2_penalty, mean, mse, softmax_cross_entropy
 from .lm import lm_batch
 from .loop import Trainer, TrainingState
+from .moe_parallel import ParallelMoE
 
 from .monitor import TrainingMonitor
 from .optim import Adagrad, Adam, AdamW, Optimizer, RMSprop, SGD
@@ -128,6 +129,7 @@ __all__ = [
     "gather_expert_counts",
     "load_balance_aux",
     "route",
+    "ParallelMoE",
     "ZeroRank",
     "Zero2Rank",
     "Zero3Rank",

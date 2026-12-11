@@ -5263,6 +5263,39 @@ test_zero2` 135 tests OK（1 skip），ruff 通过。
 **备注**：本轮验证在远程研究机（Ubuntu 22.04 / Python 3.10 / 解压的 numpy
 1.26.4 wheel）上完成；本机 WSL 不再使用。
 
+## 专家并行的训练闭环：`ParallelMoE`（2026-12-11）
+
+**动机**：`dispatch_combine` 只回答"token 去哪、结果怎么回来"，没有梯度。
+`Trainer` 只吃静态图，而 dispatch/combine 是主机侧数据通路，IR 目前没有表达
+跨 rank 变长打包的节点，所以专家并行接不进 `Trainer` 的自动微分。要么先设计
+IR，要么在训练层补一个主机侧模块；选后者，先把"前向 + 反向 + 优化器"的闭环
+跑通，并用 IR 图当判据。
+
+**做法**（`train/moe_parallel.py`）：
+- `ParallelMoE(store, spec)`：参数名与 `MoESpec.param_shapes` 一致，可与 IR 的
+  `ParameterStore` 共用同一份权重。
+- `forward`：`world_size == 1` 时本地全专家计算（与 `dense_moe` 同公式）；
+  `world_size > 1` 时走 `dispatch_combine`，做真正的跨 rank 前向。
+- `backward(dy)`：解析链式法则。路由是离散的，`topk_mask` 在 IR 里的 VJP 明确
+  返回 `None`，所以可微路径只有 `probs → selected → gates → y` 与专家 MLP：
+  - `dgate_e = <dy, out_e>`，`dselected = (dgate - Σ dgate*gate) / Σ selected`；
+  - `dprobs = dselected * mask`，再过 softmax，`dW_router = xᵀ dlogits`；
+  - 专家侧 `dout_e = dy * gate_e`，标准两层 MLP 反向（含各激活的导数）。
+- `parameters()` 返回 store 内部字典，直接交给 `train.optim.SGD/Adam` 的 `step`。
+
+**边界**：
+- 多 rank 反向显式拒绝（`NotImplementedError`）：`dgate` 需要 `out_e`，而它只
+  存在于持有该专家的 rank 上，得再设计一趟"反向 dispatch"。
+- 不含负载均衡损失的反向；IR 里的 `aux` 已可微，需要时在调用方另加。
+- 只有参考后端 / 主机侧验证，未接 `Trainer`（Trainer 的图入口需要先有 IR 层的
+  dispatch 表达，或给 Trainer 加主机模块钩子，属于设计决策）。
+
+**验证**：`tests.test_moe_parallel` 9 tests OK：前向与 `build_moe` 图对拍、反向
+与 IR 自动微分的**每个参数**梯度对拍（容差 1e-5）、SGD 30 步损失减半且参数有限、
+坏 tokens / 缺参数 / 形状错 / 多 rank 无 collective / 多 rank 反向拒绝。回归
+`test_moe_parallel + test_expert_parallel + test_moe + test_ddp + test_zero +
+test_zero2` 144 tests OK（1 skip），ruff 通过。
+
 
 
 
