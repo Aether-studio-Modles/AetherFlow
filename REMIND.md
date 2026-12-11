@@ -5410,6 +5410,26 @@ ruff 通过。
 digit-major 混排、TQ1_0 全正（0xFF/253 的特判）、TQ1_0 digit-major 混排、块元数据。
 回归 `test_gguf + test_hf_fused + test_llama + test_weights` 162 tests OK，ruff 通过。
 
+## 训练并行缺口核实：TP 反向与 ZeRO-3 对接（2026-12-11）
+
+**TP 反向已具备**：`train/tensor_parallel.py` 的反向含列并行先 `all_reduce`、行
+并行本地切的集合通信（DESIGN 5.240），`tests/test_tensor_parallel.py` 有
+`_run_backward_ranks` 的多 rank 前向 + 反向 + 梯度汇总用例。README 的"仅前向、
+无反向通信"是过时描述，本轮已改为"前向与反向的集合通信都有"。
+
+**ZeRO-3 与 autograd 图对接已具备**：`Trainer(zero3=...)` 在每段前 `materialize`
+只拼回该段参数、执行完 `release`，更新走 `zero3.step`（ReduceScatter 本分片）；
+`tests/test_zero3_train.py` 的 6 条用例覆盖两 rank 与普通 Trainer 等价、每步只借
+段参数、store 陈旧到 `sync_to_host`、累积 / 钩子、从分片续训一致。跨进程分片存档
+由 `zero3.save_shard/load_shard` 与 `shard_io` 覆盖。
+
+**仍缺**：HSDP 式"组内分片 + 组间复制"的混合分片组。`Zero3Rank` 只按全局
+`world_size` 分片；子组分片需要一层组内 collective（`all_gather` /
+`reduce_scatter` 的子集视图），主机中转目前没有子组抽象，设备侧也没有。这是
+明确边界，本轮不做；要做的话先补"子组 collective"这个原语，再谈 HSDP。
+
+**结论**：objective 第 3 项的核实完成，没有需要修的实现缺口；HSDP 记为边界。
+
 
 
 
