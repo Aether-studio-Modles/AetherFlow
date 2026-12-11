@@ -113,6 +113,13 @@ class TrainingState(NamedTuple):
 class Trainer:
     """一张图 + 一组参数 + 一个优化器的训练循环。
 
+    ``host_module`` 是"主机侧模块"的钩子：给了它时 ``graph`` 必须为 ``None``，
+    前向 / 反向 / 损失由模块的 ``train_step(batch) -> (loss, grads)`` 完成，
+    ``Trainer`` 只复用累积、``grad_hook``、学习率调度与优化器。图相关的能力
+    （后端、设备态、AMP、ZeRO、分段、BN、分桶反向、``snapshot``）在这条路径上
+    不可用，构造期或调用期显式拒绝。专家并行请用 ``train.MoEParallelTrainer``
+    （它额外负责 router / 副本同步）。
+
     ``output`` 缺省取图的第一个输出，必须是标量损失。反向图在构造时建一次，
     之后每步只换数据——与 ``test_train.py`` 里手写循环的做法一致。
 
@@ -238,7 +245,7 @@ class Trainer:
 
     def __init__(
         self,
-        graph: Graph,
+        graph: Optional[Graph],
         store: ParameterStore,
         optimizer: Optimizer,
         *,
@@ -259,7 +266,23 @@ class Trainer:
         bn_momentum: Optional[float] = 0.1,
         zero3: Optional[Zero3Rank] = None,
         trainable: Optional[Sequence[str]] = None,
+        host_module: Optional[Any] = None,
     ) -> None:
+        if host_module is not None:
+            if graph is not None:
+                raise ValueError(
+                    "host_module 与 graph 互斥：主机模块自己完成前向与反向，"
+                    "Trainer 只负责累积 / 钩子 / 调度 / 优化器"
+                )
+            self._init_host(
+                host_module,
+                store,
+                optimizer,
+                grad_hook=grad_hook,
+                schedule=schedule,
+                accumulate_steps=accumulate_steps,
+            )
+            return
         if not isinstance(graph, Graph):
             raise TypeError(f"graph 必须是 Graph，得到 {type(graph).__name__}")
         if not isinstance(store, ParameterStore):
@@ -450,6 +473,7 @@ class Trainer:
             )
 
         self.graph = graph
+        self.host_module = None
         self.store = store
         self.optimizer = optimizer
         # 参数分片（ZeRO-3）：有它时 ``store`` 只是借出的完整副本，参数真身在
@@ -627,6 +651,8 @@ class Trainer:
         且对后端零改动的做法。设备态不分桶（capture / replay 是整图），
         梯度累积窗口未满时归约是白付通信，因此也只允许 ``accumulate_steps=1``。
         """
+        if self.host_module is not None:
+            raise RuntimeError("主机模块模式不支持分桶反向：反向由模块自己完成")
         if self.device_state:
             raise ValueError("设备态不支持分桶反向：capture / replay 是整图")
         if self._trainable_names != self._param_names:
@@ -673,6 +699,108 @@ class Trainer:
         ]
         self._on_bucket_ready = on_ready
 
+    # -- 主机模块模式 ---------------------------------------------------
+
+    def _init_host(
+        self,
+        host_module: Any,
+        store: ParameterStore,
+        optimizer: Optimizer,
+        *,
+        grad_hook: Optional[
+            Callable[[Dict[str, np.ndarray]], Optional[Dict[str, np.ndarray]]]
+        ],
+        schedule: Optional[Any],
+        accumulate_steps: int,
+    ) -> None:
+        """``host_module`` 模式的构造：不建反向图，只接优化器与编排。
+
+        ``host_module`` 必须提供 ``train_step(batch) -> (loss, grads)`` 与
+        ``parameters()``；梯度字典的名字与形状必须与 ``store`` 一致。这条路径
+        刻意不碰图相关能力（后端、设备态、AMP、ZeRO、分段、BN），需要它们就
+        用图模式。
+        """
+        if not isinstance(store, ParameterStore):
+            raise TypeError(f"store 必须是 ParameterStore，得到 {type(store).__name__}")
+        if not isinstance(optimizer, Optimizer):
+            raise TypeError(
+                f"optimizer 必须是 Optimizer，得到 {type(optimizer).__name__}"
+            )
+        for name in ("train_step", "parameters"):
+            if not callable(getattr(host_module, name, None)):
+                raise TypeError(
+                    f"host_module 需要 {name}()，{type(host_module).__name__} 没有"
+                )
+        params = dict(host_module.parameters())
+        if set(params) != set(store.names):
+            raise ValueError(
+                "host_module.parameters() 必须与 store 一致："
+                f"多 {sorted(set(params) - set(store.names))}，"
+                f"少 {sorted(set(store.names) - set(params))}"
+            )
+        for name in store.names:
+            if tuple(np.shape(params[name])) != tuple(store[name].shape):
+                raise ValueError(
+                    f"host_module 的参数 {name} 形状 {tuple(np.shape(params[name]))} "
+                    f"与 store 的 {tuple(store[name].shape)} 不一致"
+                )
+        if isinstance(accumulate_steps, bool) or int(accumulate_steps) < 1:
+            raise ValueError(
+                f"accumulate_steps 必须是 >= 1 的整数，得到 {accumulate_steps!r}"
+            )
+        if schedule is not None and not callable(getattr(schedule, "lr_at", None)):
+            raise TypeError(
+                f"schedule 必须有 lr_at(step)，得到 {type(schedule).__name__}"
+            )
+        self.graph = None
+        self.store = store
+        self.optimizer = optimizer
+        self.host_module = host_module
+        self.grad_hook = grad_hook
+        self.schedule = schedule
+        self.scaler = None
+        self._zero3 = None
+        self._plan = None
+        self._bwd = None
+        self._bucket_bwd = None
+        self._on_bucket_ready = None
+        self._host_stale = False
+        self._trainable_names = store.names
+        self._param_names = frozenset(store.names)
+        self._input_names = frozenset()
+        self._rng_names = frozenset()
+        self._device_ready = False
+        self._dev_data = {}
+        self.output = None
+        self.backend = None
+        self.device_state = False
+        self.mixed_precision = None
+        self.master_weights = False
+        self.steps = 0
+        self.last_outputs = {}
+        self.accumulate_steps = int(accumulate_steps)
+        self._accumulator = (
+            GradientAccumulator(self.accumulate_steps)
+            if self.accumulate_steps > 1
+            else None
+        )
+
+    def _host_step(
+        self, batch: Optional[Mapping[str, np.ndarray]], *, weight: Optional[float]
+    ) -> float:
+        if batch is None:
+            raise ValueError("主机模块模式需要 batch（键名由模块自己解释）")
+        result = self.host_module.train_step(batch)
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise TypeError(
+                "host_module.train_step 必须返回 (loss, grads)，"
+                f"得到 {type(result).__name__}"
+            )
+        loss, grads = result
+        self._update(grads, weight=weight)
+        self.steps += 1
+        return float(loss)
+
     def step(
         self,
         batch: Optional[Mapping[str, np.ndarray]] = None,
@@ -694,6 +822,8 @@ class Trainer:
         图输入与输出用同一个名字即可，不需要另造一套状态接口。
         """
         self.last_outputs = {}
+        if self.host_module is not None:
+            return self._host_step(batch, weight=weight)
         if keep:
             known = set(self.graph.output_names)
             missing = [name for name in keep if name not in known]
@@ -1384,6 +1514,8 @@ class Trainer:
         ZeRO-3 下这是唯一把参数从分片搬回 ``store`` 的路径：拼回一次、
         覆盖写、再释放，``store`` 因此重新是"完整且最新"的一份。
         """
+        if self.host_module is not None:
+            return
         if self._zero3 is not None:
             full = self._zero3.materialize()
             try:
@@ -1499,6 +1631,9 @@ class Trainer:
         一次拷贝。两条路都保证返回值与后续训练不共享内存，因此可以交给
         后台线程写盘。
 
+        ``snapshot`` 要求图指纹与 RNG 状态，主机模块模式没有这些，显式拒绝；
+        参数本来就在主机侧，直接存档 ``store`` 与 ``optimizer.state_dict()``。
+
         带 ``scaler`` 时把它的三个标量以 ``amp_scale`` / ``amp_growth`` /
         ``amp_skipped`` 塞进 meta（同名键会被覆盖）：缩放值是训练状态的一
         部分，不存的话续训会从 ``init_scale`` 重新摸索，前面几十步的"溢出了
@@ -1515,6 +1650,11 @@ class Trainer:
         ZeRO-3 下参数真身只在分片里，这里会先 ``sync_to_host()`` 拼回一次
         （一次 AllGather，主线程上完成），避免 checkpoint 静默写进旧副本。
         """
+        if self.host_module is not None:
+            raise RuntimeError(
+                "主机模块模式不支持 snapshot：参数本来就是主机数组，"
+                "请直接存档 store 与 optimizer.state_dict()"
+            )
         if self._zero3 is not None and self._host_stale:
             self.sync_to_host()
         merged: Dict[str, object] = dict(meta or {})
