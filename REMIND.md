@@ -5521,6 +5521,30 @@ test_zero3_train` 159 tests OK，ruff 通过。
 失败——0 维 `float32 / float` 在 1.26 里返回 float64（1 维返回 float32），是
 `amp.py` 的预存在版本差异，与本轮改动无关，未修改产品代码。
 
+## 专家权重迁移：`migrate_experts`（2026-12-11）
+
+**动机**：`placement` / `replicas` 决定持有者，但训练中途换布局时权重不会自己
+搬过去。补上搬迁这一步，专家并行就从"布局是静态的"走到"布局可以改"。
+
+**做法**（`train/expert_migrate.py`）：
+- `migrate_experts(collective, local, spec, placement, rank=, world_size=)`：对每个
+  持有者变化的专家跑一次 `all_to_all`——源 rank 把 `w1/b1/w2/b2` 拍平放进
+  "发往目标 rank"的段，目标拼回四件套；持有者不变的专家直接保留。
+- 所有 rank 按专家 id 顺序参与（不迁移的专家跳过），调用序列一致，不需要协商。
+- **只搬权重、不改 `spec`**：调用方用 `dataclasses.replace(spec, placement=new)`
+  构造新布局，再拿返回的权重继续。
+
+**边界**：
+- 只支持单副本（`placement`）；`replicas` 非空显式拒绝（复制场景要决定"哪个
+  副本留下、哪个搬走"，是另一条策略）。
+- 没有"迁移期间的路由热切换"：调用方应在一步的边界完成迁移，再切 `spec`。
+- 没有实现复制布局的增删副本。
+
+**验证**：`tests.test_expert_parallel` 34 tests OK（+3 迁移：两 rank 把专家 0 从
+rank0 迁到 rank1、权重逐位一致、rank0 迁空后仍能参与 dispatch 并与 `dense_moe`
+对拍、replicas 布局拒绝）。回归 `test_expert_parallel + test_moe_parallel +
+test_moe_trainer + test_host_module` 64 tests OK，ruff 通过。
+
 
 
 

@@ -36,6 +36,7 @@ from .distributed import (
     spawn,
 )
 from .ema import EMA
+from .expert_migrate import migrate_experts
 from .expert_parallel import (
     DispatchStats,
     ExpertParallelSpec,
@@ -134,6 +135,7 @@ __all__ = [
     "gather_expert_counts",
     "load_balance_aux",
     "route",
+    "migrate_experts",
     "ParallelMoE",
     "MoEParallelTrainer",
     "MoEHostModule",
