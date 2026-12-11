@@ -537,5 +537,145 @@ class TestTwoRankCapacity(unittest.TestCase):
         np.testing.assert_allclose(gathered[1], want, rtol=1e-6, atol=1e-6)
 
 
+class _Recorder:
+    """包一层 collective，记录每次 ``all_to_all`` 的输入形状。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.shapes = []
+
+    def all_to_all(self, array):
+        value = np.asarray(array)
+        self.shapes.append(tuple(value.shape))
+        return self.inner.all_to_all(value)
+
+
+def _run_ranks(spec, tokens, router, experts, world_size, **kwargs):
+    """起 ``world_size`` 个 rank 并发跑 dispatch_combine，返回各自输出。"""
+    relay = HostRelay(world_size)
+    relay.serve()
+    clients = []
+    got = [None] * world_size
+    try:
+        clients = [
+            HostCollective(rank, world_size, host=relay.host, port=relay.port, timeout=10.0)
+            for rank in range(world_size)
+        ]
+
+        def run(rank):
+            got[rank] = dispatch_combine(
+                tokens[rank],
+                router,
+                _local(experts, spec, world_size, rank),
+                spec,
+                world_size=world_size,
+                rank=rank,
+                collective=clients[rank],
+                **kwargs,
+            )
+
+        _parallel([lambda rank=rank: run(rank) for rank in range(world_size)])
+    finally:
+        for client in clients:
+            client.close()
+        relay.close()
+    return got
+
+
+class TestVariableBuffer(unittest.TestCase):
+    """变长缓冲：先换 counts，再按实际行数分配。"""
+
+    def _uniform_router(self):
+        # 每个 token 的 top-2 固定为专家 0（rank0）与专家 2（rank1），
+        # 于是两 rank 各发送 3 行，段长 3，远小于上界 6。
+        return np.tile(
+            np.asarray([10.0, -10.0, 9.0, -10.0], dtype=np.float32), (4, 1)
+        )
+
+    def test_payload_shrinks_and_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        router = self._uniform_router()
+        eye = np.eye(4, dtype=np.float32)
+        tokens = [eye[:3], eye[1:4]]
+        _, experts = _params(spec, seed=11)
+
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        recorders = []
+        got = [None, None]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+            recorders = [_Recorder(client) for client in clients]
+
+            def run(rank):
+                got[rank] = dispatch_combine(
+                    tokens[rank],
+                    router,
+                    _local(experts, spec, 2, rank),
+                    spec,
+                    world_size=2,
+                    rank=rank,
+                    collective=recorders[rank],
+                )
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+        for rec in recorders:
+            # counts 交换 -> dispatch -> combine
+            self.assertEqual(len(rec.shapes), 3)
+            self.assertEqual(rec.shapes[0], (2, 2))
+            self.assertEqual(rec.shapes[1][0], 2 * 3)  # W * seg，seg = 3
+            self.assertEqual(rec.shapes[2][0], 2 * 3)
+            # 上界是 W * batch * top_k = 12，这里实际只发了 6 行
+
+    def test_fixed_buffer_still_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        router, experts = _params(spec, seed=13)
+        rng = np.random.default_rng(13)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        got = _run_ranks(spec, tokens, router, experts, 2, fixed_buffer=True)
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+    def test_variable_and_fixed_agree(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        router, experts = _params(spec, seed=14)
+        rng = np.random.default_rng(14)
+        tokens = [rng.standard_normal((4, 4)).astype(np.float32) for _ in range(2)]
+        variable = _run_ranks(spec, tokens, router, experts, 2)
+        fixed = _run_ranks(spec, tokens, router, experts, 2, fixed_buffer=True)
+        for rank in range(2):
+            np.testing.assert_allclose(variable[rank], fixed[rank], rtol=1e-6, atol=1e-7)
+
+    def test_three_rank_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=6, top_k=2, activation="relu"
+        )
+        router, experts = _params(spec, seed=15)
+        rng = np.random.default_rng(15)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(3)]
+        got = _run_ranks(spec, tokens, router, experts, 3)
+        for rank in range(3):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5240,8 +5240,11 @@ MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助�
   （`mask.mean(k)/k`）逐位一致，测试拿它当判据。
 
 **边界**：
-- 交换缓冲仍按上界 `batch * top_k` 分配，容量因子只改"保留多少"，不改通信量；
-  按实际 counts 的变长打包（pad/unpad）是下一步。
+- 交换缓冲已改为变长：先跑一趟 `all_to_all` 交换"每 rank 发往每目标的行数"
+  （`_exchange_send_counts`，每 rank 复制 W 段、按源拼成 `(W, W)` 矩阵，所有
+  rank 拿到的矩阵相同），段长取 `seg = max(行数)`，数据交换按 `W * seg` 行分配。
+  均匀路由下 `seg ≈ B*k/W`，通信量降到约 `1/W`。`fixed_buffer=True` 保留旧的
+  上界缓冲，用于对照与极端情况。
 - 丢弃顺序是"到达顺序"，不做 DeepSpeed 的 position / batch-priority 策略，也
   不做溢出后的重路由。
 - `gather_expert_counts` 要求每 rank 的 counts 覆盖全部专家（非本 rank 填 0）。
@@ -5249,15 +5252,16 @@ MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助�
   的是全局路由概率（或先汇总）。
 - 仍未接 `Trainer`，也未解除 `models/moe.py` 的 devices>1 拒绝面。
 
-**验证**：`tests.test_expert_parallel` 22 tests OK（新增 12 条）：容量端点、显式
+**验证**：`tests.test_expert_parallel` 26 tests OK（新增 16 条）：容量端点、显式
 不限容量与 `dense_moe` 对拍、大因子不丢、小因子丢弃且输出只含保留专家贡献、丢弃
 不重归一化门控、负载均衡与 IR 公式对拍、两 rank 大因子对拍、两 rank 计数汇总、
-以及非法 capacity / counts / weight 的拒绝面。回归
-`test_expert_parallel + test_moe + test_ddp + test_zero + test_zero2` 131 tests
-OK（1 skip），ruff 通过。
+非法 capacity / counts / weight 的拒绝面；变长路径另加 4 条：载荷行数从 12 缩到
+6（`_Recorder` 记录形状）、`fixed_buffer` 仍与稠密对拍、变长与固定结果一致、三
+rank 对拍。回归 `test_expert_parallel + test_moe + test_ddp + test_zero +
+test_zero2` 135 tests OK（1 skip），ruff 通过。
 
-**备注**：本轮验证仍在 WSL 的 `/opt/rocm-env` Python 上完成；之后该会话切到远程
-研究机，本机 WSL 不再使用。
+**备注**：本轮验证在远程研究机（Ubuntu 22.04 / Python 3.10 / 解压的 numpy
+1.26.4 wheel）上完成；本机 WSL 不再使用。
 
 
 

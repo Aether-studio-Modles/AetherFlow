@@ -19,14 +19,18 @@ dispatch / combine 走一遍，给出一个**可离线对拍**的跨进程参考
 槽位；接收侧按段号知道来源、按行号知道槽位，所以回传时把结果放回同一行，
 源 rank 就能按槽位还原到原 token。
 
-**容量与丢弃。** 每段缓冲仍按最坏上界 ``B * k`` 分配（``all_to_all`` 要求
-第 0 维等分），所以**通信量不随容量因子缩小**，容量因子只决定接收端保留
-多少。``capacity_factor <= 0`` 时每专家容量就是上界，等于不丢弃，与稠密
-参考逐位等价；正值按 ``ceil(B * k / E * factor)`` 裁剪，溢出者按"源 rank
-升序、段内槽位升序"的到达顺序丢弃。被丢的 ``(token, choice)`` 对结果贡献
-为 0，且**不重新归一化**剩余门控——这与主流 MoE 实现一致：门控权重仍表示
-"该专家被选中的条件概率"，丢弃是通信预算的结果，不是路由的改变。变长缓冲
-（按实际 counts pad/unpad）是后续优化，见 ``REMIND.md``。
+**容量与丢弃。** 每专家容量由 ``capacity_factor`` 决定：``<= 0`` 时不裁剪，
+正值按 ``ceil(B * k / E * factor)`` 计算，溢出者在接收端按"源 rank 升序、
+段内槽位升序"的到达顺序丢弃。被丢的 ``(token, choice)`` 对结果贡献为 0，且
+**不重新归一化**剩余门控——这与主流 MoE 实现一致：门控权重仍表示"该专家被
+选中的条件概率"，丢弃是通信预算的结果，不是路由的改变。
+
+**变长缓冲。** 交换前先跑一趟 ``all_to_all`` 交换"每 rank 发往每个目标的行数"
+（``_exchange_send_counts``），得到全局一致的段长 ``seg = max(行数)``；随后
+两趟数据交换都按 ``W * seg`` 行分配，而不是最坏上界 ``W * B * k``。均匀路由
+下 ``seg ≈ B * k / W``，跨 rank 通信量随之降到约 ``1 / W``。段内仍然是"先
+到先排"，所以 combine 能按行号原路把结果送回。``fixed_buffer=True`` 保留旧的
+上界缓冲，用于对照与极端情况。
 
 **数值。** 每个 token 的结果是 ``Σ_{e ∈ topk} gate_e · MLP_e(x)``。稠密参考
 对未选中的专家算 ``gate = 0`` 的贡献，结果相同；两者的差别只在算力与通信，
@@ -217,6 +221,27 @@ def expert_capacity(
     return max(1, math.ceil(upper / experts * factor))
 
 
+def _exchange_send_counts(
+    collective: Any, sends: np.ndarray, world_size: int
+) -> np.ndarray:
+    """交换"每 rank 发往每个目标的行数"，返回全局 ``(W, W)`` 矩阵。
+
+    ``matrix[src, dst]`` 是源 ``src`` 发给 ``dst`` 的行数。每个 rank 把自己的
+    ``sends`` 复制成 ``world_size`` 段；接收方按源排成行，因此**每个 rank 都
+    拿到同一份完整矩阵**，``max()`` 全局一致——变长缓冲因此不需要再引入
+    all_reduce 之类的原语。
+    """
+    packed = np.tile(np.asarray(sends, dtype=np.float32), world_size).reshape(
+        world_size, world_size
+    )
+    got = np.asarray(collective.all_to_all(packed), dtype=np.float32)
+    if got.shape != packed.shape:
+        raise RuntimeError(
+            f"交换发送计数的回包形状 {got.shape} 与发送的 {packed.shape} 不一致"
+        )
+    return got.reshape(world_size, world_size)
+
+
 def gather_expert_counts(
     collective: Any, counts: Any, *, world_size: int
 ) -> np.ndarray:
@@ -361,6 +386,7 @@ def dispatch_combine(
     rank: int,
     collective: Any,
     capacity_factor: float = 0.0,
+    fixed_buffer: bool = False,
     return_stats: bool = False,
 ) -> Any:
     """专家并行的 dispatch → 本地专家计算 → combine，返回本 rank 的输出。
@@ -371,6 +397,8 @@ def dispatch_combine(
 
     ``capacity_factor`` 控制每专家容量：``<= 0`` 不裁剪（与稠密参考等价），
     正值按 :func:`expert_capacity` 计算，溢出者在接收端按到达顺序丢弃。
+    ``fixed_buffer=True`` 回退到按上界 ``W * B * k`` 分配缓冲（旧行为，用于
+    对照）；默认按交换到的实际行数分配。
     ``return_stats=True`` 时返回 ``(输出, DispatchStats)``，统计是**本 rank
     作为接收方**看到的保留/丢弃数。
     """
@@ -398,13 +426,26 @@ def dispatch_combine(
     batch = value.shape[0]
     width = spec.d_model
     capacity = expert_capacity(batch, spec.top_k, spec.experts, capacity_factor)
-    # 每段缓冲仍按最坏上界分配：all_to_all 要求第 0 维等分，变长缓冲是后续优化。
-    buffer = batch * spec.top_k
-    # 每行 = [token (D) | gate | expert_id | 本地 token 下标]
-    payload = np.zeros((world_size * buffer, width + 3), dtype=np.float32)
-    payload[:, width + 2] = -1.0  # 空槽：token 下标为 -1
 
     ids, gates = route(value, w_router, top_k=spec.top_k)
+    sends = np.zeros(world_size, dtype=np.int64)
+    for token in range(batch):
+        for choice in range(spec.top_k):
+            sends[int(ids[token, choice]) // per_rank] += 1
+    if fixed_buffer:
+        seg = batch * spec.top_k
+    elif world_size == 1:
+        seg = int(sends[0])
+    else:
+        # 变长：先换 counts，取全局最大作为段长（所有 rank 算出的矩阵相同）。
+        seg = int(_exchange_send_counts(collective, sends, world_size).max())
+    if seg < 1:
+        raise RuntimeError(f"交换后段长为 {seg}，至少需要 1 行")
+
+    # 每行 = [token (D) | gate | expert_id | 本地 token 下标]
+    payload = np.zeros((world_size * seg, width + 3), dtype=np.float32)
+    payload[:, width + 2] = -1.0  # 空槽：token 下标为 -1
+
     counters = np.zeros(world_size, dtype=np.int64)
     for token in range(batch):
         for choice in range(spec.top_k):
@@ -412,7 +453,7 @@ def dispatch_combine(
             target = expert // per_rank
             slot = int(counters[target])
             counters[target] += 1
-            row = target * buffer + slot
+            row = target * seg + slot
             payload[row, :width] = value[token]
             payload[row, width] = gates[token, choice]
             payload[row, width + 1] = expert
@@ -425,7 +466,7 @@ def dispatch_combine(
         )
 
     low, high = rank * per_rank, (rank + 1) * per_rank
-    back = np.zeros((world_size * buffer, width), dtype=np.float32)
+    back = np.zeros((world_size * seg, width), dtype=np.float32)
     assigned = {expert: 0 for expert in range(low, high)}
     dropped = 0
     for row in range(received.shape[0]):
@@ -454,8 +495,8 @@ def dispatch_combine(
 
     out = np.zeros((batch, width), dtype=np.float32)
     for target in range(world_size):
-        for slot in range(buffer):
-            row = target * buffer + slot
+        for slot in range(seg):
+            row = target * seg + slot
             token = int(payload[row, width + 2])
             if token < 0:
                 continue
