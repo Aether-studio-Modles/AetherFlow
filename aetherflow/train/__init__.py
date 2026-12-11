@@ -48,7 +48,9 @@ from .expert_parallel import (
     route,
 )
 from .grads import GradientAccumulator, clip_global_norm, global_norm
+from .group_collective import GroupCollective
 from .host_collective import HostCollective, HostRelay, launch
+from .hybrid_shard import HybridShardRank
 from .loss import l2_penalty, mean, mse, softmax_cross_entropy
 from .lm import lm_batch
 from .loop import Trainer, TrainingState
@@ -109,6 +111,8 @@ __all__ = [
     "RMSprop",
     "ShardedOptimizer",
     "ShardedCheckpoint",
+    "GroupCollective",
+    "HybridShardRank",
     "merge_shards",
     "resume_shard",
     "split_checkpoint",

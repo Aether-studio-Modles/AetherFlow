@@ -5435,6 +5435,41 @@ test_weights` 162 tests OK，ruff 通过。
 
 **结论**：objective 第 3 项的核实完成，没有需要修的实现缺口；HSDP 记为边界。
 
+## HSDP 参考实现：`GroupCollective` + `HybridShardRank`（2026-12-11）
+
+**动机**：上一轮把 HSDP 记为边界——`Zero3Rank` 只认全局 `world_size`，"组内分片 +
+组间复制"没有表达。补完它，"FSDP 等价物"从"缺"变成"有参考实现"。
+
+**做法**：
+- `GroupCollective(base, members, rank)`（`train/group_collective.py`）：组视图，
+  对外暴露组内 `rank` / `world_size`，让 `Zero3Rank` 以为自己在跑更小的 world。
+  组内 `all_gather` 用全局 `all_gather` 后取组成员段；`reduce_scatter` 用全局
+  `all_reduce` 求和、乘 `group_size/global_world` 再取本段——乘这个系数是为了抵消
+  `Zero3Rank.step` 的 mean 除法，最终得到的正是全局平均。
+- `HybridShardRank(params, factory, rank, world_size, shard_size, collective)`
+  （`train/hybrid_shard.py`）：按 `rank % shard_size` 分片、`rank // shard_size`
+  分复制组，内部用 `Zero3Rank(shard_size)` 复用分片 / AllGather / ReduceScatter /
+  存档；对外记录 `shard_id` / `replica_id` 并转发，`load_state` 校验
+  `shard_size` / `world_size`。
+- 存档沿用 `Zero3Rank.save_shard`：文件名由调用方带 `replica_id`（同 `shard_id`
+  的副本内容相同）。
+
+**边界**：
+- 组视图用全局集合实现，**带宽按全局 world_size** 而不是组大小；要省这层带宽，
+  得让传输层认识"组"。
+- `base` 需要 `all_gather` 与 `all_reduce`（`LoopbackWorld` 的 collective、
+  `NcclHostCollective` 可以；主机中转 `HostCollective` 没有 `all_gather`，不能
+  直接当 base）。
+- 没有真机多卡验证，4 rank 的等价性在 `LoopbackWorld` 上跑。
+
+**验证**：`tests.test_hybrid_shard` 6 tests OK：组视图 `all_gather` 只取组员
+（[0,2] 组拿到 [1,3]）、`reduce_scatter` 的全局平均口径手算对拍（3.0 / 203.0）、
+4 rank（2 副本 × 2 分片）`materialize` 恢复完整参数、四份不同梯度一步更新等于
+`params - lr*mean`、同 `shard_id` 的两个副本逐位一致、非法 world / shard / rank
+与缺方法的拒绝面。回归 `test_hybrid_shard + test_zero3 + test_zero3_train +
+test_zero + test_zero2 + test_sharded + test_shard_io` 154 tests OK（1 skip），
+ruff 通过。
+
 
 
 

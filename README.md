@@ -426,10 +426,11 @@ TVM 的主要差距：
   （设备态强制 `bucket_bytes=0`、`threads=1`、`overlap=False`；`CollectiveSupport.overlap`
   声明的是设备态重叠，故恒为 False，不等于完全没有重叠，5.338）；
 - **并行策略**：有张量并行的切分与对齐（列 / 行并行 + attention 头切分，前向与反向
-  的集合通信都有，5.240），但没有 HSDP 式"组内分片 + 组间复制"的混合分片组
-  （ZeRO-3 已覆盖参数分片 / AllGather / ReduceScatter 与分片存档闭环，
-  `train/zero3.py`）；DP × PP 只验证了"两副本各跑流水 + 参数平均"（SGD 下等价，
-  Adam 下必须 allreduce 梯度），TP × PP 只验证了前向；没有真正的 3D 调度器（5.372）；
+  的集合通信都有，5.240），也有 HSDP 式"组内分片 + 组间复制"的参考实现
+  （`GroupCollective` 组视图 + `HybridShardRank`，组内复用 ZeRO-3 的分片 /
+  AllGather / ReduceScatter，但组视图用全局集合实现、带宽按全局而非组大小）；DP × PP
+  只验证了"两副本各跑流水 + 参数平均"（SGD 下等价，Adam 下必须 allreduce 梯度），
+  TP × PP 只验证了前向；没有真正的 3D 调度器（5.372）；
 - **编译**：有循环级 IR（`LoopIR` / `LoopSplit`：单图体的条件 + 体规范形态、
   循环不变量外提、JSON 往返，5.332），但不支持嵌套控制区域，也没有循环融合 /
   分块 / 软件流水；schedule 搜索只有离线的成本模型与按估算排序的串行搜索
