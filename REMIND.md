@@ -5321,19 +5321,26 @@ test_zero2` 144 tests OK（1 skip），ruff 通过。
 - 多 rank：router 每 rank 一份副本，反向只给本 rank batch 的梯度，所以
   `d_w_router` 用 `collective.all_reduce` 求和再除以 `world_size`（全局 batch
   平均）；专家梯度按 rank 本地，不归约。collective 缺 `all_reduce` 时构造期拒绝。
+- `sync_experts=True`（默认）：`spec.replicas` 存在时同步副本梯度——同一专家的
+  多个副本各算一部分 token 的梯度，更新前用全局 `all_reduce` 求和、除以副本数；
+  非持者用零填充参与、只在持有者上写回，所有 rank 按专家 id 顺序参与，不需要
+  额外协商。没有复制时什么都不做。
 - `schedule` / `grad_hook` 与 `Trainer` 同语义（`grad_hook` 返回 `None` 跳过更新）。
 
 **边界**：
 - 只支持 `ParallelMoE`；容量/丢弃仍在 `dispatch_combine` 内部，不另开开关。
 - 不与 `Trainer` 的激活重算、设备态、ZeRO、AMP 组合（静态图路径的能力）。
 - 要求各 rank 的 batch 大小一致，否则 router 归约的 `world_size` 口径会偏。
+- 副本同步用**全局** `all_reduce`（非持有者填零参与），所以通信量按专家数 ×
+  全局 world；按副本组省带宽要等组视图那层扩展。
 
-**验证**：`tests.test_moe_trainer` 8 tests OK：单 rank 固定 batch 40 步损失减半、
+**验证**：`tests.test_moe_trainer` 9 tests OK：单 rank 固定 batch 40 步损失减半、
 `grad_hook` 返回 None 时参数与步数都不动、`schedule` 在更新前写 lr、两 rank
-训练后 router 副本逐位一致且两 rank loss 都下降，以及 optimizer 参数不匹配 /
-schedule 非法 / 多 rank 缺 all_reduce / 坏 batch 的拒绝面。回归
-`test_moe_trainer + test_moe_parallel + test_expert_parallel + test_moe +
-test_ddp + test_zero + test_zero2` 152 tests OK（1 skip），ruff 通过。
+训练后 router 副本逐位一致且两 rank loss 都下降、两 rank 全复制训练一步后所有
+参数逐位一致（副本梯度已平均），以及 optimizer 参数不匹配 / schedule 非法 /
+多 rank 缺 all_reduce / 坏 batch 的拒绝面。回归 `test_moe_trainer +
+test_expert_parallel + test_moe_parallel + test_moe + test_ddp + test_zero +
+test_zero2` 159 tests OK（1 skip），ruff 通过。
 
 ## HF 融合权重拆分：`expand_llama_fused`（2026-12-11）
 

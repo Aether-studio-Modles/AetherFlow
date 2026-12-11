@@ -187,6 +187,59 @@ class TestMultiRank(unittest.TestCase):
         self.assertLess(losses[1][-1], losses[1][0])
 
 
+class TestReplication(unittest.TestCase):
+    def test_replica_gradients_are_averaged(self):
+        spec = ExpertParallelSpec(
+            d_model=3,
+            d_ff=4,
+            experts=2,
+            top_k=2,
+            activation="gelu",
+            replicas=((0, 1), (0, 1)),
+        )
+        router, experts = _params(spec, seed=50)
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        stores = []
+        trainers = []
+        data = [_batches(spec, seed=50 + rank, count=2) for rank in range(2)]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+            for rank in range(2):
+                store = _store(router, experts, range(2))
+                stores.append(store)
+                moe = ParallelMoE(
+                    store,
+                    spec,
+                    world_size=2,
+                    rank=rank,
+                    collective=clients[rank],
+                )
+                trainers.append(
+                    MoEParallelTrainer(moe, SGD(store.arrays(), lr=0.1))
+                )
+
+            def run(rank):
+                for tokens, targets in data[rank]:
+                    trainers[rank].step(tokens, targets)
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+        # 两 rank 都持全部专家（副本），同步后参数应逐位一致
+        for name in stores[0].names:
+            np.testing.assert_allclose(
+                stores[0][name], stores[1][name], rtol=1e-6, atol=1e-6, err_msg=name
+            )
+
+
 class TestRejects(unittest.TestCase):
     def _store_and_spec(self):
         spec = ExpertParallelSpec(d_model=3, d_ff=4, experts=3, top_k=2)

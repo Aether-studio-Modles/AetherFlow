@@ -27,10 +27,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from .expert_parallel import _owners
 from .moe_parallel import ParallelMoE
 from .optim import Optimizer
 
@@ -57,6 +58,11 @@ class MoEParallelTrainer:
     专家 + router"）；``schedule`` 提供 ``lr_at(step)``；``grad_hook`` 收到
     梯度字典，返回 ``None`` 表示这一步跳过更新（与 ``Trainer`` 同语义）。
     ``sync_router=False`` 只用于单 rank 或调用方自己同步。
+
+    ``sync_experts=True``（默认）在 ``spec.replicas`` 存在时同步副本梯度：
+    同一专家的多个副本各算一部分 token 的梯度，更新前按副本数取平均；没有复制
+    时它什么都不做。同步用一次全局 ``all_reduce``、只在持有者上写回，所有 rank
+    按专家 id 顺序参与，不需要协商。
     """
 
     def __init__(
@@ -68,6 +74,7 @@ class MoEParallelTrainer:
         schedule: Optional[Any] = None,
         grad_hook: Optional[Callable[[Mapping[str, np.ndarray]], Optional[Mapping[str, np.ndarray]]]] = None,
         sync_router: bool = True,
+        sync_experts: bool = True,
     ) -> None:
         if not isinstance(moe, ParallelMoE):
             raise TypeError(f"moe 必须是 ParallelMoE，得到 {type(moe).__name__}")
@@ -92,10 +99,11 @@ class MoEParallelTrainer:
         self.schedule = schedule
         self.grad_hook = grad_hook
         self.sync_router = bool(sync_router)
-        if self.moe.world_size > 1 and self.sync_router:
+        self.sync_experts = bool(sync_experts)
+        if self.moe.world_size > 1 and (self.sync_router or self.sync_experts):
             if not callable(getattr(self.moe.collective, "all_reduce", None)):
                 raise ValueError(
-                    "多 rank 训练需要 collective 提供 all_reduce（同步 router 梯度）"
+                    "多 rank 训练需要 collective 提供 all_reduce（同步 router / 副本梯度）"
                 )
 
     # -- 单步 ---------------------------------------------------------
@@ -111,6 +119,8 @@ class MoEParallelTrainer:
                 self.moe.collective.all_reduce(grads["w_router"]), dtype=np.float32
             )
             grads["w_router"] = total / float(world)
+        if world > 1 and self.sync_experts:
+            self._sync_expert_replicas(grads)
         if self.grad_hook is not None:
             hooked = self.grad_hook(grads)
             if hooked is None:
@@ -120,6 +130,40 @@ class MoEParallelTrainer:
             self.optimizer.lr = float(self.schedule.lr_at(self.optimizer.step_count))
         self.optimizer.step(grads)
         return float(loss)
+
+    # -- 副本同步 -----------------------------------------------------
+
+    def _sync_expert_replicas(self, grads: Dict[str, np.ndarray]) -> None:
+        """同一专家的多个副本：全局求和后按副本数取平均，只在持有者上写回。
+
+        所有 rank 都按专家 id 顺序参与 ``all_reduce``（非持有者用零填充），
+        所以不需要额外协商；没有复制时直接返回。
+        """
+        spec = self.moe.spec
+        if spec.replicas is None:
+            return
+        owners = _owners(spec, self.moe.world_size)
+        shapes = {
+            "w1": (spec.d_model, spec.d_ff),
+            "b1": (spec.d_ff,),
+            "w2": (spec.d_ff, spec.d_model),
+            "b2": (spec.d_model,),
+        }
+        for expert in range(spec.experts):
+            holders = owners[expert]
+            if len(holders) <= 1:
+                continue
+            scale = 1.0 / float(len(holders))
+            for stem, shape in shapes.items():
+                name = f"{stem}_{expert}"
+                local = grads.get(name)
+                if local is None:
+                    local = np.zeros(shape, dtype=np.float32)
+                total = np.asarray(
+                    self.moe.collective.all_reduce(local), dtype=np.float32
+                )
+                if name in grads:
+                    grads[name] = total * scale
 
     # -- 多步 ---------------------------------------------------------
 
