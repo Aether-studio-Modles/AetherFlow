@@ -808,9 +808,19 @@ _METADATA_BOOL = 7
 _METADATA_STRING = 8
 _METADATA_ARRAY = 9
 
-#: 能写出来的类型。K-quant 做 Q4_K / Q5_K / Q6_K；TQ / IQ 的编码器（码本、
-#: 定点编码）没有可靠实现，不写。
-_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0", "Q6_K", "Q4_K", "Q5_K")
+#: 能写出来的类型。K-quant 全覆盖；TQ / IQ 的编码器（码本、定点编码）没有
+#: 可靠实现，不写。
+_WRITABLE_TYPES = (
+    "F32",
+    "F16",
+    "Q8_0",
+    "Q4_0",
+    "Q6_K",
+    "Q4_K",
+    "Q5_K",
+    "Q2_K",
+    "Q3_K",
+)
 
 
 def _encode_string(text: str) -> bytes:
@@ -1072,6 +1082,146 @@ def _quantize_q5_k(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _split_k_subblocks(blocks: np.ndarray) -> np.ndarray:
+    """把 256 元素块切成解码顺序的 16 个 16 元素子块。
+
+    索引 ``n*8 + 2j`` 是半块 ``n``、组 ``j`` 的低半，``+1`` 是高半——与
+    ``_dq_q2_k`` / ``_dq_q3_k`` 的 ``base`` / ``sc`` 索引一一对应。
+    """
+    count = blocks.shape[0]
+    out = np.empty((count, 16, 16), dtype=blocks.dtype)
+    for half in range(2):
+        for group in range(4):
+            base = half * 128 + group * 32
+            out[:, half * 8 + 2 * group] = blocks[:, base : base + 16]
+            out[:, half * 8 + 2 * group + 1] = blocks[:, base + 16 : base + 32]
+    return out
+
+
+def _pack_q3_scales(values: np.ndarray) -> np.ndarray:
+    """把 16 个 6 bit 值打包成 Q3_K 的 12 字节（``_q3_scales`` 的逆）。"""
+    count = values.shape[0]
+    packed = values.reshape(count, 4, 4).astype(np.uint8)
+    aux = np.zeros((count, 3, 4), dtype=np.uint8)
+    for k in range(4):
+        a0 = packed[:, 0, k]
+        a1 = packed[:, 1, k]
+        a2 = packed[:, 2, k]
+        a3 = packed[:, 3, k]
+        aux[:, 0, k] = (a0 & 0xF) | ((a2 & 0xF) << 4)
+        aux[:, 1, k] = (a1 & 0xF) | ((a3 & 0xF) << 4)
+        aux[:, 2, k] = (
+            ((a0 >> 4) & 3)
+            | (((a1 >> 4) & 3) << 2)
+            | (((a2 >> 4) & 3) << 4)
+            | (((a3 >> 4) & 3) << 6)
+        )
+    return aux.reshape(count, 12)
+
+
+def _quantize_q2_k(value: np.ndarray) -> bytes:
+    """Q2_K 编码：16 个 16 元素子块，各一个 4 bit 缩放与 4 bit 最小值。
+
+    子块值域 ``span = amax - amin``，``scale = span/3``、``min = -amin``；
+    ``d = max(scale)/15``、``dmin = max(min)/15``，码点
+    ``q = round((x + min·dmin)/(scale·d))`` 夹到 0..3。``qs`` 每字节 4 个
+    2 bit 码，按解码侧的 ``shift = 2j`` 位平面铺。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"Q2_K 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    count = blocks.shape[0]
+    subs = _split_k_subblocks(blocks)
+    amax = np.max(subs, axis=2)
+    amin = np.min(subs, axis=2)
+    span = amax - amin
+    scale_f = span / 3.0
+    min_f = -amin
+    d = np.max(scale_f, axis=1) / 15.0
+    dmin = np.max(min_f, axis=1) / 15.0
+    d16 = d.astype(np.float16)
+    dmin16 = dmin.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    dmin32 = dmin16.astype(np.float32)
+    safe_d = np.where(d32 > 0.0, d32, 1.0)
+    safe_dmin = np.where(dmin32 > 0.0, dmin32, 1.0)
+    sc = np.clip(np.round(scale_f / safe_d[:, None]), 0, 15).astype(np.int32)
+    mn = np.clip(np.round(min_f / safe_dmin[:, None]), 0, 15).astype(np.int32)
+    codes = np.clip(
+        np.round(
+            (subs + mn[:, :, None] * dmin32[:, None, None])
+            / (safe_d[:, None, None] * np.maximum(sc, 1)[:, :, None])
+        ),
+        0,
+        3,
+    ).astype(np.uint8)
+    qs = np.zeros((count, 64), dtype=np.uint8)
+    for half in range(2):
+        for group in range(4):
+            shift = 2 * group
+            lo = codes[:, half * 8 + 2 * group]
+            hi = codes[:, half * 8 + 2 * group + 1]
+            qs[:, half * 32 : half * 32 + 16] |= lo << shift
+            qs[:, half * 32 + 16 : half * 32 + 32] |= hi << shift
+    scales = ((sc & 0xF) | ((mn & 0xF) << 4)).astype(np.uint8)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q2_K"])
+    out["scales"] = scales
+    out["qs"] = qs
+    out["d"] = d16
+    out["dmin"] = dmin16
+    return out.tobytes()
+
+
+def _quantize_q3_k(value: np.ndarray) -> bytes:
+    """Q3_K 编码：16 个 16 元素子块，3 bit 有符号码（-4..3）+ 6 bit 缩放。
+
+    ``scale = max|x| / 4``、``d = max(scale)/31``，``sc = round(scale/d) + 32``
+    （解码侧减回 32）；码点 ``q = round(x/(scale·d))`` 夹到 -4..3，2 bit 码存
+    ``q``（负数 +4），``hmask`` 的位标记"非负"——解码侧不加 4。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"Q3_K 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    count = blocks.shape[0]
+    subs = _split_k_subblocks(blocks)
+    pos = np.max(np.maximum(subs, 0.0), axis=2)
+    neg = np.max(np.maximum(-subs, 0.0), axis=2)
+    # 码是非对称的 -4..3：正侧只能到 3，负侧到 -4，两步长取大者。
+    scale_f = np.maximum(pos / 3.0, neg / 4.0)
+    d = np.max(scale_f, axis=1) / 31.0
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe_d = np.where(d32 > 0.0, d32, 1.0)
+    sc6 = np.clip(np.round(scale_f / safe_d[:, None]) + 32, 32, 63).astype(np.int32)
+    safe_sc = np.maximum(sc6 - 32, 1)
+    codes = np.clip(
+        np.round(subs / (safe_d[:, None, None] * safe_sc[:, :, None])), -4, 3
+    ).astype(np.int32)
+    qs = np.zeros((count, 64), dtype=np.uint8)
+    hm = np.zeros((count, 32), dtype=np.uint8)
+    for half in range(2):
+        for group in range(4):
+            shift = 2 * group
+            mask = 1 << (4 * half + group)
+            lo = codes[:, half * 8 + 2 * group]
+            hi = codes[:, half * 8 + 2 * group + 1]
+            qs[:, half * 32 : half * 32 + 16] |= ((lo + 4) & 3).astype(np.uint8) << shift
+            qs[:, half * 32 + 16 : half * 32 + 32] |= (
+                (hi + 4) & 3
+            ).astype(np.uint8) << shift
+            hm[:, :16] |= ((lo >= 0).astype(np.uint8) * mask)
+            hm[:, 16:] |= ((hi >= 0).astype(np.uint8) * mask)
+    scales = _pack_q3_scales(sc6)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q3_K"])
+    out["hmask"] = hm
+    out["qs"] = qs
+    out["scales"] = scales
+    out["d"] = d16
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1151,6 +1301,10 @@ class GGUFWriter:
             return _quantize_q4_k(value)
         if type_name == "Q5_K":
             return _quantize_q5_k(value)
+        if type_name == "Q2_K":
+            return _quantize_q2_k(value)
+        if type_name == "Q3_K":
+            return _quantize_q3_k(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:

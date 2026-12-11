@@ -145,6 +145,26 @@ class TestWrite(unittest.TestCase):
         got = self._roundtrip({"w": (x, "Q5_K")})["tensors"]["w"]
         np.testing.assert_array_equal(got, np.zeros(256, dtype=np.float32))
 
+    def test_q2_k_error_bound(self):
+        rng = np.random.default_rng(5)
+        x = rng.standard_normal(256).astype(np.float32) * 2.0
+        got = self._roundtrip({"w": (x, "Q2_K")})["tensors"]["w"]
+        limit = float(np.max(np.abs(x))) * 0.4 + 1e-6
+        self.assertLessEqual(float(np.max(np.abs(got - x))), limit)
+
+    def test_q3_k_error_bound(self):
+        rng = np.random.default_rng(6)
+        x = rng.standard_normal(256).astype(np.float32) * 2.0
+        got = self._roundtrip({"w": (x, "Q3_K")})["tensors"]["w"]
+        limit = float(np.max(np.abs(x))) * 0.2 + 1e-6
+        self.assertLessEqual(float(np.max(np.abs(got - x))), limit)
+
+    def test_q2_q3_zero_block(self):
+        for name in ("Q2_K", "Q3_K"):
+            x = np.zeros(256, dtype=np.float32)
+            got = self._roundtrip({"w": (x, name)})["tensors"]["w"]
+            np.testing.assert_array_equal(got, np.zeros(256, dtype=np.float32))
+
     def test_quantized_tensor_shape(self):
         x = np.arange(96, dtype=np.float32).reshape(4, 24)
         # 4x24 = 96 个元素，是 32 的整数倍，但 24 不是：量化按整体元素数切块
