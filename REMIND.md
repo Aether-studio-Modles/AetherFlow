@@ -5481,6 +5481,39 @@ test_weights` 162 tests OK，ruff 通过。
 test_zero + test_zero2 + test_sharded + test_shard_io` 154 tests OK（1 skip），
 ruff 通过。
 
+## Trainer 的主机模块钩子：`host_module`（2026-12-11）
+
+**动机**：`ParallelMoE` 是主机侧模块，进不了 `Trainer` 的静态图自动微分，此前只能
+单开 `MoEParallelTrainer`，训练循环的"累积 / 钩子 / 调度 / 优化器"要写两遍。给
+`Trainer` 加一个 `host_module` 钩子，两类训练共用同一套编排。
+
+**做法**（`train/loop.py`）：
+- `Trainer(None, store, optimizer, host_module=module)`：`graph` 必须为 `None`；模块
+  提供 `train_step(batch) -> (loss, grads)` 与 `parameters()`，名字与形状要和
+  `store` 一致。
+- `_init_host` 只接必要字段（store / optimizer / grad_hook / schedule / 累积），
+  图相关字段置空；`step` 走 `_host_step`，复用 `_update`（累积 → 钩子 → 调度 →
+  优化器），`step_async` / `run` 自动沿用。
+- 图相关能力（后端、设备态、AMP、ZeRO、分段、BN、分桶反向、`snapshot`）在 host
+  模式不可用，显式拒绝；`sync_to_host` 是空操作。
+
+**边界**：
+- 模块自己完成前向 / 反向 / 损失；`Trainer` 不检查梯度名字与形状（`Optimizer`
+  会查）。
+- 多 rank 的 router / 副本同步不在 `Trainer` 里，专家并行仍用 `MoEParallelTrainer`。
+- host 模式不支持 `snapshot`：参数本来就在主机侧，直接存档 `store` 与
+  `optimizer.state_dict()`。
+
+**验证**：`tests.test_host_module` 9 tests OK：单步与手算 SGD 逐参数一致、固定
+batch 40 步损失减半、累积窗口未满不更新、`grad_hook` 返回 None 跳过、`schedule`
+在更新前写 lr、`graph` 与 `host_module` 互斥、参数表不一致 / 缺方法 / `snapshot`
+拒绝。图模式回归 `test_host_module + test_train + test_train_loop +
+test_train_combinations + test_zero3_train` 159 tests OK，ruff 通过。
+
+**环境备注**：远端 numpy 1.26.4 上 `test_amp.test_unscale_promotes_to_f32_before_dividing`
+失败——0 维 `float32 / float` 在 1.26 里返回 float64（1 维返回 float32），是
+`amp.py` 的预存在版本差异，与本轮改动无关，未修改产品代码。
+
 
 
 
