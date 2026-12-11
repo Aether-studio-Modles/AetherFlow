@@ -49,6 +49,7 @@ from .hf_export import (
     merge_lora_inplace,
     save_pretrained,
 )
+from .hf_fused import expand_llama_fused
 from .llama import (
     LlamaSpec,
     LoraSpec,
@@ -231,4 +232,5 @@ __all__ = [
     "llama_hf_tensors",
     "merge_lora_inplace",
     "save_pretrained",
+    "expand_llama_fused",
 ]

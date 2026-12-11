@@ -5328,6 +5328,35 @@ schedule 非法 / 多 rank 缺 all_reduce / 坏 batch 的拒绝面。回归
 `test_moe_trainer + test_moe_parallel + test_expert_parallel + test_moe +
 test_ddp + test_zero + test_zero2` 152 tests OK（1 skip），ruff 通过。
 
+## HF 融合权重拆分：`expand_llama_fused`（2026-12-11）
+
+**动机**：`load_llama_weights` 已经覆盖 HF→IR 的名字、转置与 tied 映射，但有些
+权重文件把 q/k/v 拼成一张 `qkv_proj`、把 gate/up 拼成一张 `gate_up_proj`。缺
+这一步，这类模型只能手工拆，且"先拆再转置还是先转置再拆"很容易写反——转置是
+视图，写反了不会报错，只会训出一个静默错误的模型。
+
+**做法**（`models/hf_fused.py`）：
+- `expand_llama_fused(tensors, spec, fused=("qkv", "gate_up"))`：按
+  `.qkv_proj.` / `.gate_up_proj.` 拆分，**保持 HF 的 `(out, in)` 布局**；
+  拆分点由 `spec.head_dim` / `spec.kv_dim` / `spec.d_ff` 推出，qkv 的 `bias`
+  走同一组偏移。
+- 拆完直接交给 `load_llama_weights`——转置、tied 与键集校验仍只有一条路，
+  不在这里重写。`fused` 可关掉其中一种，遇到未允许的融合名直接报错。
+
+**边界**：
+- 只认两种融合名；GPT-2 的 `c_attn`、Falcon 的 `query_key_value` 等不在这张
+  表里，会落到"多出的键"报错，不会静默丢弃。
+- 未融合张量原样返回（可能是输入数组的引用，调用方只读）。
+
+**验证**：`tests.test_hf_fused` 6 tests OK：IR → HF → 手动融合 → 拆分 → 装回
+新 store 的**逐位往返**、qkv bias 拆分、形状不符 / 关闭融合 / 未知融合名的
+拒绝面、未融合张量直通。回归 `test_hf_fused + test_llama + test_hf_export +
+test_weights + test_llama_lora` 142 tests OK，ruff 通过。
+
+**顺带修正**：README 的"并行策略"一条把张量并行写成"仅前向、无反向通信"，
+但 5.240 已经做了反向集合通信（`tests/test_tensor_parallel.py` 有反向 rank
+用例）；同一条里的 FSDP 描述也改成"ZeRO-3 已覆盖核心闭环、缺 HSDP 混合分片组"。
+
 
 
 
