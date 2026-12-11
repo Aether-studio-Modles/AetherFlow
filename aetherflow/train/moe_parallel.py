@@ -37,6 +37,7 @@ import numpy as np
 from .expert_parallel import (
     ExpertParallelSpec,
     _exchange_send_counts,
+    _placement,
     dispatch_combine,
     route,
 )
@@ -111,13 +112,15 @@ def _check_store(
             f"参数 w_router 的形状应为 {(spec.d_model, spec.experts)}，"
             f"收到 {tuple(store['w_router'].shape)}"
         )
-    per_rank = spec.experts // world_size
-    low, high = rank * per_rank, (rank + 1) * per_rank
-    for expert in range(low, high):
+    placement = _placement(spec, world_size)
+    owned = [expert for expert, owner in enumerate(placement) if owner == rank]
+    for expert in owned:
         for stem in ("w1", "b1", "w2", "b2"):
             name = f"{stem}_{expert}"
             if name not in names:
-                raise KeyError(f"参数 {name!r} 缺失；本 rank 应持有 [{low}, {high})")
+                raise KeyError(
+                    f"参数 {name!r} 缺失；按 placement 本 rank 应持有 {owned}"
+                )
             got = tuple(store[name].shape)
             if got != expected[stem]:
                 raise ValueError(
@@ -158,10 +161,14 @@ class ParallelMoE:
             raise ValueError(f"rank={rank} 越界：world_size={world_size}")
         if world_size > 1 and collective is None:
             raise ValueError("world_size > 1 时必须提供 collective（all_to_all）")
-        if world_size > 1 and spec.experts % world_size != 0:
+        if (
+            world_size > 1
+            and spec.placement is None
+            and spec.experts % world_size != 0
+        ):
             raise ValueError(
                 f"专家数 {spec.experts} 不能被 world_size={world_size} 整除；"
-                "专家并行只支持等分布局"
+                "默认等分布局要求整除，或显式给出 spec.placement"
             )
         _check_store(store, spec, world_size, rank)
         self.store = store
@@ -330,14 +337,14 @@ class ParallelMoE:
         total = self._cache["total"]
         ids = self._cache["ids"]
         world = self.world_size
-        per_rank = self.spec.experts // world
+        placement = _placement(self.spec, world)
         batch, width = x.shape
         cols = 2 * width + 3  # [x | dy | gate | expert | token]
 
         sends = np.zeros(world, dtype=np.int64)
         for token in range(batch):
             for choice in range(self.spec.top_k):
-                sends[int(ids[token, choice]) // per_rank] += 1
+                sends[int(placement[int(ids[token, choice])])] += 1
         seg = int(_exchange_send_counts(self.collective, sends, world).max())
 
         payload = np.zeros((world * seg, cols), dtype=np.float32)
@@ -346,7 +353,7 @@ class ParallelMoE:
         for token in range(batch):
             for choice in range(self.spec.top_k):
                 expert = int(ids[token, choice])
-                target = expert // per_rank
+                target = int(placement[expert])
                 slot = int(counters[target])
                 counters[target] += 1
                 row = target * seg + slot
@@ -365,9 +372,9 @@ class ParallelMoE:
                 f"{payload.shape} 不一致"
             )
 
-        low, high = self.rank * per_rank, (self.rank + 1) * per_rank
+        owned = [expert for expert, owner in enumerate(placement) if owner == self.rank]
         grads: Dict[str, np.ndarray] = {}
-        for expert in range(low, high):
+        for expert in owned:
             grads[f"w1_{expert}"] = np.zeros(
                 (self.spec.d_model, self.spec.d_ff), dtype=np.float32
             )
@@ -383,10 +390,10 @@ class ParallelMoE:
             if token < 0:
                 continue
             expert = int(received[row, 2 * width + 1])
-            if not low <= expert < high:
+            if placement[expert] != self.rank:
                 raise RuntimeError(
                     f"rank {self.rank} 收到专家 {expert} 的反向行，"
-                    f"但它不属于本 rank 的 [{low}, {high})"
+                    f"但按 placement 它属于 rank {placement[expert]}"
                 )
             x_row = received[row, :width]
             dy_row = received[row, width : 2 * width]
@@ -435,8 +442,8 @@ class ParallelMoE:
         return grads
 
     def _local_experts(self) -> Dict[int, Tuple[np.ndarray, ...]]:
-        per_rank = self.spec.experts // self.world_size
-        low, high = self.rank * per_rank, (self.rank + 1) * per_rank
+        placement = _placement(self.spec, self.world_size)
+        owned = [expert for expert, owner in enumerate(placement) if owner == self.rank]
         return {
             expert: (
                 self.store[f"w1_{expert}"],
@@ -444,5 +451,5 @@ class ParallelMoE:
                 self.store[f"w2_{expert}"],
                 self.store[f"b2_{expert}"],
             )
-            for expert in range(low, high)
+            for expert in owned
         }

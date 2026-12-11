@@ -67,9 +67,16 @@ def _params(spec, seed=0):
 
 
 def _local(experts, spec, world_size, rank):
-    per_rank = spec.experts // world_size
-    low, high = rank * per_rank, (rank + 1) * per_rank
-    return {expert: experts[expert] for expert in range(low, high)}
+    if spec.placement is not None:
+        owners = spec.placement
+    else:
+        per_rank = spec.experts // world_size
+        owners = tuple(expert // per_rank for expert in range(spec.experts))
+    return {
+        expert: experts[expert]
+        for expert, owner in enumerate(owners)
+        if owner == rank
+    }
 
 
 class _Passthrough:
@@ -675,6 +682,52 @@ class TestVariableBuffer(unittest.TestCase):
         for rank in range(3):
             want = dense_moe(tokens[rank], router, experts, spec)
             np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+
+class TestPlacement(unittest.TestCase):
+    """不均匀专家放置：``placement[e]`` 指定持有专家 e 的 rank。"""
+
+    def test_uneven_placement_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4,
+            d_ff=6,
+            experts=5,
+            top_k=2,
+            activation="relu",
+            placement=(0, 0, 1, 1, 1),
+        )
+        router, experts = _params(spec, seed=30)
+        rng = np.random.default_rng(30)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        got = _run_ranks(spec, tokens, router, experts, 2)
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+    def test_placement_rejects_bad_values(self):
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=4, placement=(0, 0, 1))
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=4, placement=(0, 0, -1, 1))
+        with self.assertRaises(TypeError):
+            ExpertParallelSpec(experts=4, placement=(0, 0, 1.5, 1))
+
+    def test_out_of_range_rank_is_refused(self):
+        spec = ExpertParallelSpec(experts=4, placement=(0, 0, 2, 1))
+        router, experts = _params(spec, seed=31)
+        tokens = np.random.default_rng(31).standard_normal(
+            (2, spec.d_model)
+        ).astype(np.float32)
+        with self.assertRaises(ValueError):
+            dispatch_combine(
+                tokens,
+                router,
+                {0: experts[0], 1: experts[1], 3: experts[3]},
+                spec,
+                world_size=2,
+                rank=0,
+                collective=_Passthrough(),
+            )
 
 
 if __name__ == "__main__":

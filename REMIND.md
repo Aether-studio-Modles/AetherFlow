@@ -5240,6 +5240,9 @@ MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助�
   （`mask.mean(k)/k`）逐位一致，测试拿它当判据。
 
 **边界**：
+- 专家放置：默认按 id 连续均分；`ExpertParallelSpec.placement` 可显式指定
+  `placement[e]`，允许不均匀与某个 rank 多拿；长度必须等于专家数、rank 落在
+  `[0, world_size)` 内，越界在 `dispatch_combine` 入口拒绝。
 - 交换缓冲已改为变长：先跑一趟 `all_to_all` 交换"每 rank 发往每目标的行数"
   （`_exchange_send_counts`，每 rank 复制 W 段、按源拼成 `(W, W)` 矩阵，所有
   rank 拿到的矩阵相同），段长取 `seg = max(行数)`，数据交换按 `W * seg` 行分配。

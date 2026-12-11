@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -80,6 +80,8 @@ class ExpertParallelSpec:
     experts: int = 4
     top_k: int = 2
     activation: str = "gelu"
+    #: ``placement[e]`` 是持有专家 ``e`` 的 rank；``None`` 表示按 id 连续均分。
+    placement: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
         for name in ("d_model", "d_ff", "experts", "top_k"):
@@ -97,6 +99,28 @@ class ExpertParallelSpec:
                 f"未知专家激活 {self.activation!r}；"
                 f"可用: {', '.join(_ACTIVATIONS)}"
             )
+        if self.placement is not None:
+            try:
+                placement = tuple(self.placement)
+            except TypeError as exc:
+                raise TypeError(
+                    f"placement 必须是整数序列，得到 {self.placement!r}"
+                ) from exc
+            if len(placement) != self.experts:
+                raise ValueError(
+                    f"placement 的长度必须等于专家数 {self.experts}，"
+                    f"得到 {len(placement)}"
+                )
+            for rank_id in placement:
+                if isinstance(rank_id, bool) or not isinstance(rank_id, int):
+                    raise TypeError(
+                        f"placement 里的 rank 必须是整数，得到 {rank_id!r}"
+                    )
+                if rank_id < 0:
+                    raise ValueError(
+                        f"placement 里的 rank 不能为负，得到 {rank_id}"
+                    )
+            object.__setattr__(self, "placement", placement)
 
 
 @dataclass(frozen=True)
@@ -306,24 +330,47 @@ def load_balance_aux(
     return float(experts) * ratio * float(np.sum((assigned / total) * p_mean))
 
 
+def _placement(spec: ExpertParallelSpec, world_size: int) -> Tuple[int, ...]:
+    """专家 → rank 的映射。
+
+    ``spec.placement`` 给出时按它走（允许不均匀、允许某个 rank 多拿几个）；
+    否则按 id 连续均分，并要求 ``experts % world_size == 0``。
+    """
+    if spec.placement is not None:
+        for rank_id in spec.placement:
+            if rank_id >= world_size:
+                raise ValueError(
+                    f"placement 里的 rank {rank_id} 越界：world_size={world_size}"
+                )
+        return spec.placement
+    if spec.experts % world_size != 0:
+        raise ValueError(
+            f"专家数 {spec.experts} 不能被 world_size={world_size} 整除；"
+            "默认等分布局要求整除，或显式给出 spec.placement"
+        )
+    per_rank = spec.experts // world_size
+    return tuple(expert // per_rank for expert in range(spec.experts))
+
+
 def _check_local_experts(
     local_experts: Mapping[int, ExpertWeights],
     spec: ExpertParallelSpec,
-    per_rank: int,
+    world_size: int,
     rank: int,
 ) -> None:
-    low, high = rank * per_rank, (rank + 1) * per_rank
+    placement = _placement(spec, world_size)
+    owned = {expert for expert, owner in enumerate(placement) if owner == rank}
     expected = {
         "w1": (spec.d_model, spec.d_ff),
         "b1": (spec.d_ff,),
         "w2": (spec.d_ff, spec.d_model),
         "b2": (spec.d_model,),
     }
-    for expert in range(low, high):
+    for expert in sorted(owned):
         if expert not in local_experts:
             raise ValueError(
-                f"rank {rank} 缺少专家 {expert} 的权重；本 rank 应持有 "
-                f"[{low}, {high})"
+                f"rank {rank} 缺少专家 {expert} 的权重；按 placement 本 rank 应持有 "
+                f"{sorted(owned)}"
             )
         weights = local_experts[expert]
         if len(weights) != 4:
@@ -342,10 +389,10 @@ def _check_local_experts(
                     f"专家 {expert} 的 {name} 必须是浮点数组，收到 {array.dtype}"
                 )
     for expert in local_experts:
-        if not low <= int(expert) < high:
+        if int(expert) not in owned:
             raise ValueError(
                 f"rank {rank} 拿到了不属于自己的专家 {expert}；"
-                f"本 rank 只应持有 [{low}, {high})"
+                f"按 placement 本 rank 只应持有 {sorted(owned)}"
             )
 
 
@@ -415,13 +462,8 @@ def dispatch_combine(
         raise TypeError(f"rank 必须是 int，收到 {rank!r}")
     if not 0 <= rank < world_size:
         raise ValueError(f"rank={rank} 越界：world_size={world_size}")
-    if spec.experts % world_size != 0:
-        raise ValueError(
-            f"专家数 {spec.experts} 不能被 world_size={world_size} 整除；"
-            "专家并行只支持等分布局"
-        )
-    per_rank = spec.experts // world_size
-    _check_local_experts(local_experts, spec, per_rank, rank)
+    placement = _placement(spec, world_size)
+    _check_local_experts(local_experts, spec, world_size, rank)
 
     batch = value.shape[0]
     width = spec.d_model
@@ -431,7 +473,7 @@ def dispatch_combine(
     sends = np.zeros(world_size, dtype=np.int64)
     for token in range(batch):
         for choice in range(spec.top_k):
-            sends[int(ids[token, choice]) // per_rank] += 1
+            sends[int(placement[int(ids[token, choice])])] += 1
     if fixed_buffer:
         seg = batch * spec.top_k
     elif world_size == 1:
@@ -450,7 +492,7 @@ def dispatch_combine(
     for token in range(batch):
         for choice in range(spec.top_k):
             expert = int(ids[token, choice])
-            target = expert // per_rank
+            target = int(placement[expert])
             slot = int(counters[target])
             counters[target] += 1
             row = target * seg + slot
@@ -465,19 +507,19 @@ def dispatch_combine(
             f"dispatch 的回包形状 {received.shape} 与发送的 {payload.shape} 不一致"
         )
 
-    low, high = rank * per_rank, (rank + 1) * per_rank
+    owned = [expert for expert, owner in enumerate(placement) if owner == rank]
     back = np.zeros((world_size * seg, width), dtype=np.float32)
-    assigned = {expert: 0 for expert in range(low, high)}
+    assigned = {expert: 0 for expert in owned}
     dropped = 0
     for row in range(received.shape[0]):
         token = int(received[row, width + 2])
         if token < 0:
             continue
         expert = int(received[row, width + 1])
-        if not low <= expert < high:
+        if placement[expert] != rank:
             raise RuntimeError(
                 f"rank {rank} 收到专家 {expert} 的 token，"
-                f"但它不属于本 rank 的 [{low}, {high})"
+                f"但按 placement 它属于 rank {placement[expert]}"
             )
         # 容量按接收顺序裁剪：溢出者不计算，combine 回包保持 0（贡献为 0）。
         if assigned[expert] >= capacity:
@@ -507,5 +549,5 @@ def dispatch_combine(
         capacity=capacity,
         kept=sum(assigned.values()),
         dropped=dropped,
-        assigned=tuple(assigned[expert] for expert in range(low, high)),
+        assigned=tuple(assigned[expert] for expert in owned),
     )
