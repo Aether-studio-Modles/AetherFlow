@@ -67,15 +67,17 @@ def _params(spec, seed=0):
 
 
 def _local(experts, spec, world_size, rank):
-    if spec.placement is not None:
-        owners = spec.placement
+    if spec.replicas is not None:
+        owners = spec.replicas
+    elif spec.placement is not None:
+        owners = tuple((owner,) for owner in spec.placement)
     else:
         per_rank = spec.experts // world_size
-        owners = tuple(expert // per_rank for expert in range(spec.experts))
+        owners = tuple((expert // per_rank,) for expert in range(spec.experts))
     return {
         expert: experts[expert]
-        for expert, owner in enumerate(owners)
-        if owner == rank
+        for expert in range(spec.experts)
+        if rank in owners[expert]
     }
 
 
@@ -723,6 +725,77 @@ class TestPlacement(unittest.TestCase):
                 tokens,
                 router,
                 {0: experts[0], 1: experts[1], 3: experts[3]},
+                spec,
+                world_size=2,
+                rank=0,
+                collective=_Passthrough(),
+            )
+
+
+class TestReplication(unittest.TestCase):
+    """专家复制：同一专家在多个 rank 上各持一份，token 按本地下标轮询选副本。"""
+
+    def test_replicated_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4,
+            d_ff=6,
+            experts=2,
+            top_k=2,
+            activation="relu",
+            replicas=((0, 1), (0, 1)),
+        )
+        router, experts = _params(spec, seed=40)
+        rng = np.random.default_rng(40)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        got = _run_ranks(spec, tokens, router, experts, 2)
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+    def test_uneven_replication(self):
+        # 专家 0 复制到两个 rank，专家 1 只在 rank 0
+        spec = ExpertParallelSpec(
+            d_model=4,
+            d_ff=6,
+            experts=2,
+            top_k=2,
+            activation="relu",
+            replicas=((0, 1), (0,)),
+        )
+        router, experts = _params(spec, seed=41)
+        rng = np.random.default_rng(41)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        got = _run_ranks(spec, tokens, router, experts, 2)
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+    def test_replicas_reject_bad_config(self):
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=2, replicas=((0,),))
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=2, replicas=((0, 0), (1,)))
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=2, replicas=((0,), ()))
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(experts=2, replicas=((0,), (-1,)))
+        with self.assertRaises(ValueError):
+            ExpertParallelSpec(
+                experts=2, placement=(0, 1), replicas=((0,), (1,))
+            )
+        with self.assertRaises(TypeError):
+            ExpertParallelSpec(experts=2, replicas=((0,), (1, 1.5)))
+        with self.assertRaises(ValueError):
+            # 副本 rank 越界在 dispatch 入口拒绝
+            spec = ExpertParallelSpec(experts=2, replicas=((0,), (2,)))
+            router, experts = _params(spec, seed=42)
+            tokens = np.random.default_rng(42).standard_normal(
+                (2, spec.d_model)
+            ).astype(np.float32)
+            dispatch_combine(
+                tokens,
+                router,
+                {0: experts[0]},
                 spec,
                 world_size=2,
                 rank=0,

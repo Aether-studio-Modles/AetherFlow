@@ -5241,8 +5241,10 @@ MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助�
 
 **边界**：
 - 专家放置：默认按 id 连续均分；`ExpertParallelSpec.placement` 可显式指定
-  `placement[e]`，允许不均匀与某个 rank 多拿；长度必须等于专家数、rank 落在
-  `[0, world_size)` 内，越界在 `dispatch_combine` 入口拒绝。
+  `placement[e]`，允许不均匀与某个 rank 多拿；`replicas` 可让一个专家被多个
+  rank 持有（token 按本地 token 下标轮询选副本，副本参数由调用方同步）；两者
+  互斥，长度必须等于专家数、rank 落在 `[0, world_size)` 内，越界在
+  `dispatch_combine` 入口拒绝。
 - 交换缓冲已改为变长：先跑一趟 `all_to_all` 交换"每 rank 发往每目标的行数"
   （`_exchange_send_counts`，每 rank 复制 W 段、按源拼成 `(W, W)` 矩阵，所有
   rank 拿到的矩阵相同），段长取 `seg = max(行数)`，数据交换按 `W * seg` 行分配。
@@ -5255,13 +5257,15 @@ MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助�
   的是全局路由概率（或先汇总）。
 - 仍未接 `Trainer`，也未解除 `models/moe.py` 的 devices>1 拒绝面。
 
-**验证**：`tests.test_expert_parallel` 26 tests OK（新增 16 条）：容量端点、显式
+**验证**：`tests.test_expert_parallel` 29 tests OK（新增 19 条）：容量端点、显式
 不限容量与 `dense_moe` 对拍、大因子不丢、小因子丢弃且输出只含保留专家贡献、丢弃
 不重归一化门控、负载均衡与 IR 公式对拍、两 rank 大因子对拍、两 rank 计数汇总、
-非法 capacity / counts / weight 的拒绝面；变长路径另加 4 条：载荷行数从 12 缩到
+非法 capacity / counts / weight 的拒绝面；变长路径 4 条：载荷行数从 12 缩到
 6（`_Recorder` 记录形状）、`fixed_buffer` 仍与稠密对拍、变长与固定结果一致、三
-rank 对拍。回归 `test_expert_parallel + test_moe + test_ddp + test_zero +
-test_zero2` 135 tests OK（1 skip），ruff 通过。
+rank 对拍；复制 3 条：两 rank 全复制与 `dense_moe` 对拍、不均匀复制
+（`((0,1),(0,))`）对拍、replicas 的拒绝面。回归 `test_expert_parallel +
+test_moe_parallel + test_moe_trainer + test_moe + test_ddp + test_zero +
+test_zero2` 158 tests OK（1 skip），ruff 通过。
 
 **备注**：本轮验证在远程研究机（Ubuntu 22.04 / Python 3.10 / 解压的 numpy
 1.26.4 wheel）上完成；本机 WSL 不再使用。
