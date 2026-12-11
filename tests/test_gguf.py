@@ -434,6 +434,21 @@ class TestQuantBlocks(unittest.TestCase):
         self.assertEqual(GGML_TYPES["TQ1_0"], (34, 256, 54))
         self.assertEqual(GGML_TYPES["TQ2_0"], (35, 256, 66))
 
+    def test_iq4_nl_codebook_ends(self):
+        # 字节 0x0F：低半字节 15 → 码本 113；高半字节 0 → -127
+        block = struct.pack("<e16s", 1.0, bytes([0x0F]) * 16)
+        values = self._dequant("IQ4_NL", (32,), block)
+        np.testing.assert_array_equal(values[:16], [113.0] * 16)
+        np.testing.assert_array_equal(values[16:], [-127.0] * 16)
+
+    def test_iq4_nl_nibble_order(self):
+        # qs[0]=0x80：低半字节 0 → -127，高半字节 8 → 1；缩放 2
+        block = struct.pack("<e16s", 2.0, bytes([0x80]) + bytes(15))
+        values = self._dequant("IQ4_NL", (32,), block)
+        expected = np.full(32, -254.0, dtype=np.float32)
+        expected[16] = 2.0
+        np.testing.assert_array_equal(values, expected)
+
     def test_q2_k(self):
         block = struct.pack("<16s64see", bytes([0x11]) * 16, bytes([0xE4]) * 64, 1.0, 0.0)
         values = self._dequant("Q2_K", (256,), block)

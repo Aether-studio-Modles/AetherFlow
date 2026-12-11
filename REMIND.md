@@ -5400,15 +5400,20 @@ ruff 通过。
 - 顺序照抄上游的 **digit-major**：字节 `m` 的 digit `l` 落在
   `128*(m//32)+32*l+(m%32)`，不是相邻位置。按直觉写成相邻位不会报错，只会把
   权重整体打乱——所以解码循环与上游逐行对应，测试也按这个索引手算期望。
+- 另补 `IQ4_NL`（IQ 系里唯一小码本类型）：32 元素/块、16 项非线性码本
+  `{-127,...,113}`，字节低半字节 → 元素 `j`、高半字节 → `j+16`；类型 id 20
+  与块结构由 gguf 规范的 `enum ggml_type` 与 ggml 的 `kvalues_iq4nl` 核对得到。
+  其余 IQ 系（IQ2_XXS 等）的码本表太大，没有可靠来源，继续显式拒绝。
 
 **边界**：
 - IQ 系（格点码本）仍拒绝；没有拿真实 BitNet / llama.cpp 产物做端到端对拍，
   只有块级逐元素手算。
 - TQ1_0 的编码只在测试里用于造块，产品侧只读不写。
 
-**验证**：`tests.test_gguf` 49 tests OK（新增 5 条）：TQ2_0 全正、TQ2_0
-digit-major 混排、TQ1_0 全正（0xFF/253 的特判）、TQ1_0 digit-major 混排、块元数据。
-回归 `test_gguf + test_hf_fused + test_llama + test_weights` 162 tests OK，ruff 通过。
+**验证**：`tests.test_gguf` 51 tests OK（新增 7 条）：TQ2_0 全正、TQ2_0
+digit-major 混排、TQ1_0 全正（0xFF/253 的特判）、TQ1_0 digit-major 混排、块元数据、
+IQ4_NL 码本两端、IQ4_NL nibble 顺序。回归 `test_gguf + test_hf_fused + test_llama +
+test_weights` 162 tests OK，ruff 通过。
 
 ## 训练并行缺口核实：TP 反向与 ZeRO-3 对接（2026-12-11）
 

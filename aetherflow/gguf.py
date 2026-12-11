@@ -19,9 +19,11 @@
 一维，所以 ``info.shape`` 存的是 ``dims[::-1]``，``tensor()`` 直接按它 reshape。
 
 **只做能逐元素对上的解码。** F32 / F16 / BF16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 /
-Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K / TQ1_0 / TQ2_0 解成
-float32（fp8 不在 GGUF 里）；I8 / I16 / I32 / I64 原样返回整数；F64 原样返回。
-IQ 系（格点码本）与 v1 头显式拒绝——不认识的码本"猜一个"会安静地给出错权重，
+Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K / TQ1_0 / TQ2_0 /
+IQ4_NL 解成 float32（fp8 不在 GGUF 里）；I8 / I16 / I32 / I64 原样返回整数；
+F64 原样返回。IQ 系里只有 IQ4_NL（16 项码本）有确定来源，其余（IQ2_XXS /
+IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / IQ1_S / IQ1_M）的码本表太大且
+没有可靠来源，与 v1 头一起显式拒绝——不认识的码本"猜一个"会安静地给出错权重，
 比读不出来更糟。
 
 **TQ 系是三值量化。** TQ1_0 / TQ2_0（BitNet b1.58 用的 1.58 bit 格式）每块
@@ -106,6 +108,7 @@ GGML_TYPES: Dict[str, Tuple[int, int, int]] = {
     "BF16": (30, 1, 2),
     "TQ1_0": (34, 256, 54),
     "TQ2_0": (35, 256, 66),
+    "IQ4_NL": (20, 32, 18),
 }
 
 _BY_ID: Dict[int, str] = {spec[0]: name for name, spec in GGML_TYPES.items()}
@@ -140,6 +143,7 @@ _BLOCK_LAYOUT: Dict[str, List[Tuple[str, object]]] = {
     "Q8_K": [("d", "<f4"), ("qs", ("i1", 256)), ("bsums", ("<i2", 16))],
     "TQ1_0": [("qs", ("u1", 48)), ("qh", ("u1", 4)), ("d", "<f2")],
     "TQ2_0": [("qs", ("u1", 64)), ("d", "<f2")],
+    "IQ4_NL": [("d", "<f2"), ("qs", ("u1", 16))],
 }
 
 _BLOCK_DTYPE: Dict[str, np.dtype] = {
@@ -418,6 +422,29 @@ def _dq_tq2_0(raw: bytes, count: int) -> np.ndarray:
     return out.reshape(-1)
 
 
+_IQ4NL = np.asarray(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+
+
+def _dq_iq4_nl(raw: bytes, count: int) -> np.ndarray:
+    """IQ4_NL：每块 32 个 4 bit 码（f16 缩放 + 16 字节码表索引）。
+
+    码是 16 项非线性码本的索引（``kvalues_iq4nl``）。字节 ``j`` 的低半字节
+    对应元素 ``j``、高半字节对应元素 ``j + 16``（上游 CPU 与 OpenCL 两条路径
+    都是这个顺序）。
+    """
+    blocks = np.frombuffer(raw, dtype=_BLOCK_DTYPE["IQ4_NL"], count=count)
+    qs = blocks["qs"]
+    d = _f16(blocks, "d")[:, 0]
+    out = np.empty((count, 32), dtype=np.float32)
+    for byte in range(16):
+        out[:, byte] = _IQ4NL[qs[:, byte] & 0x0F] * d
+        out[:, byte + 16] = _IQ4NL[qs[:, byte] >> 4] * d
+    return out.reshape(-1)
+
+
 _DEQUANT = {
     "Q4_0": _dq_q4_0,
     "Q4_1": _dq_q4_1,
@@ -433,6 +460,7 @@ _DEQUANT = {
     "Q8_K": _dq_q8_k,
     "TQ1_0": _dq_tq1_0,
     "TQ2_0": _dq_tq2_0,
+    "IQ4_NL": _dq_iq4_nl,
 }
 
 

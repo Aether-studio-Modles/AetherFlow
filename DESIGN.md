@@ -239,7 +239,7 @@ GPU 作业仍未接上真实 runner。
 | 精度 | f32 / f16 全覆盖（65 个设备算子），bf16 32 个，f64 与复数部分承接 | 各家覆盖更宽，且已有 FP8 / FP4 等低精度格式 | 量化有 weight-only int8 与 W8A8（int8 输入、int32 累加的设备内核，5.309），对称与非对称零点两套主机侧语义（非对称见 5.315、量化 / 反量化内核见 5.322、融合线性层见 5.323；逐组的非对称 `dequantize_i8_group_zp` 见 5.321），逐组（per-group）weight-only 反量化（`dequantize_i8_group` / `_zp`，5.317 语义、5.321 设备内核），以及 QAT 的假量化算子（5.311，scale 不可学）与 LSQ 的可学步长版本（5.312），fp8 的 cast 已落到设备端（5.325，载体仍是 f32、不省带宽），但没有 fp8 GEMM |
 | 分布式 | DP（主机中转 / 设备侧 NCCL）、主机中转 P2P（send/recv）与 all_to_all、专家并行 dispatch/combine 参考实现（专家放置支持均分与显式 `placement` 的不均匀布局、容量因子 + 接收端丢弃 + 负载均衡辅助损失 + 交换 counts 的变长缓冲）、主机侧训练模块 `ParallelMoE`（解析反向，与 IR 自动微分逐参数对拍、支持多 rank 反向）与 `MoEParallelTrainer`（step/run，多 rank router 归约）、ZeRO-1/2/3、GPipe / 1F1B（含段级并发）、张量并行（前向 + 反向）、三维并行 rank 布局与通信组划分、多机 unique id 分发与进程拉起 | PyTorch 有 FSDP / DTensor / 专家并行；JAX 有 `pjit` / sharding | 缺 FSDP 等价物（ZeRO-3 已覆盖参数分片 / AllGather / ReduceScatter 的核心）；专家并行只到参考实现（放置已支持不均匀，但没有专家复制 / 动态迁移），也未接 `Trainer` 与 `models/moe.py` 的 devices>1 路径；all_to_all 仅支持等分，变长 dispatch 用"先换 counts、再按全局最大行数分配"绕过（仍按 seg 留统一余量，不是逐对精确长度）；`ParallelMoE` 已支持多 rank 反向，但 router 是每 rank 一份副本，多 rank 下它的梯度需调用方跨 rank 求和；段级并发仅在参考后端验证 |
 | 推理服务 | OpenAI 兼容 HTTP、连续批处理、设备态解码、分页 KV cache（`PagedGenerator` 的 token→token 闭环与自动前缀缓存，5.310 / 5.335；未接 `LMRunner`）、贪心投机解码 | PyTorch 生态靠 vLLM / TGI 等；ONNX Runtime 有 Serving | 自带服务面；权重能读 safetensors（5.313）与 GGUF（5.348，v2/v3 + 主流 ggml 量化块）、文本能过 ByteLevel BPE（5.314）、WordPiece（5.345）与 Unigram / SentencePiece（5.347，含 `Metaspace` 与 precompiled 字符映射），但没有内置 HF 权重转换表、不解 IQ / TQ 量化 |
-| 生态 | 能读 safetensors（5.313，按需读取 + 名字 / 布局显式映射）与 GGUF（5.348，mmap 按需解码，含 TQ1_0/TQ2_0 三值块）；`load_llama_weights` / `llama_hf_tensors` 覆盖 HF→IR 的名字、转置与 tied 映射，`expand_llama_fused` 把 `qkv_proj` / `gate_up_proj` 拆成标准命名；能读 HF `tokenizer.json` 的 ByteLevel BPE 谱系（5.314）；无预训练权重分发、无 Hub、无第三方算子库 | 各自有完整生态 | 权重与分词入口已通（含融合拆分），分发仍然缺位 |
+| 生态 | 能读 safetensors（5.313，按需读取 + 名字 / 布局显式映射）与 GGUF（5.348，mmap 按需解码，含 TQ1_0/TQ2_0 三值与 IQ4_NL）；`load_llama_weights` / `llama_hf_tensors` 覆盖 HF→IR 的名字、转置与 tied 映射，`expand_llama_fused` 把 `qkv_proj` / `gate_up_proj` 拆成标准命名；能读 HF `tokenizer.json` 的 ByteLevel BPE 谱系（5.314）；无预训练权重分发、无 Hub、无第三方算子库 | 各自有完整生态 | 权重与分词入口已通（含融合拆分），分发仍然缺位 |
 | 失败语义 | 能力未覆盖即显式报错（构图期拒绝或 `BackendCapabilityError`），捕获期登记、replay 后复查 | 常见做法是回落或静默降级 | 这是设计差异，不是能力差异 |
 
 **这张表怎么用**：定位是"可插拔后端 + 可验证跨厂商一致性的训练 / 推理基础设施"，
@@ -22304,8 +22304,12 @@ GGUF（llama.cpp 系），它与 safetensors 的差别不在"又一个容器"，
   qs 的 5 个 trit 用**定点** base-3 存（编码 `ceil(q*256/243)`，解码
   `((byte*3^n mod 256)*3)>>8 - 1`），qh 是同一编码整体左移一位。两者都是
   digit-major（同一字节的各位落在相隔 32 的位置），照抄上游循环而不是按直觉写。
-- 拒绝面：v1 头；IQ 系（16..23, 29）、分块向量布局（31-33, 36-38）等本实现
-  不解码的类型 id；元素数不是块大小整数倍；偏移未按 alignment
+- `IQ4_NL`：32 元素/块，f16 缩放 + 16 字节 4 bit 索引，码本是 16 项非线性
+  `{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}`；
+  字节 `j` 的低半字节 → 元素 `j`、高半字节 → `j+16`（CPU 与 OpenCL 两条路径
+  同序）。
+- 拒绝面：v1 头；IQ 系其余类型（16..19, 21..23, 29）、分块向量布局（31-33,
+  36-38）等本实现不解码的类型 id；元素数不是块大小整数倍；偏移未按 alignment
   对齐；维度为 0 或维数不在 1..4。**拒绝而不是猜**：不认识的码本"猜一个"比读不
   出来更糟。
 - 先校验后读：头长、字符串长度（上限 64 MiB）、数组元素数（上限 2^28）、
@@ -22315,15 +22319,15 @@ GGUF（llama.cpp 系），它与 safetensors 的差别不在"又一个容器"，
 - 解析期用"每类型块结构的 `itemsize` 必须等于类型表 `block_bytes`"的导入期断言
   防止布局漂移；解码后再核对元素数，对不上即报错。
 
-**验证。** `tests/test_gguf.py` 49 条，写入器在测试里独立实现（不复用被测代码），
+**验证。** `tests/test_gguf.py` 51 条，写入器在测试里独立实现（不复用被测代码），
 覆盖：头与各类元数据、dims 反转、alignment=64 与 v2、路径往返与 `close`、magic /
 版本 / 头截断 / 数据截断、计数说谎（tensor / kv）、不支持的值类型、嵌套数组、
 重复 key / 重复张量名、非法 UTF-8 key、不支持量化 id、元素数非块大小整数倍、
 偏移未对齐、alignment 非 2 的幂、维度含 0、缺张量名；F32 / F16 / BF16 / F64 /
 四种整数；以及 Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q8_1 / Q8_K / Q2_K（含最小值）/
 Q3_K（6 bit 缩放与 hmask 减 4）/ Q4_K（缩放与最小值）/ Q5_K / Q6_K / TQ1_0 /
-TQ2_0（全正、digit-major 混排、块元数据）/ 多块形状，每条都用逐元素手算的期望值
-对拍。
+TQ2_0（全正、digit-major 混排、块元数据）/ IQ4_NL（码本两端与 nibble 顺序）/
+多块形状，每条都用逐元素手算的期望值对拍。
 
 ruff 通过；全量 `3540 通过 / 464 跳过`（GGUF 之前是 3496）。
 
@@ -22331,8 +22335,8 @@ ruff 通过；全量 `3540 通过 / 464 跳过`（GGUF 之前是 3496）。
 
 - 没有拿 llama.cpp 产物或真实模型（如 Llama / Qwen 的 `.gguf`）做端到端对拍，
   只按块布局与手算期望逐元素验证；也没有解码吞吐数字。
-- IQ 系（格点码本）、分块向量布局、v1 头都不支持，遇到显式拒绝；TQ1_0 / TQ2_0
-  已按上游 digit-major 位序解码，但没有拿真实 BitNet 权重做端到端对拍。
+- IQ 系里只有 IQ4_NL 支持（16 项码本），其余大码本类型与分块向量布局、v1 头
+  都拒绝；TQ1_0 / TQ2_0 / IQ4_NL 已按上游位序解码，但没有拿真实权重做端到端对拍。
 - 只读，不写 GGUF；不做张量名到图输入名的映射，也不推断布局（与 5.313 的
   `load_into_store` 一样，名字与转置都要显式给）。
 - `Q8_K` 的 `bsums` 按规范跳过，不做反量化时的整块校核。
