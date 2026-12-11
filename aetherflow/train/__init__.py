@@ -53,6 +53,7 @@ from .loss import l2_penalty, mean, mse, softmax_cross_entropy
 from .lm import lm_batch
 from .loop import Trainer, TrainingState
 from .moe_parallel import ParallelMoE
+from .moe_trainer import MoEParallelTrainer, mse_loss_and_grad
 
 from .monitor import TrainingMonitor
 from .optim import Adagrad, Adam, AdamW, Optimizer, RMSprop, SGD
@@ -130,6 +131,8 @@ __all__ = [
     "load_balance_aux",
     "route",
     "ParallelMoE",
+    "MoEParallelTrainer",
+    "mse_loss_and_grad",
     "ZeroRank",
     "Zero2Rank",
     "Zero3Rank",

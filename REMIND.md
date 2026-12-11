@@ -5300,6 +5300,34 @@ IR，要么在训练层补一个主机侧模块；选后者，先把"前向 + �
 `test_moe_parallel + test_expert_parallel + test_moe + test_ddp + test_zero +
 test_zero2` 144 tests OK（1 skip），ruff 通过。
 
+## 专家并行的训练循环：`MoEParallelTrainer`（2026-12-11）
+
+**动机**：`ParallelMoE` 有了前向/反向，但训练还差"谁调优化器、谁管学习率、
+多 rank 的 router 副本怎么保持同步"。`Trainer` 只吃静态图，不能直接复用；
+与其改 `Trainer` 核心，不如把这几件编排写成一个小组件。
+
+**做法**（`train/moe_trainer.py`）：
+- `step(tokens, targets)`：`forward → loss_fn → backward → router 归约 →
+  schedule → optimizer.step`；`run(batches, epochs)` 遍历 `(tokens, targets)`
+  或 `{"x", "y"}`。
+- `loss_fn(y, target) -> (loss, dy)`，默认 MSE（`mse_loss_and_grad`）。
+- 多 rank：router 每 rank 一份副本，反向只给本 rank batch 的梯度，所以
+  `d_w_router` 用 `collective.all_reduce` 求和再除以 `world_size`（全局 batch
+  平均）；专家梯度按 rank 本地，不归约。collective 缺 `all_reduce` 时构造期拒绝。
+- `schedule` / `grad_hook` 与 `Trainer` 同语义（`grad_hook` 返回 `None` 跳过更新）。
+
+**边界**：
+- 只支持 `ParallelMoE`；容量/丢弃仍在 `dispatch_combine` 内部，不另开开关。
+- 不与 `Trainer` 的激活重算、设备态、ZeRO、AMP 组合（静态图路径的能力）。
+- 要求各 rank 的 batch 大小一致，否则 router 归约的 `world_size` 口径会偏。
+
+**验证**：`tests.test_moe_trainer` 8 tests OK：单 rank 固定 batch 40 步损失减半、
+`grad_hook` 返回 None 时参数与步数都不动、`schedule` 在更新前写 lr、两 rank
+训练后 router 副本逐位一致且两 rank loss 都下降，以及 optimizer 参数不匹配 /
+schedule 非法 / 多 rank 缺 all_reduce / 坏 batch 的拒绝面。回归
+`test_moe_trainer + test_moe_parallel + test_expert_parallel + test_moe +
+test_ddp + test_zero + test_zero2` 152 tests OK（1 skip），ruff 通过。
+
 
 
 
