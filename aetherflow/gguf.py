@@ -808,9 +808,9 @@ _METADATA_BOOL = 7
 _METADATA_STRING = 8
 _METADATA_ARRAY = 9
 
-#: 能写出来的类型。K-quant 做 Q6_K 与 Q4_K；Q5_K 的编码器（多一位 qh）与
-#: TQ / IQ 的编码器（码本、定点编码）没有可靠实现，不写。
-_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0", "Q6_K", "Q4_K")
+#: 能写出来的类型。K-quant 做 Q4_K / Q5_K / Q6_K；TQ / IQ 的编码器（码本、
+#: 定点编码）没有可靠实现，不写。
+_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0", "Q6_K", "Q4_K", "Q5_K")
 
 
 def _encode_string(text: str) -> bytes:
@@ -1003,6 +1003,75 @@ def _quantize_q4_k(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _quantize_q5_k(value: np.ndarray) -> bytes:
+    """Q5_K 编码：Q4_K 的块结构 + 一位 ``qh``，码点范围 0..31。
+
+    ``d = max(span)/(31·63)``（5 bit 码点），``qh`` 的第 ``j`` 字节按
+    ``bit 2g / 2g+1`` 存组 ``g`` 低/高半字节元素的第 5 位——与
+    :func:`_dq_q5_k` 的逐字节对应。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"Q5_K 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    n_blocks = blocks.shape[0]
+    sub = blocks.reshape(n_blocks, 8, 32)
+    amax = np.max(sub, axis=2)
+    amin = np.min(sub, axis=2)
+    neg = np.maximum(-amin, 0.0)
+    dmin = np.max(neg, axis=1) / 63.0
+    span = amax + neg
+    d = np.max(span / (31.0 * 63.0), axis=1)
+    d16 = d.astype(np.float16)
+    dmin16 = dmin.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    dmin32 = dmin16.astype(np.float32)
+    safe_d = np.where(d32 > 0.0, d32, 1.0)
+    safe_dmin = np.where(dmin32 > 0.0, dmin32, 1.0)
+    sc = np.clip(
+        np.round(span / (safe_d[:, None] * 31.0)), 1, 63
+    ).astype(np.int32)
+    mn = np.clip(np.round(neg / safe_dmin[:, None]), 0, 63).astype(np.int32)
+    codes = np.clip(
+        np.round(
+            (sub + mn[:, :, None] * dmin32[:, None, None])
+            / (safe_d[:, None, None] * sc[:, :, None])
+        ),
+        0,
+        31,
+    ).astype(np.uint8)
+    q = codes.reshape(n_blocks, 256)
+
+    qs = np.zeros((n_blocks, 128), dtype=np.uint8)
+    qh = np.zeros((n_blocks, 32), dtype=np.uint8)
+    for group in range(4):
+        # Q5_K 的 low/high 在 64 元素组内是**交错**的（解码侧 stack 后 reshape），
+        # 与 Q4_K 的"前 32 / 后 32"分段不同。
+        piece = q[:, group * 64 : (group + 1) * 64]
+        low = piece[:, 0::2]
+        high = piece[:, 1::2]
+        qs[:, group * 32 : (group + 1) * 32] = (low & 0xF) | ((high & 0xF) << 4)
+        qh |= (((low >> 4) & 1) << (2 * group)).astype(np.uint8)
+        qh |= (((high >> 4) & 1) << (2 * group + 1)).astype(np.uint8)
+
+    scales = np.zeros((n_blocks, 12), dtype=np.uint8)
+    scales[:, 0:4] = (sc[:, 0:4] & 63).astype(np.uint8)
+    scales[:, 4:8] = (mn[:, 0:4] & 63).astype(np.uint8)
+    scales[:, 8:12] = ((sc[:, 4:8] & 0xF) | ((mn[:, 4:8] & 0xF) << 4)).astype(
+        np.uint8
+    )
+    scales[:, 0:4] |= (((sc[:, 4:8] >> 4) & 3) << 6).astype(np.uint8)
+    scales[:, 4:8] |= (((mn[:, 4:8] >> 4) & 3) << 6).astype(np.uint8)
+
+    out = np.zeros(n_blocks, dtype=_BLOCK_DTYPE["Q5_K"])
+    out["d"] = d16
+    out["dmin"] = dmin16
+    out["scales"] = scales
+    out["qh"] = qh
+    out["qs"] = qs
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1080,6 +1149,8 @@ class GGUFWriter:
             return _quantize_q6_k(value)
         if type_name == "Q4_K":
             return _quantize_q4_k(value)
+        if type_name == "Q5_K":
+            return _quantize_q5_k(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:
