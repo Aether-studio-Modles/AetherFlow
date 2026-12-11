@@ -5494,6 +5494,10 @@ ruff 通过。
 - `_init_host` 只接必要字段（store / optimizer / grad_hook / schedule / 累积），
   图相关字段置空；`step` 走 `_host_step`，复用 `_update`（累积 → 钩子 → 调度 →
   优化器），`step_async` / `run` 自动沿用。
+- `MoEHostModule(moe)`：把 `ParallelMoE` 适配成同一协议（`{"x","y"}` / 元组
+  batch、默认 MSE），单 rank 或调用方自己同步时可直接
+  `Trainer(None, store, opt, host_module=MoEHostModule(moe))`；多 rank 的 router /
+  副本同步仍用 `MoEParallelTrainer`。
 - 图相关能力（后端、设备态、AMP、ZeRO、分段、BN、分桶反向、`snapshot`）在 host
   模式不可用，显式拒绝；`sync_to_host` 是空操作。
 
@@ -5504,11 +5508,13 @@ ruff 通过。
 - host 模式不支持 `snapshot`：参数本来就在主机侧，直接存档 `store` 与
   `optimizer.state_dict()`。
 
-**验证**：`tests.test_host_module` 9 tests OK：单步与手算 SGD 逐参数一致、固定
+**验证**：`tests.test_host_module` 12 tests OK：单步与手算 SGD 逐参数一致、固定
 batch 40 步损失减半、累积窗口未满不更新、`grad_hook` 返回 None 跳过、`schedule`
-在更新前写 lr、`graph` 与 `host_module` 互斥、参数表不一致 / 缺方法 / `snapshot`
-拒绝。图模式回归 `test_host_module + test_train + test_train_loop +
-test_train_combinations + test_zero3_train` 159 tests OK，ruff 通过。
+在更新前写 lr、`graph`/`host_module` 互斥、参数表不一致 / 缺方法 / `snapshot`
+拒绝；`MoEHostModule` 另 3 条：与 `MoEParallelTrainer` 单步逐参数一致、
+`Trainer(host_module=...)` 40 步损失减半、非 `ParallelMoE` 拒绝。图模式回归
+`test_host_module + test_train + test_train_loop + test_train_combinations +
+test_zero3_train` 159 tests OK，ruff 通过。
 
 **环境备注**：远端 numpy 1.26.4 上 `test_amp.test_unscale_promotes_to_f32_before_dividing`
 失败——0 维 `float32 / float` 在 1.26 里返回 float64（1 维返回 float32），是

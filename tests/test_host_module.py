@@ -16,7 +16,11 @@ import unittest
 import numpy as np
 
 from aetherflow.train import (
+    ExpertParallelSpec,
+    MoEHostModule,
+    MoEParallelTrainer,
     ParameterStore,
+    ParallelMoE,
     SGD,
     Trainer,
 )
@@ -166,6 +170,73 @@ class TestRejects(unittest.TestCase):
             trainer.snapshot()
         # sync_to_host 是空操作
         trainer.sync_to_host()
+
+
+class TestMoEHostModule(unittest.TestCase):
+    def _setup(self, seed=0):
+        spec = ExpertParallelSpec(
+            d_model=3, d_ff=4, experts=3, top_k=2, activation="gelu"
+        )
+        rng = np.random.default_rng(seed)
+        arrays = {
+            "w_router": (rng.standard_normal((3, 3)) * 0.5).astype(np.float32)
+        }
+        for expert in range(3):
+            arrays[f"w1_{expert}"] = (
+                rng.standard_normal((3, 4)) * 0.2
+            ).astype(np.float32)
+            arrays[f"b1_{expert}"] = (
+                rng.standard_normal((4,)) * 0.1
+            ).astype(np.float32)
+            arrays[f"w2_{expert}"] = (
+                rng.standard_normal((4, 3)) * 0.2
+            ).astype(np.float32)
+            arrays[f"b2_{expert}"] = (
+                rng.standard_normal((3,)) * 0.1
+            ).astype(np.float32)
+        store = ParameterStore(arrays)
+        return store, ParallelMoE(store, spec)
+
+    def test_matches_moe_trainer_step(self):
+        store_a, moe_a = self._setup(seed=10)
+        store_b, moe_b = self._setup(seed=10)
+        rng = np.random.default_rng(10)
+        x = rng.standard_normal((4, 3)).astype(np.float32)
+        y = np.zeros((4, 3), dtype=np.float32)
+        trainer_a = MoEParallelTrainer(moe_a, SGD(store_a.arrays(), lr=0.1))
+        trainer_b = Trainer(
+            None,
+            store_b,
+            SGD(store_b.arrays(), lr=0.1),
+            host_module=MoEHostModule(moe_b),
+        )
+        loss_a = trainer_a.step(x, y)
+        loss_b = trainer_b.step({"x": x, "y": y})
+        self.assertAlmostEqual(loss_a, loss_b, places=6)
+        for name in store_a.names:
+            np.testing.assert_allclose(
+                store_a[name], store_b[name], rtol=1e-6, atol=1e-7, err_msg=name
+            )
+
+    def test_training_decreases_loss(self):
+        store, moe = self._setup(seed=11)
+        trainer = Trainer(
+            None,
+            store,
+            SGD(store.arrays(), lr=0.1),
+            host_module=MoEHostModule(moe),
+        )
+        rng = np.random.default_rng(11)
+        batch = {
+            "x": rng.standard_normal((4, 3)).astype(np.float32),
+            "y": np.zeros((4, 3), dtype=np.float32),
+        }
+        losses = [trainer.step(batch) for _ in range(40)]
+        self.assertLess(losses[-1], losses[0] * 0.5)
+
+    def test_rejects_non_moe(self):
+        with self.assertRaises(TypeError):
+            MoEHostModule(object())
 
 
 if __name__ == "__main__":

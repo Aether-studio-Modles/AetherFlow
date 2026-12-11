@@ -190,3 +190,34 @@ class MoEParallelTrainer:
             "batch 必须是 (tokens, targets) 或含 'x' / 'y' 的字典，"
             f"得到 {type(batch).__name__}"
         )
+
+
+class MoEHostModule:
+    """把 ``ParallelMoE`` 适配成 ``Trainer(host_module=...)`` 的协议。
+
+    单 rank（或调用方自己完成 router / 副本同步）时，用它把专家并行接进统一
+    ``Trainer``，共享累积 / ``grad_hook`` / 调度 / 优化器语义；多 rank 需要
+    router 或副本同步时用 :class:`MoEParallelTrainer`（它额外管这些）。
+
+    ``batch`` 接受 ``{"x": tokens, "y": targets}`` 或 ``(tokens, targets)``，
+    损失默认 MSE。
+    """
+
+    def __init__(self, moe: ParallelMoE, *, loss_fn: Optional[LossFn] = None) -> None:
+        if not isinstance(moe, ParallelMoE):
+            raise TypeError(f"moe 必须是 ParallelMoE，得到 {type(moe).__name__}")
+        self.moe = moe
+        self.loss_fn: LossFn = loss_fn or mse_loss_and_grad
+
+    def parameters(self) -> Mapping[str, np.ndarray]:
+        return self.moe.parameters()
+
+    def train_step(self, batch: Any) -> Tuple[float, Dict[str, np.ndarray]]:
+        tokens, targets = MoEParallelTrainer._unpack(batch)
+        y = self.moe.forward(tokens)
+        loss, dy = self.loss_fn(y, np.asarray(targets))
+        return loss, self.moe.backward(dy)
+
+    def __repr__(self) -> str:
+        return f"MoEHostModule(spec={self.moe.spec!r})"
+
