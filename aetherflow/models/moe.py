@@ -13,8 +13,9 @@
 - **负载均衡**：``aux = E * Σ_e f_e * P_e``，其中 ``f_e`` 是被分到专家 e 的
   token 比例（top-k 时按 k 折算）、``P_e`` 是路由概率的批均值。它只依赖
   概率与掩码，可微且与专家输出无关；
-- **专家并行**：显式拒绝。跨设备 all-to-all 的 dispatch/combine 需要设备
-  集合通信，本机不具备，见 ``require_expert_parallel``。
+- **专家并行**：图内显式拒绝（IR 没有表达跨 rank 变长打包的节点），但 train
+  层有真入口——单 rank 用 ``Trainer(host_module=MoEHostModule(moe))``、多 rank
+  用 ``MoEParallelTrainer``（见 ``require_expert_parallel`` 的错误消息）。
 
 参数命名与其它构件一致：权重布局是 ``(in, out)``，输入表同时含数据输入
 ``x`` 与全部参数，训练时把 ``x`` 传给 ``ParameterStore.from_graph(exclude=...)``。
@@ -54,9 +55,11 @@ def require_expert_parallel(devices: int = 1) -> None:
         raise ValueError(f"专家并行的设备数必须为正，得到 {devices}")
     if devices > 1:
         raise NotImplementedError(
-            f"专家并行需要 {devices} 张设备与跨设备 all-to-all 的 token "
-            "dispatch/combine，当前实现只有单设备稠密参考语义；"
-            "请使用 devices=1，或改用 DataParallelTrainer 的设备数据并行"
+            f"图内的专家并行需要 {devices} 张设备与跨设备 all-to-all 的 token "
+            "dispatch/combine；IR 层目前没有表达「跨 rank 变长打包」的节点，"
+            "所以 models/moe.py 只给稠密参考语义。真正的专家并行在 train 层："
+            "单 rank 用 Trainer(None, store, opt, host_module=MoEHostModule(moe))，"
+            "多 rank 用 MoEParallelTrainer(moe, opt)（router / 副本同步由它负责）。"
         )
 
 

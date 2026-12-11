@@ -254,7 +254,10 @@ class TestMoE(unittest.TestCase):
         self.assertFalse(EXPERT_PARALLEL_SUPPORTED)
         with self.assertRaises(NotImplementedError) as ctx:
             MoESpec(expert_parallel=2)
-        self.assertIn("专家并行", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("专家并行", message)
+        # 拒绝面要把调用方导向 train 层的真入口
+        self.assertIn("MoEParallelTrainer", message)
         require_expert_parallel(1)  # 单设备显式允许
         with self.assertRaises(NotImplementedError):
             require_expert_parallel(8)

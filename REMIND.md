@@ -5497,7 +5497,8 @@ ruff 通过。
 - `MoEHostModule(moe)`：把 `ParallelMoE` 适配成同一协议（`{"x","y"}` / 元组
   batch、默认 MSE），单 rank 或调用方自己同步时可直接
   `Trainer(None, store, opt, host_module=MoEHostModule(moe))`；多 rank 的 router /
-  副本同步仍用 `MoEParallelTrainer`。
+  副本同步仍用 `MoEParallelTrainer`。`models/moe.py` 的 devices>1 拒绝消息也改成
+  指向这两个入口（图内仍拒绝，因为 IR 没有跨 rank 变长打包的节点）。
 - 图相关能力（后端、设备态、AMP、ZeRO、分段、BN、分桶反向、`snapshot`）在 host
   模式不可用，显式拒绝；`sync_to_host` 是空操作。
 
