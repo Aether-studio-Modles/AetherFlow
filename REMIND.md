@@ -5284,15 +5284,19 @@ IR，要么在训练层补一个主机侧模块；选后者，先把"前向 + �
 - `parameters()` 返回 store 内部字典，直接交给 `train.optim.SGD/Adam` 的 `step`。
 
 **边界**：
-- 多 rank 反向显式拒绝（`NotImplementedError`）：`dgate` 需要 `out_e`，而它只
-  存在于持有该专家的 rank 上，得再设计一趟"反向 dispatch"。
+- 多 rank 反向：再跑一趟 dispatch（`[x | dy | gate | expert | token]`），接收侧
+  算本地专家参数梯度与 `dgate = <dy, out_e>`；`dgate` 走第二趟 `all_to_all` 按
+  原行号送回，源侧累加成 `dgate_full[token, expert]` 后走与单 rank 相同的门控 /
+  router 反向。返回的梯度只覆盖本 rank 的专家（每 rank 只更新自己那段）；router
+  是每 rank 一份副本，多 rank 下它的梯度需要调用方求和。
 - 不含负载均衡损失的反向；IR 里的 `aux` 已可微，需要时在调用方另加。
 - 只有参考后端 / 主机侧验证，未接 `Trainer`（Trainer 的图入口需要先有 IR 层的
   dispatch 表达，或给 Trainer 加主机模块钩子，属于设计决策）。
 
 **验证**：`tests.test_moe_parallel` 9 tests OK：前向与 `build_moe` 图对拍、反向
 与 IR 自动微分的**每个参数**梯度对拍（容差 1e-5）、SGD 30 步损失减半且参数有限、
-坏 tokens / 缺参数 / 形状错 / 多 rank 无 collective / 多 rank 反向拒绝。回归
+两 rank 反向与单进程全批量模型逐参数对拍（专家梯度直接比，router 梯度按两 rank
+求和后比）、坏 tokens / 缺参数 / 形状错 / 多 rank 无 collective 的拒绝面。回归
 `test_moe_parallel + test_expert_parallel + test_moe + test_ddp + test_zero +
 test_zero2` 144 tests OK（1 skip），ruff 通过。
 

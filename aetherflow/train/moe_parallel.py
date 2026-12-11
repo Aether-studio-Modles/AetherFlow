@@ -16,13 +16,15 @@
 可以逐项写出来；测试拿 ``build_moe`` 的 IR 反向当判据，逐参数对拍。
 
 **边界。**
-- 反向只支持单 rank（``world_size == 1``）。多 rank 的 ``dgate`` 需要把
-  ``<dy, out_e>`` 跨 rank 归约，而 ``out_e`` 只存在于持有该专家的 rank 上，
-  得再设计一趟"反向 dispatch"；当前多 rank 只做前向（推理 / 对拍用）。
-- 参数布局与 ``MoESpec.param_shapes`` 一致，所以可以与 IR 的 ``ParameterStore``
-  共用同一份权重。
+- 多 rank 反向只返回**本 rank 持有的专家**与 router 的梯度：训练时每个 rank
+  只更新自己那段权重，专家梯度不需要跨 rank 归约；router 是每 rank 一份副本，
+  多 rank 下它的梯度需要调用方自己求和（测试里对拍的就是这个和）。
+- 反向的 dgate 归约靠第二趟 ``all_to_all``（每个 ``(token, choice)`` 一行标量），
+  不是 all_reduce，因为归约的目标是"每个 token 的每个专家"，不是全局标量。
 - 不含负载均衡损失的反向：``load_balance_aux`` 只依赖概率与分配比例，若要参与
   训练，可以在调用方按 ``aux`` 的解析式另加一项（IR 里的 aux 也已可微）。
+- 只有参考后端 / 主机侧验证，未接 `Trainer`（Trainer 的图入口需要先有一个 IR 层
+  的 dispatch 表达，或给 Trainer 加主机模块钩子，属于设计决策）。
 """
 
 from __future__ import annotations
@@ -32,7 +34,12 @@ from typing import Any, Dict, Mapping, Tuple
 
 import numpy as np
 
-from .expert_parallel import ExpertParallelSpec, dispatch_combine, route
+from .expert_parallel import (
+    ExpertParallelSpec,
+    _exchange_send_counts,
+    dispatch_combine,
+    route,
+)
 from .params import ParameterStore
 
 __all__ = ["ParallelMoE"]
@@ -79,41 +86,51 @@ def _activation_grad(value: np.ndarray, name: str) -> np.ndarray:
     raise ValueError(f"未知专家激活 {name!r}")
 
 
-def _check_store(store: ParameterStore, spec: ExpertParallelSpec) -> None:
+def _check_store(
+    store: ParameterStore,
+    spec: ExpertParallelSpec,
+    world_size: int = 1,
+    rank: int = 0,
+) -> None:
+    """校验参数齐全与形状。
+
+    单 rank 要求全部专家都在；多 rank 只要求**本 rank 持有的专家**存在，
+    因为训练时每个 rank 只放自己那一段权重（router 仍然每 rank 一份）。
+    """
     expected = {
-        "w_router": (spec.d_model, spec.experts),
         "w1": (spec.d_model, spec.d_ff),
         "b1": (spec.d_ff,),
         "w2": (spec.d_ff, spec.d_model),
         "b2": (spec.d_model,),
     }
     names = set(store.names)
-    for suffix in ("w_router",):
-        if suffix not in names:
-            raise KeyError(f"参数 {suffix!r} 缺失")
-    for expert in range(spec.experts):
+    if "w_router" not in names:
+        raise KeyError("参数 'w_router' 缺失")
+    if tuple(store["w_router"].shape) != (spec.d_model, spec.experts):
+        raise ValueError(
+            f"参数 w_router 的形状应为 {(spec.d_model, spec.experts)}，"
+            f"收到 {tuple(store['w_router'].shape)}"
+        )
+    per_rank = spec.experts // world_size
+    low, high = rank * per_rank, (rank + 1) * per_rank
+    for expert in range(low, high):
         for stem in ("w1", "b1", "w2", "b2"):
             name = f"{stem}_{expert}"
             if name not in names:
-                raise KeyError(f"参数 {name!r} 缺失")
+                raise KeyError(f"参数 {name!r} 缺失；本 rank 应持有 [{low}, {high})")
             got = tuple(store[name].shape)
             if got != expected[stem]:
                 raise ValueError(
                     f"参数 {name} 的形状应为 {expected[stem]}，收到 {got}"
                 )
-    if tuple(store["w_router"].shape) != expected["w_router"]:
-        raise ValueError(
-            f"参数 w_router 的形状应为 {expected['w_router']}，"
-            f"收到 {tuple(store['w_router'].shape)}"
-        )
 
 
 class ParallelMoE:
     """专家并行的主机侧训练模块。
 
     ``store`` 里的参数名与 :meth:`MoESpec.param_shapes` 一致；``spec`` 决定
-    形状与激活。``world_size > 1`` 时 ``forward`` 走 :func:`dispatch_combine`
-    做真正的跨 rank 前向，但 ``backward`` 会显式拒绝——见模块文档的边界。
+    形状与激活。``world_size > 1`` 时前向走 :func:`dispatch_combine`、反向走
+    一趟"反向 dispatch"，但 ``store`` 只需（且应当只）放本 rank 的专家权重。
     """
 
     def __init__(
@@ -131,7 +148,6 @@ class ParallelMoE:
             raise TypeError(
                 f"spec 必须是 ExpertParallelSpec，得到 {type(spec).__name__}"
             )
-        _check_store(store, spec)
         if isinstance(world_size, bool) or not isinstance(world_size, int):
             raise TypeError(f"world_size 必须是 int，收到 {world_size!r}")
         if world_size < 1:
@@ -142,6 +158,12 @@ class ParallelMoE:
             raise ValueError(f"rank={rank} 越界：world_size={world_size}")
         if world_size > 1 and collective is None:
             raise ValueError("world_size > 1 时必须提供 collective（all_to_all）")
+        if world_size > 1 and spec.experts % world_size != 0:
+            raise ValueError(
+                f"专家数 {spec.experts} 不能被 world_size={world_size} 整除；"
+                "专家并行只支持等分布局"
+            )
+        _check_store(store, spec, world_size, rank)
         self.store = store
         self.spec = spec
         self.world_size = world_size
@@ -181,20 +203,19 @@ class ParallelMoE:
                 rank=self.rank,
                 collective=self.collective,
             )
-            self._cache = {"x": value, "parallel": True}
+            probs, ids, gates, mask, total = self._route_stats(value)
+            self._cache = {
+                "x": value,
+                "probs": probs,
+                "ids": ids,
+                "gates": gates,
+                "mask": mask,
+                "total": total,
+                "parallel": True,
+            }
             return y.astype(np.float32, copy=False)
 
-        w_router = self.store["w_router"]
-        probs = _softmax(value @ w_router)
-        ids, picked = route(value, w_router, top_k=self.spec.top_k)
-        # route 返回的是 top-k 的条件概率；展开成全专家向量（未选中为 0），
-        # 与 IR 图里 gates = selected / sum(selected) 的形状一致。
-        gates = np.zeros_like(probs)
-        np.put_along_axis(gates, ids, picked, axis=1)
-        mask = np.zeros_like(probs)
-        np.put_along_axis(mask, ids, 1.0, axis=1)
-        selected = probs * mask
-        total = selected.sum(axis=1, keepdims=True)
+        probs, ids, gates, mask, total = self._route_stats(value)
 
         outputs = []
         hidden = []
@@ -215,7 +236,6 @@ class ParallelMoE:
             "ids": ids,
             "gates": gates,
             "mask": mask,
-            "selected": selected,
             "total": total,
             "stacked": stacked,
             "hidden": hidden,
@@ -227,14 +247,14 @@ class ParallelMoE:
     # -- 反向 ---------------------------------------------------------
 
     def backward(self, dy: Any) -> Dict[str, np.ndarray]:
-        """返回与 ``store`` 同名参数的梯度字典。"""
+        """返回与 ``store`` 同名参数的梯度字典。
+
+        单 rank 走本地解析反向；多 rank 走一趟"反向 dispatch"（把 ``x`` 与
+        ``dy`` 一起发到专家所在 rank，算完把 ``dgate`` 送回来），只返回**本
+        rank 持有的专家**与 router 的梯度。
+        """
         if not self._cache:
             raise RuntimeError("backward 之前必须先 forward")
-        if self._cache.get("parallel"):
-            raise NotImplementedError(
-                "多 rank 反向需要把 <dy, out_e> 再加一趟 dispatch 归约；"
-                "当前只支持 world_size=1 的解析反向"
-            )
         grad = np.asarray(dy)
         if grad.ndim != 2:
             raise ValueError(f"dy 必须是二维，收到形状 {grad.shape}")
@@ -242,6 +262,8 @@ class ParallelMoE:
         if grad.shape != x.shape:
             raise ValueError(f"dy 的形状应为 {x.shape}，收到 {grad.shape}")
         grad = grad.astype(np.float32, copy=False)
+        if self._cache.get("parallel"):
+            return self._backward_parallel(grad)
 
         probs = self._cache["probs"]
         gates = self._cache["gates"]
@@ -280,6 +302,137 @@ class ParallelMoE:
         return grads
 
     # -- 内部 ---------------------------------------------------------
+
+    def _route_stats(
+        self, value: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """与 IR 图同一套路由：softmax → top-k → 条件概率展开成全专家门控。"""
+        w_router = self.store["w_router"]
+        probs = _softmax(value @ w_router)
+        ids, picked = route(value, w_router, top_k=self.spec.top_k)
+        gates = np.zeros_like(probs)
+        np.put_along_axis(gates, ids, picked, axis=1)
+        mask = np.zeros_like(probs)
+        np.put_along_axis(mask, ids, 1.0, axis=1)
+        total = (probs * mask).sum(axis=1, keepdims=True)
+        return probs, ids, gates, mask, total
+
+    def _backward_parallel(self, grad: np.ndarray) -> Dict[str, np.ndarray]:
+        """多 rank 反向：一趟 dispatch（x + dy） + 一趟 dgate 回传。
+
+        接收侧算本地专家的参数梯度与 ``dgate = <dy, out_e>``，源侧把 dgate
+        按 ``(token, expert)`` 累加后，再走与单 rank 相同的门控 / router 反向。
+        """
+        x = self._cache["x"]
+        probs = self._cache["probs"]
+        gates = self._cache["gates"]
+        mask = self._cache["mask"]
+        total = self._cache["total"]
+        ids = self._cache["ids"]
+        world = self.world_size
+        per_rank = self.spec.experts // world
+        batch, width = x.shape
+        cols = 2 * width + 3  # [x | dy | gate | expert | token]
+
+        sends = np.zeros(world, dtype=np.int64)
+        for token in range(batch):
+            for choice in range(self.spec.top_k):
+                sends[int(ids[token, choice]) // per_rank] += 1
+        seg = int(_exchange_send_counts(self.collective, sends, world).max())
+
+        payload = np.zeros((world * seg, cols), dtype=np.float32)
+        payload[:, cols - 1] = -1.0
+        counters = np.zeros(world, dtype=np.int64)
+        for token in range(batch):
+            for choice in range(self.spec.top_k):
+                expert = int(ids[token, choice])
+                target = expert // per_rank
+                slot = int(counters[target])
+                counters[target] += 1
+                row = target * seg + slot
+                payload[row, :width] = x[token]
+                payload[row, width : 2 * width] = grad[token]
+                payload[row, 2 * width] = gates[token, expert]
+                payload[row, 2 * width + 1] = expert
+                payload[row, 2 * width + 2] = token
+
+        received = np.asarray(
+            self.collective.all_to_all(payload), dtype=np.float32
+        )
+        if received.shape != payload.shape:
+            raise RuntimeError(
+                f"反向 dispatch 的回包形状 {received.shape} 与发送的 "
+                f"{payload.shape} 不一致"
+            )
+
+        low, high = self.rank * per_rank, (self.rank + 1) * per_rank
+        grads: Dict[str, np.ndarray] = {}
+        for expert in range(low, high):
+            grads[f"w1_{expert}"] = np.zeros(
+                (self.spec.d_model, self.spec.d_ff), dtype=np.float32
+            )
+            grads[f"b1_{expert}"] = np.zeros((self.spec.d_ff,), dtype=np.float32)
+            grads[f"w2_{expert}"] = np.zeros(
+                (self.spec.d_ff, self.spec.d_model), dtype=np.float32
+            )
+            grads[f"b2_{expert}"] = np.zeros((self.spec.d_model,), dtype=np.float32)
+
+        back = np.zeros((world * seg, 1), dtype=np.float32)
+        for row in range(received.shape[0]):
+            token = int(received[row, cols - 1])
+            if token < 0:
+                continue
+            expert = int(received[row, 2 * width + 1])
+            if not low <= expert < high:
+                raise RuntimeError(
+                    f"rank {self.rank} 收到专家 {expert} 的反向行，"
+                    f"但它不属于本 rank 的 [{low}, {high})"
+                )
+            x_row = received[row, :width]
+            dy_row = received[row, width : 2 * width]
+            gate = float(received[row, 2 * width])
+            w1 = self.store[f"w1_{expert}"]
+            b1 = self.store[f"b1_{expert}"]
+            w2 = self.store[f"w2_{expert}"]
+            b2 = self.store[f"b2_{expert}"]
+            z = x_row @ w1 + b1
+            h = _activate(z, self.spec.activation)
+            out = h @ w2 + b2
+            dout = dy_row * gate
+            back[row, 0] = float(np.dot(dy_row, out))
+            grads[f"w2_{expert}"] += np.outer(h, dout)
+            grads[f"b2_{expert}"] += dout
+            dz = (dout @ w2.T) * _activation_grad(z, self.spec.activation)
+            grads[f"w1_{expert}"] += np.outer(x_row, dz)
+            grads[f"b1_{expert}"] += dz
+
+        combined = np.asarray(self.collective.all_to_all(back), dtype=np.float32)
+        if combined.shape != back.shape:
+            raise RuntimeError(
+                f"dgate 回传的形状 {combined.shape} 与发送的 {back.shape} 不一致"
+            )
+
+        dgate_full = np.zeros(
+            (batch, self.spec.experts), dtype=np.float32
+        )
+        for target in range(world):
+            for slot in range(seg):
+                row = target * seg + slot
+                token = int(payload[row, cols - 1])
+                if token < 0:
+                    continue
+                expert = int(payload[row, 2 * width + 1])
+                dgate_full[token, expert] += float(combined[row, 0])
+
+        dselected = (
+            dgate_full - np.sum(dgate_full * gates, axis=1, keepdims=True)
+        ) / total
+        dprobs = dselected * mask
+        dlogits = probs * (
+            dprobs - np.sum(dprobs * probs, axis=1, keepdims=True)
+        )
+        grads["w_router"] = (x.T @ dlogits).astype(np.float32)
+        return grads
 
     def _local_experts(self) -> Dict[int, Tuple[np.ndarray, ...]]:
         per_rank = self.spec.experts // self.world_size

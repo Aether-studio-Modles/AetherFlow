@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 
 import numpy as np
@@ -15,10 +16,55 @@ from aetherflow import Graph, ReferenceBackend, backward
 from aetherflow.models import MoESpec, build_moe
 from aetherflow.train import (
     ExpertParallelSpec,
+    HostCollective,
+    HostRelay,
     ParallelMoE,
     ParameterStore,
     SGD,
 )
+
+
+def _parallel(funcs):
+    errors = []
+
+    def target(index):
+        try:
+            funcs[index]()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append((index, exc))
+
+    threads = [threading.Thread(target=target, args=(i,)) for i in range(len(funcs))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0][1]
+
+
+def _params_full(spec, seed):
+    rng = np.random.default_rng(seed)
+    router = rng.standard_normal((spec.d_model, spec.experts)).astype(np.float32)
+    experts = {}
+    for expert in range(spec.experts):
+        experts[expert] = (
+            rng.standard_normal((spec.d_model, spec.d_ff)).astype(np.float32),
+            rng.standard_normal((spec.d_ff,)).astype(np.float32),
+            rng.standard_normal((spec.d_ff, spec.d_model)).astype(np.float32),
+            rng.standard_normal((spec.d_model,)).astype(np.float32),
+        )
+    return router, experts
+
+
+def _store(router, experts, which):
+    arrays = {"w_router": router}
+    for expert in which:
+        w1, b1, w2, b2 = experts[expert]
+        arrays[f"w1_{expert}"] = w1
+        arrays[f"b1_{expert}"] = b1
+        arrays[f"w2_{expert}"] = w2
+        arrays[f"b2_{expert}"] = b2
+    return ParameterStore(arrays)
 
 
 def _ep_spec() -> ExpertParallelSpec:
@@ -125,6 +171,69 @@ class TestTraining(unittest.TestCase):
         )
 
 
+class TestMultiRankBackward(unittest.TestCase):
+    def test_two_rank_backward_matches_full_model(self):
+        spec = ExpertParallelSpec(
+            d_model=3, d_ff=4, experts=4, top_k=2, activation="gelu"
+        )
+        router, experts = _params_full(spec, seed=20)
+        rng = np.random.default_rng(20)
+        tokens = [rng.standard_normal((3, 3)).astype(np.float32) for _ in range(2)]
+        dy = [rng.standard_normal((3, 3)).astype(np.float32) for _ in range(2)]
+
+        # 单进程全模型、全批量：作为判据
+        full = ParallelMoE(_store(router, experts, range(4)), spec)
+        full.forward(np.concatenate(tokens, axis=0))
+        grads_full = full.backward(np.concatenate(dy, axis=0))
+
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        moes = []
+        grads = [None, None]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+            moes = [
+                ParallelMoE(
+                    _store(router, experts, range(rank * 2, rank * 2 + 2)),
+                    spec,
+                    world_size=2,
+                    rank=rank,
+                    collective=clients[rank],
+                )
+                for rank in range(2)
+            ]
+
+            def run(rank):
+                moes[rank].forward(tokens[rank])
+                grads[rank] = moes[rank].backward(dy[rank])
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+        for expert in range(4):
+            rank = expert // 2
+            for stem in ("w1", "b1", "w2", "b2"):
+                name = f"{stem}_{expert}"
+                np.testing.assert_allclose(
+                    grads[rank][name], grads_full[name], rtol=1e-5, atol=1e-6,
+                    err_msg=name,
+                )
+        # router 每 rank 一份，全批量梯度等于两 rank 之和
+        np.testing.assert_allclose(
+            grads[0]["w_router"] + grads[1]["w_router"],
+            grads_full["w_router"],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+
 class TestRejects(unittest.TestCase):
     def _valid_store(self) -> ParameterStore:
         graph, inputs = _ir_graph(_moe_spec())
@@ -147,18 +256,9 @@ class TestRejects(unittest.TestCase):
 
     def test_multi_rank_needs_collective(self):
         store = self._valid_store()
-        spec = ExpertParallelSpec(d_model=3, d_ff=4, experts=3, top_k=2)
+        spec = ExpertParallelSpec(d_model=3, d_ff=4, experts=4, top_k=2)
         with self.assertRaises(ValueError):
             ParallelMoE(store, spec, world_size=2, rank=0)
-
-    def test_multi_rank_backward_rejected(self):
-        store = self._valid_store()
-        spec = ExpertParallelSpec(d_model=3, d_ff=4, experts=3, top_k=2)
-        moe = ParallelMoE(store, spec, world_size=2, rank=0, collective=object())
-        # 拒绝面针对"多 rank 反向"，不必真的跑一趟跨进程前向。
-        moe._cache = {"parallel": True}
-        with self.assertRaises(NotImplementedError):
-            moe.backward(np.ones((2, 3), dtype=np.float32))
 
 
 if __name__ == "__main__":
