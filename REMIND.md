@@ -5533,17 +5533,20 @@ test_zero3_train` 159 tests OK，ruff 通过。
 - 所有 rank 按专家 id 顺序参与（不迁移的专家跳过），调用序列一致，不需要协商。
 - **只搬权重、不改 `spec`**：调用方用 `dataclasses.replace(spec, placement=new)`
   构造新布局，再拿返回的权重继续。
+- `migrate_replicated(collective, local, spec, replicas, ...)`：复制布局的增删
+  副本。对每个专家取旧持有者里最小的 rank 做源，一次 `all_to_all` 把权重播到
+  新集合的每一段；旧集合与新集合相同的专家直接保留。
 
 **边界**：
-- 只支持单副本（`placement`）；`replicas` 非空显式拒绝（复制场景要决定"哪个
-  副本留下、哪个搬走"，是另一条策略）。
-- 没有"迁移期间的路由热切换"：调用方应在一步的边界完成迁移，再切 `spec`。
-- 没有实现复制布局的增删副本。
+- 仍没有"迁移期间的路由热切换"：调用方应在一步的边界完成迁移，再切 `spec`。
+- 复制布局的迁移不处理"权重不同步的副本"：跑在已经同步的副本之间。
 
-**验证**：`tests.test_expert_parallel` 34 tests OK（+3 迁移：两 rank 把专家 0 从
-rank0 迁到 rank1、权重逐位一致、rank0 迁空后仍能参与 dispatch 并与 `dense_moe`
-对拍、replicas 布局拒绝）。回归 `test_expert_parallel + test_moe_parallel +
-test_moe_trainer + test_host_module` 64 tests OK，ruff 通过。
+**验证**：`tests.test_expert_parallel` 35 tests OK（+4 迁移）：两 rank 把专家 0
+从 rank0 迁到 rank1、权重逐位一致、rank0 迁空后仍能参与 dispatch 并与
+`dense_moe` 对拍、replicas 拒绝；复制布局从 `((0,),(1,))` 迁到 `((0,1),(0,))`
+（专家 0 增副本、专家 1 换 rank）后 dispatch 与 `dense_moe` 对拍。回归
+`test_expert_parallel + test_moe_parallel + test_moe_trainer + test_host_module`
+65 tests OK，ruff 通过。
 
 
 

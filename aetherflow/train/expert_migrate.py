@@ -31,7 +31,7 @@ from .expert_parallel import (
     _owners,
 )
 
-__all__ = ["migrate_experts"]
+__all__ = ["migrate_experts", "migrate_replicated"]
 
 
 def _expert_elements(spec: ExpertParallelSpec) -> int:
@@ -132,6 +132,80 @@ def migrate_experts(
                 f"{payload.shape} 不一致"
             )
         if rank == target:
+            result[expert] = _unflatten(
+                received[source * width : (source + 1) * width], spec
+            )
+    return result
+
+
+def migrate_replicated(
+    collective: Any,
+    local_experts: Mapping[int, ExpertWeights],
+    spec: ExpertParallelSpec,
+    replicas: Tuple[Tuple[int, ...], ...],
+    *,
+    rank: int,
+    world_size: int,
+) -> Dict[int, ExpertWeights]:
+    """把本地专家迁到 ``replicas`` 指定的新持有者集合，允许增删副本。
+
+    对每个专家：旧持有者集合与新集合相同就保留；否则取旧集合里最小的 rank 做
+    源，把权重播到新集合的每一段（``all_to_all`` 一次），新集合里的 rank 从
+    源段取回。源也落在新集合里时会把同一份权重覆盖写一遍，值不变。
+
+    所有 rank 按专家 id 顺序参与，不迁移的专家跳过；``replicas`` 的合法性
+    （长度、每项非空、rank 范围、无重复）在入口校验。
+    """
+    if isinstance(rank, bool) or not isinstance(rank, int):
+        raise TypeError(f"rank 必须是 int，收到 {rank!r}")
+    if not 0 <= rank < world_size:
+        raise ValueError(f"rank={rank} 越界：world_size={world_size}")
+    try:
+        target = tuple(tuple(int(owner) for owner in item) for item in replicas)
+    except TypeError as exc:
+        raise TypeError(
+            f"replicas 必须是「每专家一个 rank 元组」的序列，收到 {replicas!r}"
+        ) from exc
+    if len(target) != spec.experts:
+        raise ValueError(
+            f"replicas 的长度必须等于专家数 {spec.experts}，得到 {len(target)}"
+        )
+    for expert, owners in enumerate(target):
+        if not owners:
+            raise ValueError(f"专家 {expert} 的副本列表不能为空")
+        if len(set(owners)) != len(owners):
+            raise ValueError(f"专家 {expert} 的副本列表有重复 rank：{owners}")
+        for owner in owners:
+            if not 0 <= owner < world_size:
+                raise ValueError(
+                    f"replicas[{expert}] 里的 rank {owner} 越界："
+                    f"world_size={world_size}"
+                )
+
+    _check_local_experts(local_experts, spec, world_size, rank)
+    current = _owners(spec, world_size)
+    width = _expert_elements(spec)
+    result: Dict[int, ExpertWeights] = {}
+    for expert in range(spec.experts):
+        old_members = current[expert]
+        new_members = target[expert]
+        if set(old_members) == set(new_members):
+            if rank in old_members:
+                result[expert] = local_experts[expert]
+            continue
+        source = min(old_members)
+        payload = np.zeros(world_size * width, dtype=np.float32)
+        if rank == source:
+            flat = _flatten(local_experts[expert])
+            for owner in new_members:
+                payload[owner * width : (owner + 1) * width] = flat
+        received = np.asarray(collective.all_to_all(payload), dtype=np.float32)
+        if received.shape != payload.shape:
+            raise RuntimeError(
+                f"迁移专家 {expert} 的回包形状 {received.shape} 与发送的 "
+                f"{payload.shape} 不一致"
+            )
+        if rank in new_members:
             result[expert] = _unflatten(
                 received[source * width : (source + 1) * width], spec
             )

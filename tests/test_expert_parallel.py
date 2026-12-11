@@ -25,6 +25,7 @@ from aetherflow.train import (
     gather_expert_counts,
     load_balance_aux,
     migrate_experts,
+    migrate_replicated,
     route,
 )
 
@@ -863,6 +864,77 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(set(new_local[1]), {0, 1})
         for expert in range(2):
             for piece, want in zip(new_local[1][expert], experts[expert]):
+                np.testing.assert_array_equal(piece, want)
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec2)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+
+    def test_replicated_migration_adds_and_moves_copies(self):
+        spec = ExpertParallelSpec(
+            d_model=4,
+            d_ff=6,
+            experts=2,
+            top_k=2,
+            activation="relu",
+            replicas=((0,), (1,)),
+        )
+        router, experts = _params(spec, seed=51)
+        old_local = [_local(experts, spec, 2, rank) for rank in range(2)]
+        new_replicas = ((0, 1), (0,))
+        spec2 = ExpertParallelSpec(
+            d_model=4,
+            d_ff=6,
+            experts=2,
+            top_k=2,
+            activation="relu",
+            replicas=new_replicas,
+        )
+        rng = np.random.default_rng(51)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        new_local = [None, None]
+        got = [None, None]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+
+            def migrate(rank):
+                new_local[rank] = migrate_replicated(
+                    clients[rank],
+                    old_local[rank],
+                    spec,
+                    new_replicas,
+                    rank=rank,
+                    world_size=2,
+                )
+
+            _parallel([lambda rank=rank: migrate(rank) for rank in range(2)])
+
+            def forward(rank):
+                got[rank] = dispatch_combine(
+                    tokens[rank],
+                    router,
+                    new_local[rank],
+                    spec2,
+                    world_size=2,
+                    rank=rank,
+                    collective=clients[rank],
+                )
+
+            _parallel([lambda rank=rank: forward(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+
+        self.assertEqual(set(new_local[0]), {0, 1})
+        self.assertEqual(set(new_local[1]), {0})
+        for expert in range(2):
+            for piece, want in zip(new_local[0][expert], experts[expert]):
                 np.testing.assert_array_equal(piece, want)
         for rank in range(2):
             want = dense_moe(tokens[rank], router, experts, spec2)
