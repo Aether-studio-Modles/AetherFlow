@@ -532,7 +532,9 @@ TVM 的主要差距：
   （`ServingEngine(chunked_prefill=True)`：长 prompt 按 `chunk_size` 拆到多个
   解码步推进、已就绪请求照常出 token，输出与整段预填充逐位相同，5.344；
   与 `device_state` 不组合）；没有多副本与按密钥计量的集群配额；
-- **生态**：只吃 `torch.export` 的 aten 子集，无 define-by-run，无采样 profiler（只有把已有遥测导成 Chrome Trace 的离线路径）；
+- **生态**：只吃 `torch.export` 的 aten 子集，无 define-by-run；有采样 profiler
+  （`runtime/profiler.py` 的 `SamplingProfiler`，按叶子帧累计样本），另有把已有遥测
+  导成 Chrome Trace 的离线路径；
   前端覆盖算子 `torch.export` 的常用面（逐元素数学 / 激活 / 归约 / 形状 / 常量构造 /
   比较 / `where` / `masked_fill` / 取整 / `topk`），
   图内 `clamp` 边界（张量 min / max）落成广播比较 + `where`，NaN 原样透传；

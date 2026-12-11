@@ -11,6 +11,7 @@ from .events import (
 from .device_control import DeviceConditional, DeviceLoopError, DeviceWhileLoop
 from .paged_cache import PagedCacheFullError, PagedCacheManager, PagedKVCache
 from .prefix_store import DiskPrefixCache
+from .profiler import SamplingProfiler
 from .reference import ReferenceExecutor, ShapeMismatchError
 from .telemetry import (
     InstrumentedBackend,
@@ -33,6 +34,7 @@ __all__ = [
     "build_trace",
     "write_trace",
     "SpikeEvents",
+    "SamplingProfiler",
     "EventPool",
     "EventPoolStats",
     "dense_to_events",

@@ -5357,6 +5357,31 @@ test_weights + test_llama_lora` 142 tests OK，ruff 通过。
 但 5.240 已经做了反向集合通信（`tests/test_tensor_parallel.py` 有反向 rank
 用例）；同一条里的 FSDP 描述也改成"ZeRO-3 已覆盖核心闭环、缺 HSDP 混合分片组"。
 
+## 采样 profiler：`SamplingProfiler`（2026-12-11）
+
+**动机**：已有遥测是**事后**的（整图 wall、逐节点派发耗时），回答不了"慢的
+那一步内部卡在哪个函数"；README 也把"无采样 profiler"列在生态缺口里，只有
+把遥测导成 Chrome Trace 的离线路径。
+
+**做法**（`runtime/profiler.py`）：
+- 后台线程每 `interval` 秒用 `sys._current_frames()` 抓一次**目标线程**的栈，
+  按叶子帧累计样本；`report(top)` 给 `(名字, 样本数, 占比)`，`stacks(top)`
+  给完整调用链（`"a <- b <- c"`）。
+- 采样而非插桩：不设 `sys.settrace`，不改变执行路径、不干扰生成器；1 ms 的
+  采样开销对"训练一轮几秒"可忽略。
+- `filter_prefix` 只看指定路径（如 `aetherflow/`），`max_depth` 限制栈深；
+  支持 `with SamplingProfiler(...) as prof:`。
+
+**边界**：
+- 只抓一个线程（`start` 调用者）；多线程数据加载要分别抓。
+- 按叶子帧聚合，不是火焰图；完整栈样本保留在 `stacks()`，要画图自行展开。
+- `interval` 不要低于 0.5 ms，否则采样本身的开销会显著。
+
+**验证**：`tests.test_profiler` 6 tests OK：忙循环能采到 `_busy`、占比合计为 1、
+过滤后为空、完整栈、重复 `start` / 未 `start` 就 `stop` / 非法参数拒绝。回归
+`test_profiler + test_telemetry + test_events + test_trace` 80 tests OK（3 skip），
+ruff 通过。
+
 
 
 
