@@ -5219,6 +5219,46 @@ exp、matmul（两输入）、mul、relu、reduce_sum、softmax、transpose；�
 - 只覆盖浮点 dtype（常量按输入 dtype 生成）。
 - 设备态没有真机验证。
 
+## 专家并行：容量因子、token 丢弃与负载均衡（2026-12-11）
+
+**动机**：上一轮的 dispatch/combine 把每段容量定成最坏上界（`batch * top_k`），
+不丢弃任何 token，因此无法回答"通信预算不够时丢哪些 token、损失怎么算"。真实
+MoE 必须按专家容量裁剪、丢弃溢出 token，并用负载均衡辅助损失约束路由分布；
+不做这一层，"专家并行"只是能跑通，不能调。
+
+**做法**：
+- `expert_capacity(batch, top_k, experts, factor)`：`factor <= 0` 返回上界（不
+  裁剪）；正值 `ceil(batch*top_k/experts*factor)`，至少 1。
+- `dispatch_combine(..., capacity_factor=..., return_stats=True)`：每专家容量在
+  **接收端**按到达顺序裁剪（源 rank 升序、段内槽位升序），溢出者不计算，combine
+  回包保持 0，即该 `(token, choice)` 贡献为 0；**不重新归一化**剩余门控。
+- `DispatchStats(capacity, kept, dropped, assigned)`：本 rank 作为接收方的统计。
+- `gather_expert_counts(collective, counts, world_size)`：只用 `all_to_all` 把各
+  rank 的每专家计数汇总成全局 `(experts,)`（每源复制 W 段，接收端按源求和）。
+- `load_balance_aux(probs, counts, experts=, weight=)`：`E*weight*Σ f_e P_e`，
+  `f_e` 用丢弃后的实际分配比例；无丢弃时与 `models/moe.py` 的 IR 公式
+  （`mask.mean(k)/k`）逐位一致，测试拿它当判据。
+
+**边界**：
+- 交换缓冲仍按上界 `batch * top_k` 分配，容量因子只改"保留多少"，不改通信量；
+  按实际 counts 的变长打包（pad/unpad）是下一步。
+- 丢弃顺序是"到达顺序"，不做 DeepSpeed 的 position / batch-priority 策略，也
+  不做溢出后的重路由。
+- `gather_expert_counts` 要求每 rank 的 counts 覆盖全部专家（非本 rank 填 0）。
+- `load_balance_aux` 的 `P_e` 是传入 probs 的批均值；多 rank 时调用方需保证传入
+  的是全局路由概率（或先汇总）。
+- 仍未接 `Trainer`，也未解除 `models/moe.py` 的 devices>1 拒绝面。
+
+**验证**：`tests.test_expert_parallel` 22 tests OK（新增 12 条）：容量端点、显式
+不限容量与 `dense_moe` 对拍、大因子不丢、小因子丢弃且输出只含保留专家贡献、丢弃
+不重归一化门控、负载均衡与 IR 公式对拍、两 rank 大因子对拍、两 rank 计数汇总、
+以及非法 capacity / counts / weight 的拒绝面。回归
+`test_expert_parallel + test_moe + test_ddp + test_zero + test_zero2` 131 tests
+OK（1 skip），ruff 通过。
+
+**备注**：本轮验证仍在 WSL 的 `/opt/rocm-env` Python 上完成；之后该会话切到远程
+研究机，本机 WSL 不再使用。
+
 
 
 

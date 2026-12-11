@@ -15,11 +15,15 @@ import unittest
 import numpy as np
 
 from aetherflow.train import (
+    DispatchStats,
     ExpertParallelSpec,
     HostCollective,
     HostRelay,
     dense_moe,
     dispatch_combine,
+    expert_capacity,
+    gather_expert_counts,
+    load_balance_aux,
     route,
 )
 
@@ -273,6 +277,264 @@ class TestRejects(unittest.TestCase):
                 rank=2,
                 collective=_Passthrough(),
             )
+
+
+def _softmax_rows(logits):
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    exp = np.exp(shifted)
+    return exp / exp.sum(axis=1, keepdims=True)
+
+
+class TestCapacity(unittest.TestCase):
+    """容量因子与 token 丢弃。"""
+
+    def _args(self, spec, batch=5, seed=5):
+        router, experts = _params(spec, seed=seed)
+        tokens = np.random.default_rng(seed).standard_normal(
+            (batch, spec.d_model)
+        ).astype(np.float32)
+        return tokens, router, experts
+
+    def _run(self, spec, tokens, router, experts, **kwargs):
+        return dispatch_combine(
+            tokens,
+            router,
+            _local(experts, spec, 1, 0),
+            spec,
+            world_size=1,
+            rank=0,
+            collective=_Passthrough(),
+            **kwargs,
+        )
+
+    def test_explicit_unlimited_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        tokens, router, experts = self._args(spec)
+        got = self._run(spec, tokens, router, experts, capacity_factor=0.0)
+        want = dense_moe(tokens, router, experts, spec)
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
+
+    def test_large_factor_drops_nothing(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        tokens, router, experts = self._args(spec)
+        out, stats = self._run(
+            spec, tokens, router, experts, capacity_factor=100.0, return_stats=True
+        )
+        want = dense_moe(tokens, router, experts, spec)
+        np.testing.assert_allclose(out, want, rtol=1e-5, atol=1e-6)
+        self.assertIsInstance(stats, DispatchStats)
+        # 容量被放大到上界以上，等于不裁剪
+        self.assertGreater(stats.capacity, 5 * 2)
+        self.assertEqual(stats.dropped, 0)
+        self.assertEqual(stats.kept, 5 * 2)
+
+    def test_small_factor_drops_and_keeps_zero_contribution(self):
+        # top_k=1 且所有 token 都被第 0 个专家吸走：容量 1，只留第一个。
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=1, activation="relu"
+        )
+        router = np.full((4, 4), -10.0, dtype=np.float32)
+        router[:, 0] = 10.0
+        _, _, experts = self._args(spec, batch=4, seed=5)
+        # 全正 token 保证 Σx > 0，第 0 列的 logit 恒为最大。
+        tokens = (
+            np.abs(np.random.default_rng(6).standard_normal((4, 4))) + 0.1
+        ).astype(np.float32)
+        out, stats = self._run(
+            spec, tokens, router, experts, capacity_factor=0.1, return_stats=True
+        )
+        self.assertEqual(stats.capacity, 1)
+        self.assertEqual(stats.kept, 1)
+        self.assertEqual(stats.dropped, 3)
+        self.assertEqual(stats.assigned, (1, 0, 0, 0))
+        # 第一个到达的 token 得到单个专家的完整输出（门控为 1），其余被丢为 0。
+        w1, b1, w2, b2 = experts[0]
+        hidden = np.maximum(tokens[0] @ w1 + b1, 0.0)
+        np.testing.assert_allclose(out[0], hidden @ w2 + b2, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(out[1:], 0.0, atol=1e-6)
+
+    def test_dropped_pair_does_not_renormalize_gate(self):
+        # top_k=2：专家 0 与专家 3 都被选中。容量 1 时专家 3 的那一路被丢，
+        # 输出只等于专家 0 的 gate * MLP，**不**把 gate 重新放大到 1。
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        router = np.full((4, 4), -50.0, dtype=np.float32)
+        router[:, 0] = 50.0
+        router[:, 3] = 40.0
+        _, _, experts = self._args(spec, batch=2, seed=5)
+        tokens = (
+            np.abs(np.random.default_rng(7).standard_normal((2, 4))) + 0.1
+        ).astype(np.float32)
+        ids, gates = route(tokens, router, top_k=2)
+        self.assertEqual(int(ids[0, 0]), 0)
+        self.assertEqual(int(ids[0, 1]), 3)
+        self.assertEqual(int(ids[1, 0]), 0)
+        self.assertEqual(int(ids[1, 1]), 3)
+        out, stats = self._run(
+            spec, tokens, router, experts, capacity_factor=0.1, return_stats=True
+        )
+        self.assertEqual(stats.capacity, 1)  # ceil(2 * 2 / 4 * 0.1) = 1
+        self.assertEqual(stats.dropped, 2)  # 专家 3 的两个对全丢
+        w1, b1, w2, b2 = experts[0]
+        only0 = float(gates[0, 0]) * (np.maximum(tokens[0] @ w1 + b1, 0.0) @ w2 + b2)
+        np.testing.assert_allclose(out[0], only0, rtol=1e-5, atol=1e-6)
+
+    def test_expert_capacity_endpoint(self):
+        self.assertEqual(expert_capacity(4, 1, 4, 0.0), 4)
+        self.assertEqual(expert_capacity(4, 1, 4, 0.1), 1)
+        self.assertEqual(expert_capacity(5, 2, 4, 1.0), 3)  # ceil(10/4)
+        self.assertEqual(expert_capacity(1, 1, 8, 0.1), 1)  # 至少 1
+
+    def test_capacity_rejects_bad_input(self):
+        spec = ExpertParallelSpec(experts=4)
+        tokens, router, experts = self._args(spec)
+        with self.assertRaises(ValueError):
+            self._run(spec, tokens, router, experts, capacity_factor=-1.0)
+        with self.assertRaises(ValueError):
+            self._run(spec, tokens, router, experts, capacity_factor=float("nan"))
+        with self.assertRaises(TypeError):
+            self._run(spec, tokens, router, experts, capacity_factor=True)
+        with self.assertRaises(TypeError):
+            expert_capacity(4.0, 1, 4)
+        with self.assertRaises(ValueError):
+            expert_capacity(4, 1, 4, -0.5)
+
+
+class TestLoadBalance(unittest.TestCase):
+    """负载均衡辅助损失与 IR 公式一致。"""
+
+    def test_matches_ir_graph_formula(self):
+        spec = ExpertParallelSpec(d_model=4, d_ff=6, experts=4, top_k=2)
+        router, _ = _params(spec, seed=8)
+        tokens = np.random.default_rng(8).standard_normal((6, 4)).astype(np.float32)
+        probs = _softmax_rows(tokens @ router)
+        order = np.argsort(-probs, axis=1, kind="stable")[:, : spec.top_k]
+        mask = np.zeros_like(probs)
+        np.put_along_axis(mask, order, 1.0, axis=1)
+        counts = mask.sum(axis=0)
+        # IR 里的写法：f_e = mean(mask_e) / k，P_e = mean(probs_e)
+        want = float(spec.experts) * 0.01 * float(
+            np.sum((mask.mean(axis=0) / spec.top_k) * probs.mean(axis=0))
+        )
+        got = load_balance_aux(probs, counts, experts=4, weight=0.01)
+        self.assertAlmostEqual(got, want, places=6)
+
+    def test_counts_shift_and_drop(self):
+        # 路由概率偏向专家 0（P = [0.7, 0.3, 0, 0]）：全部落在专家 0 时
+        # Σ f_e P_e = 0.7；均分到两个专家时退化为 0.5，两者可区分。
+        probs = np.tile(np.asarray([0.7, 0.3, 0.0, 0.0], dtype=np.float32), (4, 1))
+        got = load_balance_aux(probs, np.asarray([8, 0, 0, 0]), experts=4, weight=0.5)
+        self.assertAlmostEqual(got, 4 * 0.5 * 0.7, places=6)
+        # 丢弃后 counts 变小，比例随之改变：2/4 落入专家 0。
+        got = load_balance_aux(probs, np.asarray([2, 2, 0, 0]), experts=4, weight=0.5)
+        self.assertAlmostEqual(got, 4 * 0.5 * 0.5, places=6)
+
+    def test_rejects_bad_input(self):
+        probs = np.full((3, 4), 0.25, dtype=np.float32)
+        with self.assertRaises(ValueError):
+            load_balance_aux(np.zeros((3, 3)), np.ones(4), experts=4)
+        with self.assertRaises(ValueError):
+            load_balance_aux(probs, np.ones(3), experts=4)
+        with self.assertRaises(ValueError):
+            load_balance_aux(probs, np.asarray([1.0, -1.0, 0.0, 0.0]), experts=4)
+        with self.assertRaises(ValueError):
+            load_balance_aux(probs, np.zeros(4), experts=4)
+        with self.assertRaises(ValueError):
+            load_balance_aux(probs, np.ones(4), experts=4, weight=-1.0)
+
+    def test_gather_single_rank_is_copy(self):
+        counts = np.asarray([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        got = gather_expert_counts(_Passthrough(), counts, world_size=1)
+        np.testing.assert_array_equal(got, counts)
+        got[0] = 99.0
+        self.assertEqual(float(counts[0]), 1.0)
+
+
+class TestTwoRankCapacity(unittest.TestCase):
+    """两 rank 上容量因子与全局计数汇总。"""
+
+    def test_two_rank_with_large_factor_matches_dense(self):
+        spec = ExpertParallelSpec(
+            d_model=4, d_ff=6, experts=4, top_k=2, activation="relu"
+        )
+        router, experts = _params(spec, seed=9)
+        rng = np.random.default_rng(9)
+        tokens = [rng.standard_normal((3, 4)).astype(np.float32) for _ in range(2)]
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        got = [None, None]
+        stats = [None, None]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+
+            def run(rank):
+                got[rank], stats[rank] = dispatch_combine(
+                    tokens[rank],
+                    router,
+                    _local(experts, spec, 2, rank),
+                    spec,
+                    world_size=2,
+                    rank=rank,
+                    collective=clients[rank],
+                    capacity_factor=100.0,
+                    return_stats=True,
+                )
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+        for rank in range(2):
+            want = dense_moe(tokens[rank], router, experts, spec)
+            np.testing.assert_allclose(got[rank], want, rtol=1e-5, atol=1e-6)
+            self.assertEqual(stats[rank].dropped, 0)
+
+    def test_gather_counts_over_tcp(self):
+        spec = ExpertParallelSpec(d_model=4, d_ff=6, experts=4, top_k=2)
+        router, experts = _params(spec, seed=10)
+        tokens = np.random.default_rng(10).standard_normal((6, 4)).astype(np.float32)
+        # 单进程先算出全局每专家计数（不丢弃）
+        probs = _softmax_rows(tokens @ router)
+        order = np.argsort(-probs, axis=1, kind="stable")[:, : spec.top_k]
+        mask = np.zeros_like(probs)
+        np.put_along_axis(mask, order, 1.0, axis=1)
+        want = mask.sum(axis=0)
+
+        half = 3
+        relay = HostRelay(2)
+        relay.serve()
+        clients = []
+        gathered = [None, None]
+        try:
+            clients = [
+                HostCollective(rank, 2, host=relay.host, port=relay.port, timeout=10.0)
+                for rank in range(2)
+            ]
+
+            def run(rank):
+                # 用与单进程相同的路由，把全局计数切成本地视角再汇总。
+                full = mask[rank * half : (rank + 1) * half].sum(axis=0)
+                gathered[rank] = gather_expert_counts(
+                    clients[rank], full, world_size=2
+                )
+
+            _parallel([lambda rank=rank: run(rank) for rank in range(2)])
+        finally:
+            for client in clients:
+                client.close()
+            relay.close()
+        np.testing.assert_allclose(gathered[0], want, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(gathered[1], want, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

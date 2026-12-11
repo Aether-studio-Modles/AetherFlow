@@ -19,10 +19,14 @@ dispatch / combine 走一遍，给出一个**可离线对拍**的跨进程参考
 槽位；接收侧按段号知道来源、按行号知道槽位，所以回传时把结果放回同一行，
 源 rank 就能按槽位还原到原 token。
 
-**容量。** 每段容量取最坏上界 ``B * k``（一个 rank 的全部对都发给同一个
-目的地也装得下），因此**不丢弃任何 token**，与稠密参考逐位等价。生产实现
-会按通信预算裁容量并丢弃溢出，那是另一条策略；参考实现刻意不做，先保证
-"语义对不对"可以被判据验证。
+**容量与丢弃。** 每段缓冲仍按最坏上界 ``B * k`` 分配（``all_to_all`` 要求
+第 0 维等分），所以**通信量不随容量因子缩小**，容量因子只决定接收端保留
+多少。``capacity_factor <= 0`` 时每专家容量就是上界，等于不丢弃，与稠密
+参考逐位等价；正值按 ``ceil(B * k / E * factor)`` 裁剪，溢出者按"源 rank
+升序、段内槽位升序"的到达顺序丢弃。被丢的 ``(token, choice)`` 对结果贡献
+为 0，且**不重新归一化**剩余门控——这与主流 MoE 实现一致：门控权重仍表示
+"该专家被选中的条件概率"，丢弃是通信预算的结果，不是路由的改变。变长缓冲
+（按实际 counts pad/unpad）是后续优化，见 ``REMIND.md``。
 
 **数值。** 每个 token 的结果是 ``Σ_{e ∈ topk} gate_e · MLP_e(x)``。稠密参考
 对未选中的专家算 ``gate = 0`` 的贡献，结果相同；两者的差别只在算力与通信，
@@ -46,11 +50,15 @@ from typing import Any, Mapping, Tuple
 import numpy as np
 
 __all__ = [
+    "DispatchStats",
     "ExpertWeights",
     "ExpertParallelSpec",
-    "route",
     "dense_moe",
     "dispatch_combine",
+    "expert_capacity",
+    "gather_expert_counts",
+    "load_balance_aux",
+    "route",
 ]
 
 #: 一个专家的 ``(w1, b1, w2, b2)``，布局与 :mod:`aetherflow.models.moe` 一致。
@@ -85,6 +93,22 @@ class ExpertParallelSpec:
                 f"未知专家激活 {self.activation!r}；"
                 f"可用: {', '.join(_ACTIVATIONS)}"
             )
+
+
+@dataclass(frozen=True)
+class DispatchStats:
+    """一次 dispatch/combine 的容量与丢弃统计（**本 rank 视角**）。
+
+    ``assigned`` 按本 rank 持有的专家 id 升序排列；``kept`` 是这些专家实际
+    保留的 ``(token, choice)`` 对数，``dropped`` 是因容量溢出被丢弃的对数。
+    跨 rank 的全局计数用 :func:`gather_expert_counts` 汇总——丢弃发生在
+    接收端，单个 rank 看到的只是"发给自己的那部分"。
+    """
+
+    capacity: int
+    kept: int
+    dropped: int
+    assigned: Tuple[int, ...]
 
 
 def _float_matrix(value: Any, name: str) -> np.ndarray:
@@ -152,6 +176,109 @@ def route(
     picked = np.take_along_axis(probs, order, axis=1)
     gates = picked / picked.sum(axis=1, keepdims=True)
     return order.astype(np.int64), gates.astype(np.float32)
+
+
+def _check_count(value: Any, name: str, *, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} 必须是 int，收到 {value!r}")
+    if value < 0 or (value == 0 and not allow_zero):
+        raise ValueError(f"{name} 必须{'非负' if allow_zero else '为正'}，得到 {value}")
+    return value
+
+
+def expert_capacity(
+    batch: int,
+    top_k: int,
+    experts: int,
+    capacity_factor: float = 0.0,
+) -> int:
+    """每专家能接收的 ``(token, choice)`` 对数上限。
+
+    ``capacity_factor <= 0`` 表示不裁剪，直接返回最坏上界 ``batch * top_k``：
+    一个专家最多被所有 token 的 top-k 之一命中，所以这是**一定装得下**的
+    容量。正值按 ``ceil(batch * top_k / experts * factor)`` 计算，与主流实现
+    的专家容量定义一致；因子小于 1 时开始丢弃溢出的 token。
+
+    返回值至少为 1，避免容量因子极小时把某个专家整体裁掉。
+    """
+    _check_count(batch, "batch")
+    _check_count(top_k, "top_k")
+    _check_count(experts, "experts")
+    if isinstance(capacity_factor, bool) or not isinstance(
+        capacity_factor, (int, float)
+    ):
+        raise TypeError(f"capacity_factor 必须是数值，收到 {capacity_factor!r}")
+    factor = float(capacity_factor)
+    if not math.isfinite(factor) or factor < 0.0:
+        raise ValueError(f"capacity_factor 必须是非负有限数，得到 {capacity_factor}")
+    upper = batch * top_k
+    if factor == 0.0:
+        return upper
+    return max(1, math.ceil(upper / experts * factor))
+
+
+def gather_expert_counts(
+    collective: Any, counts: Any, *, world_size: int
+) -> np.ndarray:
+    """汇总各 rank 的每专家接收数，得到全局 ``(experts,)`` 计数。
+
+    只依赖 ``all_to_all``，不需要额外原语：每个 rank 把本地计数（非本 rank
+    的专家填 0）复制成 ``world_size`` 段发出去，接收后按源求和。这是负载
+    均衡损失需要"全局 f_e"而参考集合通信只有 all_to_all 时的最小代价做法。
+    """
+    value = np.asarray(counts, dtype=np.float32)
+    if value.ndim != 1:
+        raise ValueError(f"counts 必须是一维 (experts,)，收到形状 {value.shape}")
+    if isinstance(world_size, bool) or not isinstance(world_size, int):
+        raise TypeError(f"world_size 必须是 int，收到 {world_size!r}")
+    if world_size < 1:
+        raise ValueError(f"world_size 必须为正，得到 {world_size}")
+    if world_size == 1:
+        return np.array(value, copy=True)
+    packed = np.tile(value, world_size).reshape(world_size, value.size)
+    got = np.asarray(collective.all_to_all(packed), dtype=np.float32)
+    if got.shape != packed.shape:
+        raise RuntimeError(
+            f"汇总专家计数的回包形状 {got.shape} 与发送的 {packed.shape} 不一致"
+        )
+    return got.reshape(world_size, value.size).sum(axis=0)
+
+
+def load_balance_aux(
+    probs: Any,
+    counts: Any,
+    *,
+    experts: int,
+    weight: float = 1.0,
+) -> float:
+    """负载均衡辅助损失 ``E * weight * Σ_e f_e * P_e``。
+
+    与 :mod:`aetherflow.models.moe` 的 IR 公式相同，只是把可微的 ``mask/k``
+    换成**实际分配比例**：``f_e = counts_e / Σ counts``（丢弃之后），
+    ``P_e`` 是路由概率的批均值。无丢弃时两者逐位一致（测试拿 IR 图对拍）。
+    """
+    value = np.asarray(probs)
+    if value.ndim != 2 or value.shape[1] != experts:
+        raise ValueError(
+            f"probs 形状应为 (batch, {experts})，收到 {value.shape}"
+        )
+    if not np.issubdtype(value.dtype, np.floating):
+        raise TypeError(f"probs 必须是浮点数组，收到 {value.dtype}")
+    assigned = np.asarray(counts, dtype=np.float64)
+    if assigned.shape != (experts,):
+        raise ValueError(f"counts 形状应为 ({experts},)，收到 {assigned.shape}")
+    if np.any(assigned < 0.0):
+        raise ValueError("counts 不能为负")
+    total = float(assigned.sum())
+    if total <= 0.0:
+        raise ValueError("counts 全为 0，无法定义负载均衡比例")
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise TypeError(f"weight 必须是数值，收到 {weight!r}")
+    ratio = float(weight)
+    if not math.isfinite(ratio) or ratio < 0.0:
+        raise ValueError(f"weight 必须是非负有限数，得到 {weight}")
+    p_mean = value.astype(np.float64).mean(axis=0)
+    return float(experts) * ratio * float(np.sum((assigned / total) * p_mean))
 
 
 def _check_local_experts(
@@ -233,12 +360,19 @@ def dispatch_combine(
     world_size: int,
     rank: int,
     collective: Any,
-) -> np.ndarray:
+    capacity_factor: float = 0.0,
+    return_stats: bool = False,
+) -> Any:
     """专家并行的 dispatch → 本地专家计算 → combine，返回本 rank 的输出。
 
     ``collective`` 只需提供 ``all_to_all(array)``；主机中转
     :class:`~aetherflow.train.host_collective.HostCollective` 与设备侧实现都
     可以直接传进来。``local_experts`` 只放本 rank 持有的专家。
+
+    ``capacity_factor`` 控制每专家容量：``<= 0`` 不裁剪（与稠密参考等价），
+    正值按 :func:`expert_capacity` 计算，溢出者在接收端按到达顺序丢弃。
+    ``return_stats=True`` 时返回 ``(输出, DispatchStats)``，统计是**本 rank
+    作为接收方**看到的保留/丢弃数。
     """
     value = _float_matrix(tokens, "tokens")
     if value.shape[1] != spec.d_model:
@@ -263,9 +397,11 @@ def dispatch_combine(
 
     batch = value.shape[0]
     width = spec.d_model
-    capacity = batch * spec.top_k
+    capacity = expert_capacity(batch, spec.top_k, spec.experts, capacity_factor)
+    # 每段缓冲仍按最坏上界分配：all_to_all 要求第 0 维等分，变长缓冲是后续优化。
+    buffer = batch * spec.top_k
     # 每行 = [token (D) | gate | expert_id | 本地 token 下标]
-    payload = np.zeros((world_size * capacity, width + 3), dtype=np.float32)
+    payload = np.zeros((world_size * buffer, width + 3), dtype=np.float32)
     payload[:, width + 2] = -1.0  # 空槽：token 下标为 -1
 
     ids, gates = route(value, w_router, top_k=spec.top_k)
@@ -276,7 +412,7 @@ def dispatch_combine(
             target = expert // per_rank
             slot = int(counters[target])
             counters[target] += 1
-            row = target * capacity + slot
+            row = target * buffer + slot
             payload[row, :width] = value[token]
             payload[row, width] = gates[token, choice]
             payload[row, width + 1] = expert
@@ -289,7 +425,9 @@ def dispatch_combine(
         )
 
     low, high = rank * per_rank, (rank + 1) * per_rank
-    back = np.zeros((world_size * capacity, width), dtype=np.float32)
+    back = np.zeros((world_size * buffer, width), dtype=np.float32)
+    assigned = {expert: 0 for expert in range(low, high)}
+    dropped = 0
     for row in range(received.shape[0]):
         token = int(received[row, width + 2])
         if token < 0:
@@ -300,6 +438,11 @@ def dispatch_combine(
                 f"rank {rank} 收到专家 {expert} 的 token，"
                 f"但它不属于本 rank 的 [{low}, {high})"
             )
+        # 容量按接收顺序裁剪：溢出者不计算，combine 回包保持 0（贡献为 0）。
+        if assigned[expert] >= capacity:
+            dropped += 1
+            continue
+        assigned[expert] += 1
         out = _mlp(received[row, :width], local_experts[expert], spec.activation)
         back[row] = received[row, width] * out.astype(np.float32)
 
@@ -311,10 +454,17 @@ def dispatch_combine(
 
     out = np.zeros((batch, width), dtype=np.float32)
     for target in range(world_size):
-        for slot in range(capacity):
-            row = target * capacity + slot
+        for slot in range(buffer):
+            row = target * buffer + slot
             token = int(payload[row, width + 2])
             if token < 0:
                 continue
             out[token] += combined[row]
-    return out
+    if not return_stats:
+        return out
+    return out, DispatchStats(
+        capacity=capacity,
+        kept=sum(assigned.values()),
+        dropped=dropped,
+        assigned=tuple(assigned[expert] for expert in range(low, high)),
+    )

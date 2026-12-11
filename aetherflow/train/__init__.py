@@ -37,10 +37,14 @@ from .distributed import (
 )
 from .ema import EMA
 from .expert_parallel import (
+    DispatchStats,
     ExpertParallelSpec,
     ExpertWeights,
     dense_moe,
     dispatch_combine,
+    expert_capacity,
+    gather_expert_counts,
+    load_balance_aux,
     route,
 )
 from .grads import GradientAccumulator, clip_global_norm, global_norm
@@ -117,8 +121,12 @@ __all__ = [
     "merge_axis",
     "ExpertParallelSpec",
     "ExpertWeights",
+    "DispatchStats",
     "dense_moe",
     "dispatch_combine",
+    "expert_capacity",
+    "gather_expert_counts",
+    "load_balance_aux",
     "route",
     "ZeroRank",
     "Zero2Rank",
