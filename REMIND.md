@@ -5521,6 +5521,33 @@ test_zero3_train` 159 tests OK，ruff 通过。
 失败——0 维 `float32 / float` 在 1.26 里返回 float64（1 维返回 float32），是
 `amp.py` 的预存在版本差异，与本轮改动无关，未修改产品代码。
 
+## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
+
+**动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，
+"训练/转换 → GGUF"这条链路在纯 numpy 下闭环。
+
+**做法**（`gguf.py`）：
+- `GGUFWriter(alignment=32, version=3)` + `add_metadata` / `add_tensor` /
+  `tobytes` / `write`；便捷函数 `write_gguf(path, tensors, metadata)`，
+  tensors 的值可以是数组或 `(数组, quantize)`。
+- 类型：F32 / F16 无损；Q8_0（`d=amax/127`、码点 round 夹 ±127）与 Q4_0
+  （`d=amax/7`、`round(x/d)+8`，前 16 个码点放低半字节、后 16 个放高半字节）
+  量化编码。
+- 元数据：bool / u32 / i32 / f32 / string / string 数组 / int 数组；dims 按
+  ggml 的 `ne[0]` 序（numpy shape 反转）；数据区与每个张量 offset 按
+  alignment 对齐。
+
+**边界**：
+- K-quant（Q4_K 等）与 TQ / IQ 的**编码器**没写：编码要逐块缩放优化，没有
+  可靠实现前不写；只写 F32 / F16 / Q8_0 / Q4_0。
+- 只写 v2 / v3，不写 v1。
+- 没有和 llama.cpp 的 `gguf` 工具对拍，只有自己读回。
+
+**验证**：`tests.test_gguf_write` 8 tests OK：F32/F16 逐位往返、元数据类型
+往返、Q8_0/Q4_0 误差 ≤ 半个码点、多维形状、alignment=64、非法类型 / 维度 /
+块大小 / 重复名 / 坏 alignment 的拒绝面。回归 `test_gguf_write + test_gguf +
+test_weights` 134 tests OK，ruff 通过。
+
 ## 专家权重迁移：`migrate_experts`（2026-12-11）
 
 **动机**：`placement` / `replicas` 决定持有者，但训练中途换布局时权重不会自己

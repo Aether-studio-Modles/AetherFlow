@@ -1,0 +1,120 @@
+"""GGUF 写入的验收测试。
+
+判据：
+
+1. F32 / F16 写出去再读回来**逐位一致**（容器层没有精度损失）；
+2. 元数据的常见类型往返一致；
+3. Q8_0 / Q4_0 的量化误差落在各自步长的半个码点内；
+4. alignment 与多维形状的往返；
+5. 非法类型 / 维度 / 块大小 / 重复名 / 坏 alignment 的拒绝面。
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+import numpy as np
+
+from aetherflow.gguf import GGUFWriter, read_gguf, write_gguf
+
+
+class TestWrite(unittest.TestCase):
+    def _roundtrip(self, tensors, metadata=None, **kwargs):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "t.gguf")
+            write_gguf(path, tensors, metadata, **kwargs)
+            with read_gguf(path) as handle:
+                return {
+                    "metadata": dict(handle.metadata),
+                    "tensors": {
+                        name: handle.tensor(name) for name in handle.tensors
+                    },
+                }
+
+    def test_f32_and_f16_roundtrip_bitwise(self):
+        a = np.arange(12, dtype=np.float32).reshape(3, 4)
+        b = (np.arange(8, dtype=np.float16) * 0.5).reshape(8)
+        out = self._roundtrip({"a": a, "b": b})
+        np.testing.assert_array_equal(out["tensors"]["a"], a)
+        np.testing.assert_array_equal(out["tensors"]["b"], b.astype(np.float32))
+        self.assertEqual(out["tensors"]["a"].shape, (3, 4))
+
+    def test_metadata_roundtrip(self):
+        out = self._roundtrip(
+            {},
+            {
+                "general.architecture": "llama",
+                "general.alignment": 64,
+                "n": 7,
+                "neg": -3,
+                "f": 1.5,
+                "tags": ["a", "b"],
+            },
+            alignment=64,
+        )
+        meta = out["metadata"]
+        self.assertEqual(meta["general.architecture"], "llama")
+        self.assertEqual(meta["general.alignment"], 64)
+        self.assertEqual(meta["n"], 7)
+        self.assertEqual(meta["neg"], -3)
+        self.assertAlmostEqual(meta["f"], 1.5, places=6)
+        self.assertEqual(list(meta["tags"]), ["a", "b"])
+
+    def test_q8_0_error_bound(self):
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal(64).astype(np.float32).reshape(2, 32)
+        got = self._roundtrip({"w": (x, "Q8_0")})["tensors"]["w"]
+        self.assertEqual(got.shape, x.shape)
+        d = np.max(np.abs(x.reshape(-1, 32)), axis=1, keepdims=True) / 127.0
+        self.assertLessEqual(
+            float(np.max(np.abs(got - x))), float(np.max(d)) * 0.55 + 1e-6
+        )
+
+    def test_q4_0_error_bound(self):
+        rng = np.random.default_rng(1)
+        x = rng.standard_normal(64).astype(np.float32)
+        got = self._roundtrip({"w": (x, "Q4_0")})["tensors"]["w"]
+        d = np.max(np.abs(x.reshape(-1, 32)), axis=1) / 7.0
+        self.assertLessEqual(
+            float(np.max(np.abs(got - x))), float(np.max(d)) * 0.55 + 1e-6
+        )
+
+    def test_quantized_tensor_shape(self):
+        x = np.arange(96, dtype=np.float32).reshape(4, 24)
+        # 4x24 = 96 个元素，是 32 的整数倍，但 24 不是：量化按整体元素数切块
+        got = self._roundtrip({"w": (x, "Q8_0")})["tensors"]["w"]
+        self.assertEqual(got.shape, x.shape)
+
+    def test_alignment_64(self):
+        a = np.arange(33, dtype=np.float32)
+        out = self._roundtrip({"a": a}, alignment=64)
+        np.testing.assert_array_equal(out["tensors"]["a"], a)
+
+    def test_writer_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            GGUFWriter(alignment=24)
+        with self.assertRaises(ValueError):
+            GGUFWriter(version=1)
+        writer = GGUFWriter()
+        writer.add_tensor("a", np.zeros(32, np.float32))
+        with self.assertRaises(KeyError):
+            writer.add_tensor("a", np.zeros(32, np.float32))
+        with self.assertRaises(ValueError):
+            writer.add_tensor("b", np.zeros(30, np.float32), quantize="Q8_0")
+        with self.assertRaises(ValueError):
+            writer.add_tensor("c", np.zeros(32, np.float32), quantize="Q6_K")
+        with self.assertRaises(ValueError):
+            writer.add_tensor("d", np.zeros((0,), np.float32))
+        with self.assertRaises(TypeError):
+            writer.add_tensor("e", np.zeros(4, np.int32))
+
+    def test_quantize_rejects_non_multiple(self):
+        writer = GGUFWriter()
+        with self.assertRaises(ValueError):
+            writer.add_tensor("w", np.zeros(10, np.float32), quantize="Q4_0")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -52,7 +52,9 @@ __all__ = [
     "GGUFError",
     "GGUFTensorInfo",
     "GGUFFile",
+    "GGUFWriter",
     "read_gguf",
+    "write_gguf",
     "GGML_TYPES",
 ]
 
@@ -735,8 +737,9 @@ def read_gguf(source: Union[str, os.PathLike, bytes, bytearray]) -> GGUFFile:
             type_name = _BY_ID.get(type_id)
             if type_name is None:
                 raise GGUFError(
-                    f"张量 {name!r} 用了类型 id={type_id}：IQ 系格点码本 / TQ 系三值 / "
-                    "分块向量布局本实现不解码，拒绝而不是猜"
+                    f"张量 {name!r} 用了类型 id={type_id}：IQ 系大码本 / "
+                    "分块向量布局本实现不解码（TQ1_0 / TQ2_0 / IQ4_NL 已支持），"
+                    "拒绝而不是猜"
                 )
             offset = reader.u64(f"tensor[{name!r}] 的偏移")
         except GGUFError as exc:
@@ -792,3 +795,221 @@ def read_gguf(source: Union[str, os.PathLike, bytes, bytearray]) -> GGUFFile:
         file_size=size,
         _buffer=buffer,
     )
+
+
+# ---------------------------------------------------------------------------
+# 写入：F32 / F16 无损，Q8_0 / Q4_0 量化
+# ---------------------------------------------------------------------------
+
+_METADATA_UINT32 = 4
+_METADATA_INT32 = 5
+_METADATA_FLOAT32 = 6
+_METADATA_BOOL = 7
+_METADATA_STRING = 8
+_METADATA_ARRAY = 9
+
+#: 能写出来的类型。量化编码只做最常用的两种；K-quant 的编码器依赖逐块缩放
+#: 优化，没有可靠实现前不写。
+_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0")
+
+
+def _encode_string(text: str) -> bytes:
+    raw = str(text).encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _metadata_bytes(key: str, value: object) -> bytes:
+    prefix = _encode_string(key)
+    if isinstance(value, bool):
+        return prefix + struct.pack("<IB", _METADATA_BOOL, 1 if value else 0)
+    if isinstance(value, int):
+        if 0 <= value < 2**32:
+            return prefix + struct.pack("<II", _METADATA_UINT32, value)
+        if -(2**31) <= value < 0:
+            return prefix + struct.pack("<Ii", _METADATA_INT32, value)
+        raise ValueError(f"metadata {key!r} 的整数 {value} 超出 i32/u32 范围")
+    if isinstance(value, float):
+        return prefix + struct.pack("<If", _METADATA_FLOAT32, value)
+    if isinstance(value, str):
+        return prefix + struct.pack("<I", _METADATA_STRING) + _encode_string(value)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError(f"metadata {key!r} 的数组不能为空：推不出元素类型")
+        if all(isinstance(item, str) for item in value):
+            element = _METADATA_STRING
+            body = b"".join(_encode_string(item) for item in value)
+        elif all(isinstance(item, int) and not isinstance(item, bool) for item in value):
+            element = _METADATA_UINT32
+            body = b"".join(struct.pack("<I", int(item)) for item in value)
+        else:
+            raise TypeError(f"metadata {key!r} 的数组元素只能是 str 或 int")
+        return (
+            prefix
+            + struct.pack("<IIQ", _METADATA_ARRAY, element, len(value))
+            + body
+        )
+    raise TypeError(f"metadata {key!r} 的类型 {type(value).__name__} 不支持写入")
+
+
+def _quantize_q8_0(value: np.ndarray) -> bytes:
+    """每 32 个元素一块：``d = amax/127``（f16），码点 ``round(x/d)`` 夹到 ±127。"""
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"Q8_0 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = (amax / 127.0).astype(np.float16)
+    scale = np.where(d.astype(np.float32) > 0.0, d.astype(np.float32), 1.0)
+    codes = np.clip(np.round(blocks / scale[:, None]), -127, 127).astype(np.int8)
+    out = np.zeros(blocks.shape[0], dtype=_BLOCK_DTYPE["Q8_0"])
+    out["d"] = d
+    out["qs"] = codes
+    return out.tobytes()
+
+
+def _quantize_q4_0(value: np.ndarray) -> bytes:
+    """每 32 个元素一块：``d = amax/7``（f16），码点 ``round(x/d)+8`` 夹到 0..15。
+
+    前 16 个码点放低半字节、后 16 个放高半字节——与解码侧的读法一致。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"Q4_0 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = amax / 7.0
+    d16 = d.astype(np.float16)
+    scale = np.where(d > 0.0, d, 1.0)
+    codes = np.clip(np.round(blocks / scale[:, None]) + 8, 0, 15).astype(np.uint8)
+    out = np.zeros(blocks.shape[0], dtype=_BLOCK_DTYPE["Q4_0"])
+    out["d"] = d16
+    out["qs"] = codes[:, :16] | (codes[:, 16:] << 4)
+    return out.tobytes()
+
+
+class GGUFWriter:
+    """按 GGUF v2/v3 拼文件。
+
+    数据区按 ``alignment``（必须是 2 的幂，默认 32）对齐；``add_tensor`` 的
+    ``quantize`` 不给时按 dtype 选 F32 / F16，给了 Q8_0 / Q4_0 就走量化编码。
+    """
+
+    def __init__(self, *, alignment: int = 32, version: int = 3) -> None:
+        if version not in _SUPPORTED_VERSIONS:
+            raise ValueError(f"只写 GGUF v2 / v3，得到 {version!r}")
+        if isinstance(alignment, bool) or not isinstance(alignment, int):
+            raise TypeError(f"alignment 必须是 int，得到 {alignment!r}")
+        if alignment <= 0 or alignment & (alignment - 1):
+            raise ValueError(f"alignment 必须是正的 2 的幂，得到 {alignment}")
+        self.alignment = alignment
+        self.version = version
+        self._metadata: List[bytes] = []
+        self._keys: set = set()
+        self._tensors: List[Tuple[str, Tuple[int, ...], str, bytes]] = []
+        self._names: set = set()
+
+    def add_metadata(self, key: str, value: object) -> "GGUFWriter":
+        if key in self._keys:
+            raise KeyError(f"metadata key {key!r} 重复添加")
+        self._keys.add(key)
+        self._metadata.append(_metadata_bytes(key, value))
+        return self
+
+    def add_tensor(
+        self, name: str, array: np.ndarray, *, quantize: Optional[str] = None
+    ) -> "GGUFWriter":
+        if name in self._names:
+            raise KeyError(f"张量名 {name!r} 重复添加")
+        value = np.asarray(array)
+        if not 1 <= value.ndim <= 4:
+            raise ValueError(f"张量 {name!r} 的维数 {value.ndim} 不在 1..4")
+        if any(dim == 0 for dim in value.shape):
+            raise ValueError(f"张量 {name!r} 的维度里含 0：{value.shape}")
+        type_name = self._pick_type(name, value, quantize)
+        data = self._encode(name, value, type_name)
+        self._names.add(name)
+        self._tensors.append((name, tuple(value.shape), type_name, data))
+        return self
+
+    @staticmethod
+    def _pick_type(name, value, quantize):
+        if quantize is not None:
+            type_name = str(quantize).upper()
+            if type_name not in _WRITABLE_TYPES:
+                raise ValueError(
+                    f"张量 {name!r} 的 quantize={quantize!r} 不支持；"
+                    f"可写类型: {', '.join(_WRITABLE_TYPES)}"
+                )
+            return type_name
+        if value.dtype == np.float32:
+            return "F32"
+        if value.dtype == np.float16:
+            return "F16"
+        raise TypeError(
+            f"张量 {name!r} 的 dtype {value.dtype} 不能自动选类型："
+            "请显式传 quantize 或先转成 f32 / f16"
+        )
+
+    @staticmethod
+    def _encode(name, value, type_name):
+        if type_name == "F32":
+            return np.ascontiguousarray(value, dtype=np.float32).tobytes()
+        if type_name == "F16":
+            return np.ascontiguousarray(value, dtype=np.float16).tobytes()
+        if type_name == "Q8_0":
+            return _quantize_q8_0(value)
+        if type_name == "Q4_0":
+            return _quantize_q4_0(value)
+        raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
+
+    def tobytes(self) -> bytes:
+        header = struct.pack(
+            "<IIQQ", _MAGIC, self.version, len(self._tensors), len(self._metadata)
+        )
+        header += b"".join(self._metadata)
+        infos = b""
+        chunks: List[bytes] = []
+        offset = 0
+        for name, shape, type_name, data in self._tensors:
+            type_id = GGML_TYPES[type_name][0]
+            infos += _encode_string(name) + struct.pack("<I", len(shape))
+            # ggml 的 dims 是 ne[0]（最内层）在前，numpy 的 shape 是最后一维最内层。
+            for dim in reversed(shape):
+                infos += struct.pack("<Q", dim)
+            infos += struct.pack("<IQ", type_id, offset)
+            chunk = data + b"\x00" * ((-len(data)) % self.alignment)
+            chunks.append(chunk)
+            offset += len(chunk)
+        body = header + infos
+        body += b"\x00" * ((-len(body)) % self.alignment)
+        return body + b"".join(chunks)
+
+    def write(self, path: Union[str, os.PathLike]) -> str:
+        target = os.fspath(path)
+        with open(target, "wb") as handle:
+            handle.write(self.tobytes())
+        return target
+
+    def __len__(self) -> int:
+        return len(self._tensors)
+
+
+def write_gguf(
+    path: Union[str, os.PathLike],
+    tensors: Dict[str, object],
+    metadata: Optional[Dict[str, object]] = None,
+    *,
+    alignment: int = 32,
+    version: int = 3,
+) -> str:
+    """把 ``{名字: 数组或 (数组, quantize)}`` 写成 GGUF 文件，返回路径。"""
+    writer = GGUFWriter(alignment=alignment, version=version)
+    for key, value in (metadata or {}).items():
+        writer.add_metadata(key, value)
+    for name, item in tensors.items():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            array, quantize = item
+        else:
+            array, quantize = item, None
+        writer.add_tensor(name, np.asarray(array), quantize=quantize)
+    return writer.write(path)
