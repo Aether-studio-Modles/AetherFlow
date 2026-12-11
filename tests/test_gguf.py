@@ -301,6 +301,46 @@ class TestPlainTypes(unittest.TestCase):
                 self.assertEqual(f.tensor("w").size, block_size)
 
 
+def _encode_qs(vals):
+    """把 5 个 trit 编码成一个 qs 字节（上游定点 base-3 的正向）。"""
+    q = 0
+    for value in vals:
+        q = q * 3 + (int(value) + 1)
+    return (q * 256 + 242) // 243
+
+
+def _encode_qh(vals):
+    """把 4 个 trit 编码成一个 qh 字节（整体左移一位后再定点）。"""
+    q = 0
+    for value in vals:
+        q = q * 3 + (int(value) + 1)
+    return ((q * 3) * 256 + 242) // 243
+
+
+def _encode_tq1_0(trits, scale):
+    qs = bytearray(48)
+    for byte in range(48):
+        if byte < 32:
+            digits = [trits[digit * 32 + byte] for digit in range(5)]
+        else:
+            digits = [trits[160 + digit * 16 + (byte - 32)] for digit in range(5)]
+        qs[byte] = _encode_qs(digits)
+    qh = bytearray(4)
+    for byte in range(4):
+        digits = [trits[240 + digit * 4 + byte] for digit in range(4)]
+        qh[byte] = _encode_qh(digits)
+    return struct.pack("<48s4se", bytes(qs), bytes(qh), scale)
+
+
+def _encode_tq2_0(codes, scale):
+    qs = bytearray(64)
+    for byte in range(64):
+        base = (byte // 32) * 128 + (byte % 32)
+        for digit in range(4):
+            qs[byte] |= (int(codes[base + 32 * digit]) & 3) << (2 * digit)
+    return struct.pack("<64se", bytes(qs), scale)
+
+
 class TestQuantBlocks(unittest.TestCase):
     def _dequant(self, type_name, dims, block: bytes):
         with _read_one([_tensor("w", dims, type_name, block)]) as f:
@@ -346,6 +386,53 @@ class TestQuantBlocks(unittest.TestCase):
         block = struct.pack("<f256s32s", 0.5, codes.tobytes(), b"\x00" * 32)
         values = self._dequant("Q8_K", (256,), block)
         np.testing.assert_array_equal(values, 0.5 * codes.astype(np.float32))
+
+    def test_tq2_0_all_positive(self):
+        # code 2 → trit +1，d=1 → 全 1
+        block = _encode_tq2_0([2] * 256, 1.0)
+        values = self._dequant("TQ2_0", (256,), block)
+        np.testing.assert_array_equal(values, np.ones(256, dtype=np.float32))
+
+    def test_tq2_0_digit_major_order(self):
+        # qs 字节 m 的 digit l 落在 128*(m//32) + 32*l + (m%32)
+        codes = [1] * 256  # 全 0
+        codes[0] = 2       # +1
+        codes[32] = 0      # -1
+        codes[128] = 2     # 第二个 32 字节组的 +1
+        block = _encode_tq2_0(codes, 2.0)
+        values = self._dequant("TQ2_0", (256,), block)
+        expected = np.zeros(256, dtype=np.float32)
+        expected[0] = 2.0
+        expected[32] = -2.0
+        expected[128] = 2.0
+        np.testing.assert_array_equal(values, expected)
+
+    def test_tq1_0_all_positive(self):
+        # 全 +1 时 qs 字节是 0xFF（定点 ceil(242*256/243)），qh 字节是 253
+        block = _encode_tq1_0([1] * 256, 1.0)
+        values = self._dequant("TQ1_0", (256,), block)
+        np.testing.assert_array_equal(values, np.ones(256, dtype=np.float32))
+
+    def test_tq1_0_digit_major_order(self):
+        trits = [0] * 256
+        trits[0] = 1      # qs 32 字节组：digit 0，byte 0
+        trits[33] = -1    # digit 1，byte 1
+        trits[200] = 1    # 16 字节组：160 + 2*16 + 8
+        trits[241] = 1    # qh：240 + 0*4 + 1
+        block = _encode_tq1_0(trits, 2.0)
+        values = self._dequant("TQ1_0", (256,), block)
+        expected = np.zeros(256, dtype=np.float32)
+        expected[0] = 2.0
+        expected[33] = -2.0
+        expected[200] = 2.0
+        expected[241] = 2.0
+        np.testing.assert_array_equal(values, expected)
+
+    def test_tq_block_metadata(self):
+        from aetherflow.gguf import GGML_TYPES
+
+        self.assertEqual(GGML_TYPES["TQ1_0"], (34, 256, 54))
+        self.assertEqual(GGML_TYPES["TQ2_0"], (35, 256, 66))
 
     def test_q2_k(self):
         block = struct.pack("<16s64see", bytes([0x11]) * 16, bytes([0xE4]) * 64, 1.0, 0.0)

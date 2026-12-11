@@ -19,10 +19,18 @@
 一维，所以 ``info.shape`` 存的是 ``dims[::-1]``，``tensor()`` 直接按它 reshape。
 
 **只做能逐元素对上的解码。** F32 / F16 / BF16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 /
-Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K 解成 float32（fp8 不在
-GGUF 里）；I8 / I16 / I32 / I64 原样返回整数；F64 原样返回。IQ 系（格点码本）、
-TQ 系（三值）与 v1 头显式拒绝——不认识的码本"猜一个"会安静地给出错权重，
+Q8_0 / Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K / TQ1_0 / TQ2_0 解成
+float32（fp8 不在 GGUF 里）；I8 / I16 / I32 / I64 原样返回整数；F64 原样返回。
+IQ 系（格点码本）与 v1 头显式拒绝——不认识的码本"猜一个"会安静地给出错权重，
 比读不出来更糟。
+
+**TQ 系是三值量化。** TQ1_0 / TQ2_0（BitNet b1.58 用的 1.58 bit 格式）每块
+256 个权重，取值 ``{-1, 0, +1}`` 乘一个 f16 缩放。它们的位序不是"字节内相邻"：
+上游按 **digit-major** 解码——同一字节的第 0 位先落到输出 ``[m]``，第 1 位落到
+``[m+32]``，依此类推。按相邻位解码不会报错，只是把权重整体打乱，所以这里逐行
+照抄上游循环的顺序，而不是按直觉写。TQ1_0 的 base-3 还是**定点**表示
+（``q = Σ xi·3^(4-n)`` 存成 ``ceil(q·256/243)``），用 ``% 3`` 拆开会得到另一组
+值——这是它必须照抄上游而不是"看起来等价"的又一个例子。
 
 **先校验后读。** 头部长度、字符串长度、数组元素数、张量字节范围全部在切片之前
 检查；解析失败的错误里带具体字段（哪个张量、哪个偏移、期望多少字节）。
@@ -96,6 +104,8 @@ GGML_TYPES: Dict[str, Tuple[int, int, int]] = {
     "I64": (27, 1, 8),
     "F64": (28, 1, 8),
     "BF16": (30, 1, 2),
+    "TQ1_0": (34, 256, 54),
+    "TQ2_0": (35, 256, 66),
 }
 
 _BY_ID: Dict[int, str] = {spec[0]: name for name, spec in GGML_TYPES.items()}
@@ -128,6 +138,8 @@ _BLOCK_LAYOUT: Dict[str, List[Tuple[str, object]]] = {
     ],
     "Q6_K": [("ql", ("u1", 128)), ("qh", ("u1", 64)), ("scales", ("i1", 16)), ("d", "<f2")],
     "Q8_K": [("d", "<f4"), ("qs", ("i1", 256)), ("bsums", ("<i2", 16))],
+    "TQ1_0": [("qs", ("u1", 48)), ("qh", ("u1", 4)), ("d", "<f2")],
+    "TQ2_0": [("qs", ("u1", 64)), ("d", "<f2")],
 }
 
 _BLOCK_DTYPE: Dict[str, np.dtype] = {
@@ -347,6 +359,65 @@ def _dq_q6_k(raw: bytes, count: int) -> np.ndarray:
     return out.reshape(-1)
 
 
+_POW3 = np.array([1, 3, 9, 27, 81], dtype=np.uint32)
+
+
+def _tq1_trit(columns: np.ndarray, digit: int) -> np.ndarray:
+    """TQ1_0 的一个 trit：``((byte·3^digit mod 256)·3 >> 8) - 1``。
+
+    乘法在 uint8 里回绕，把目标 digit 顶到最高位；``(·3) >> 8`` 再把它读出来。
+    这是上游定点 base-3 的逆运算，用 ``% 3`` 拆会得到另一组值。
+    """
+    q = (columns.astype(np.uint32) * _POW3[digit]) & 0xFF
+    return ((q * 3) >> 8).astype(np.int32) - 1
+
+
+def _dq_tq1_0(raw: bytes, count: int) -> np.ndarray:
+    """TQ1_0：每块 256 个三值（qs 48B + qh 4B + f16 缩放）。
+
+    解码顺序是 digit-major：``qs`` 先按 32 字节一组（输出 0..160），再按 16
+    字节一组（输出 160..240）；每组内先出所有字节的 digit 0，再 digit 1。
+    ``qh`` 用同一套 base-3 分解，4 个 digit 也是 digit-major（输出 240..256）。
+    """
+    blocks = np.frombuffer(raw, dtype=_BLOCK_DTYPE["TQ1_0"], count=count)
+    qs = blocks["qs"]
+    qh = blocks["qh"]
+    d = _f16(blocks, "d")[:, 0]
+    out = np.empty((qs.shape[0], 256), dtype=np.float32)
+    index = 0
+    for digit in range(5):
+        for byte in range(32):
+            out[:, index] = _tq1_trit(qs[:, byte], digit) * d
+            index += 1
+    for digit in range(5):
+        for byte in range(16):
+            out[:, index] = _tq1_trit(qs[:, 32 + byte], digit) * d
+            index += 1
+    for digit in range(4):
+        for byte in range(4):
+            out[:, index] = _tq1_trit(qh[:, byte], digit) * d
+            index += 1
+    return out.reshape(-1)
+
+
+def _dq_tq2_0(raw: bytes, count: int) -> np.ndarray:
+    """TQ2_0：每块 256 个三值（qs 64B + f16 缩放），2 bit 码 ``w = d*(code-1)``。
+
+    同样是 digit-major：``64`` 字节分成两个 32 字节组，组内字节 ``m`` 的
+    digit ``l`` 落在 ``128*(m/32) + 32*l + (m%32)``。
+    """
+    blocks = np.frombuffer(raw, dtype=_BLOCK_DTYPE["TQ2_0"], count=count)
+    qs = blocks["qs"]
+    d = _f16(blocks, "d")[:, 0]
+    out = np.empty((qs.shape[0], 256), dtype=np.float32)
+    for byte in range(64):
+        base = (byte // 32) * 128 + (byte % 32)
+        for digit in range(4):
+            code = ((qs[:, byte].astype(np.int32) >> (2 * digit)) & 3) - 1
+            out[:, base + 32 * digit] = code * d
+    return out.reshape(-1)
+
+
 _DEQUANT = {
     "Q4_0": _dq_q4_0,
     "Q4_1": _dq_q4_1,
@@ -360,6 +431,8 @@ _DEQUANT = {
     "Q5_K": _dq_q5_k,
     "Q6_K": _dq_q6_k,
     "Q8_K": _dq_q8_k,
+    "TQ1_0": _dq_tq1_0,
+    "TQ2_0": _dq_tq2_0,
 }
 
 

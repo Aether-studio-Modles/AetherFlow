@@ -173,8 +173,9 @@ with read_gguf("model-Q4_K_M.gguf") as f:       # v2/v3，mmap 打开，按需�
 ```
 
 支持 F32 / F16 / BF16 / F64、四种整数，以及 Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 /
-Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K；IQ / TQ 系与 v1 头显式拒绝
-（DESIGN 5.348）。
+Q8_1 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_K，还有三值的 TQ1_0 / TQ2_0
+（BitNet b1.58 的 1.58 bit 格式，按上游 digit-major 位序解码）；IQ 系与 v1 头
+显式拒绝（DESIGN 5.348）。
 
 ### 导出成 HF 目录
 

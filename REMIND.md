@@ -5385,6 +5385,31 @@ test_weights + test_llama_lora` 142 tests OK，ruff 通过。
 `test_profiler + test_telemetry + test_events + test_trace` 80 tests OK（3 skip），
 ruff 通过。
 
+## GGUF 三值量化：TQ1_0 / TQ2_0 解码（2026-12-11）
+
+**动机**：GGUF 入口此前只认主流 ggml 块，TQ 系（BitNet b1.58 的 1.58 bit 格式）
+与 IQ 系一起被显式拒绝。TQ 的块结构比 IQ 的格点码本小得多，先补这一档；IQ 需要
+成体系的码本表，没有可靠来源时宁可不做。
+
+**做法**（`gguf.py`）：
+- 类型表加 `TQ1_0 (34, 256, 54)`、`TQ2_0 (35, 256, 66)`，块布局分别是
+  `qs[48]+qh[4]+f16` 与 `qs[64]+f16`（导入期的 itemsize 断言自动核对）。
+- `_dq_tq2_0`：2 bit 码 `w = d*(code-1)`；`_dq_tq1_0`：定点 base-3 的 trit
+  `((byte*3^n mod 256)*3)>>8 - 1`，qs 的 48 字节先按 32 字节组、再按 16 字节组，
+  qh 的 4 字节跟同一编码。
+- 顺序照抄上游的 **digit-major**：字节 `m` 的 digit `l` 落在
+  `128*(m//32)+32*l+(m%32)`，不是相邻位置。按直觉写成相邻位不会报错，只会把
+  权重整体打乱——所以解码循环与上游逐行对应，测试也按这个索引手算期望。
+
+**边界**：
+- IQ 系（格点码本）仍拒绝；没有拿真实 BitNet / llama.cpp 产物做端到端对拍，
+  只有块级逐元素手算。
+- TQ1_0 的编码只在测试里用于造块，产品侧只读不写。
+
+**验证**：`tests.test_gguf` 49 tests OK（新增 5 条）：TQ2_0 全正、TQ2_0
+digit-major 混排、TQ1_0 全正（0xFF/253 的特判）、TQ1_0 digit-major 混排、块元数据。
+回归 `test_gguf + test_hf_fused + test_llama + test_weights` 162 tests OK，ruff 通过。
+
 
 
 
