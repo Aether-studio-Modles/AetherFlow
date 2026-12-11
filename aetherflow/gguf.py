@@ -808,9 +808,9 @@ _METADATA_BOOL = 7
 _METADATA_STRING = 8
 _METADATA_ARRAY = 9
 
-#: 能写出来的类型。量化编码只做最常用的两种；K-quant 的编码器依赖逐块缩放
-#: 优化，没有可靠实现前不写。
-_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0")
+#: 能写出来的类型。K-quant 只做 Q6_K（结构最简单的 6 bit 块）；Q4_K 的编码
+#: 器依赖块内缩放/最小值的搜索，没有可靠实现前不写。
+_WRITABLE_TYPES = ("F32", "F16", "Q8_0", "Q4_0", "Q6_K")
 
 
 def _encode_string(text: str) -> bytes:
@@ -887,6 +887,57 @@ def _quantize_q4_0(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _quantize_q6_k(value: np.ndarray) -> bytes:
+    """Q6_K 编码：256 元素一块，16 个 16 元素子块各一个 int8 缩放 + 一个 f16 全局 d。
+
+    码点 ``q = round(x / (d·sc)) + 32`` 夹到 0..63；``d`` 取"最大子块步长 / 127"，
+    保证子块缩放落在 int8 内。布局与 :func:`_dq_q6_k` 逐字节对应：每个半块
+    128 元素里，段 0/1 的低 4 位占 ``ql`` 前 32 字节、段 2/3 占后 32 字节，
+    高 2 位按段号压在 ``qh`` 的 0/2/4/6 位。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"Q6_K 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    n_blocks = blocks.shape[0]
+    sub = blocks.reshape(n_blocks, 16, 16)
+    sub_amax = np.max(np.abs(sub), axis=2)
+    scales_f = sub_amax / 31.0
+    max_scale = np.max(scales_f, axis=1)
+    d = np.where(max_scale > 0.0, max_scale / 127.0, 0.0)
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    scales = np.clip(np.round(scales_f / safe[:, None]), 1, 127).astype(np.int8)
+    codes = np.clip(
+        np.round(sub / (safe[:, None, None] * scales[:, :, None])) + 32, 0, 63
+    ).astype(np.uint8)
+    q = codes.reshape(n_blocks, 256)
+
+    ql = np.zeros((n_blocks, 128), dtype=np.uint8)
+    qh = np.zeros((n_blocks, 64), dtype=np.uint8)
+    for half in range(2):
+        part = q[:, half * 128 : (half + 1) * 128]
+        s0 = part[:, 0:32]
+        s1 = part[:, 32:64]
+        s2 = part[:, 64:96]
+        s3 = part[:, 96:128]
+        ql[:, half * 64 : half * 64 + 32] = (s0 & 0xF) | ((s2 & 0xF) << 4)
+        ql[:, half * 64 + 32 : (half + 1) * 64] = (s1 & 0xF) | ((s3 & 0xF) << 4)
+        qh[:, half * 32 : (half + 1) * 32] = (
+            ((s0 >> 4) & 3)
+            | (((s1 >> 4) & 3) << 2)
+            | (((s2 >> 4) & 3) << 4)
+            | (((s3 >> 4) & 3) << 6)
+        )
+    out = np.zeros(n_blocks, dtype=_BLOCK_DTYPE["Q6_K"])
+    out["ql"] = ql
+    out["qh"] = qh
+    out["scales"] = scales
+    out["d"] = d16
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -960,6 +1011,8 @@ class GGUFWriter:
             return _quantize_q8_0(value)
         if type_name == "Q4_0":
             return _quantize_q4_0(value)
+        if type_name == "Q6_K":
+            return _quantize_q6_k(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:
