@@ -31,7 +31,7 @@ _GUARD = nccl.available() and _gpu_count() >= 2
 
 @unittest.skipUnless(_GUARD, "需要 NCCL 与至少两张卡")
 class TestZero3OverNccl(unittest.TestCase):
-    def _run_workers(self, extra_env):
+    def _run_workers(self, extra_env, world_size=2):
         worker = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "_nccl_zero3_worker.py"
         )
@@ -43,13 +43,13 @@ class TestZero3OverNccl(unittest.TestCase):
             {
                 "AF_MASTER_ADDR": "127.0.0.1",
                 "AF_MASTER_PORT": str(port),
-                "AF_WORLD_SIZE": "2",
+                "AF_WORLD_SIZE": str(world_size),
             }
         )
         base_env.update(extra_env)
         procs = []
         try:
-            for rank in range(2):
+            for rank in range(world_size):
                 env = dict(base_env)
                 env["AF_RANK"] = str(rank)
                 procs.append(
@@ -88,6 +88,12 @@ class TestZero3OverNccl(unittest.TestCase):
 
     def test_device_save_load(self):
         self._run_workers({"AF_ZERO3_DEVICE": "1", "AF_ZERO3_RESUME": "1"})
+
+    def test_hsdp_four_ranks(self):
+        """world=4、每卡 2 进程：两个 2-rank 分片组 + 组间梯度同步。"""
+        self._run_workers(
+            {"AF_ZERO3_DEVICE": "1", "AF_ZERO3_RANKS4": "1"}, world_size=4
+        )
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 """子进程 worker：一个 rank 用真实 NCCL 跑 ``Zero3Rank`` / ``HybridShardRank`` 的一步。
 
 - ``AF_ZERO3_DEVICE=1``：参数放显存（cupy），走设备常驻路径；
-- ``AF_ZERO3_HSDP=1``：用 ``HybridShardRank``（shard_size = world，等价一组）。
+- ``AF_ZERO3_HSDP=1``：用 ``HybridShardRank``（shard_size = world，等价一组）；
+- ``AF_ZERO3_RANKS4=1``：world=4、每卡 2 进程（``device=rank % 2``），
+  ``HybridShardRank(shard_size=2)`` 验证 2+2 分组与组间同步。
 """
 
 import os
@@ -18,7 +20,11 @@ from aetherflow.train.zero3 import Zero3Rank  # noqa: E402
 
 
 def main() -> None:
-    coll = NcclDeviceCollective.from_env()
+    env_rank = int(os.environ["AF_RANK"])
+    ranks4 = os.environ.get("AF_ZERO3_RANKS4") == "1"
+    coll = NcclDeviceCollective.from_env(
+        device=env_rank % 2 if ranks4 else None
+    )
     rank, world = coll.rank, coll.world_size
     if os.environ.get("AF_ZERO3_DEVICE") == "1":
         import cupy as cp
@@ -30,7 +36,8 @@ def main() -> None:
 
     base = xp.arange(16, dtype=xp.float32).reshape(4, 4)
     factory = lambda table: SGD(table, lr=0.1)  # noqa: E731
-    if os.environ.get("AF_ZERO3_HSDP") == "1":
+    hsdp = os.environ.get("AF_ZERO3_HSDP") == "1" or ranks4
+    if hsdp:
         from aetherflow.train.hybrid_shard import HybridShardRank
 
         zero = HybridShardRank(
@@ -38,7 +45,7 @@ def main() -> None:
             factory,
             rank=rank,
             world_size=world,
-            shard_size=world,
+            shard_size=2 if ranks4 else world,
             collective=coll,
         )
     else:
@@ -66,8 +73,10 @@ def main() -> None:
         return
 
     zero.step({"w": xp.full((4, 4), float(rank + 1), dtype=xp.float32)})
+    # 全局平均梯度 = 所有 rank 的 (rank+1) 平均
+    mean_grad = sum(rank + 1 for rank in range(world)) / world
     want = np.arange(16, dtype=np.float32).reshape(4, 4) - 0.1 * np.full(
-        (4, 4), (world + 1) / 2, dtype=np.float32
+        (4, 4), mean_grad, dtype=np.float32
     )
     np.testing.assert_allclose(
         to_host(zero.materialize()["w"]), want, rtol=1e-5, atol=1e-6

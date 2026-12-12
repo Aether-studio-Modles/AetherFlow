@@ -5665,6 +5665,11 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：`replica_size > 1` 的组间同步代码已写，但双卡（shard=2 / replica=1）
 无法真机验证；4+ rank 的 2+2 分组未验证。
 
+**补**：`tests.test_nccl_zero3.test_hsdp_four_ranks` 已写 world=4 用例——
+每卡 2 进程（`device=rank % 2`）、`HybridShardRank(shard_size=2)`，期望
+"组内分片 + 组间平均"与全局平均梯度一致。它把 2+2 分组的 split 与组间同步
+一起验掉，**待双 A800 真机跑**（2026-12-12 当天机器端口不可达，未执行）。
+
 ## Zero3 设备存档 / 续训闭环（2026-12-12）
 
 **动机**：设备常驻模式之前 `load_state` 显式拒绝，存档与续训只能回主机。
