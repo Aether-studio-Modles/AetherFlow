@@ -5831,6 +5831,16 @@ Invalid __global__ read of size 4 bytes
 下一步就在 `ew_bin` 的 launch 处打印输入指针与 `buffers` 里对应数组的 `.data.ptr`，
 看两者是否一致；若不一致，就能直接定位到 `_shared_view`/`Arena` 的地址计算。
 
+**2026-12-12 launch 点定位**：`ew_bin` 的调用在
+`backends/device_elementwise.py:614`（`_binary_kernel`）：`lhs/rhs/out` 都是
+cupy 数组，`kernel((grid,), (block,), (lhs, rhs, out, np.int64(n)))`，cupy 的
+`Function.__call__` 取各自的 `.data.ptr`。其中 `out = cp.empty_like(tensor)`
+在**arena 分配器**下分配（capture 期间），`lhs/rhs` 是 shared 缓冲（默认分配器）。
+sanitizer 显示**读**越界（不是写），所以嫌疑在 `lhs/rhs` 的指针，而不是 arena
+的 `out`。下一步：在 614 行前打印 `lhs.data.ptr/rhs.data.ptr/out.data.ptr` 与
+`self._arena` 的 chunk 地址，跑 device 1 的 capture 对比。这需要临时改
+`device_elementwise.py`（跑完回滚）。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
