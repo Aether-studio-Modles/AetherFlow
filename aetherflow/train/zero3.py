@@ -382,11 +382,20 @@ class Zero3Rank:
     # -- 存档 ---------------------------------------------------------
 
     def shard_state(self) -> Dict[str, Any]:
-        """本 rank 的存档内容：步数 + 超参 + 本块参数 + 本块槽位。"""
+        """本 rank 的存档内容：步数 + 超参 + 本块参数 + 本块槽位。
+
+        带上 ``layout`` 与 ``plan``，这样 ``load_state()`` 直接能装（与
+        ``save_shard`` 写出的 npz 元数据是同一种布局描述）。
+        """
         state = self._optimizer.state_dict()
         return {
             "rank": self._rank,
             "world_size": self._world_size,
+            "layout": "elements",
+            "plan": {
+                name: [list(self._plan[name][0]), self._plan[name][2]]
+                for name in self._order
+            },
             "step": state["step"],
             "hyper": state["hyper"],
             "params": {
@@ -469,11 +478,6 @@ class Zero3Rank:
 
     def _apply_state(self, state: Mapping[str, Any], source: str) -> None:
         """校验并装载一份分片状态；先在副本上校验完再提交。"""
-        if self._xp is not np:
-            raise RuntimeError(
-                "设备常驻的 Zero3Rank 暂不支持 load_state：槽位装载还没设备化；"
-                "请先在主机模式装载，再迁到设备"
-            )
         layout = state.get("layout")
         if layout is None:
             # ``shard_state()`` 的输出不带 layout；按它的键反推，别让按名
@@ -521,7 +525,7 @@ class Zero3Rank:
                 "块布局变了，装进去会错位"
             )
         params: Dict[str, np.ndarray] = {
-            name: np.array(array, copy=True)
+            name: self._xp.asarray(array)
             for name, array in dict(state["params"]).items()
         }
         if set(params) != set(self._order):

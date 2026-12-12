@@ -61,7 +61,10 @@ class TestZero3OverNccl(unittest.TestCase):
                     )
                 )
             codes = [proc.wait(timeout=120) for proc in procs]
-            outputs = [proc.stdout.read().decode() for proc in procs]
+            outputs = [
+                proc.stdout.read().decode() + proc.stderr.read().decode()
+                for proc in procs
+            ]
         finally:
             for proc in procs:
                 if proc.poll() is None:
@@ -82,6 +85,9 @@ class TestZero3OverNccl(unittest.TestCase):
 
     def test_hsdp_device(self):
         self._run_workers({"AF_ZERO3_DEVICE": "1", "AF_ZERO3_HSDP": "1"})
+
+    def test_device_save_load(self):
+        self._run_workers({"AF_ZERO3_DEVICE": "1", "AF_ZERO3_RESUME": "1"})
 
 
 if __name__ == "__main__":

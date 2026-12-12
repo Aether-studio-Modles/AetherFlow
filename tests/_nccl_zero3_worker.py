@@ -54,6 +54,17 @@ def main() -> None:
         to_host(zero.materialize()["w"]), np.arange(16, dtype=np.float32).reshape(4, 4)
     )
 
+    if os.environ.get("AF_ZERO3_RESUME") == "1":
+        saved = zero.shard_state()
+        zero.step({"w": xp.full((4, 4), float(rank + 1), dtype=xp.float32)})
+        zero.load_state(saved)
+        np.testing.assert_array_equal(
+            to_host(zero.materialize()["w"]),
+            np.arange(16, dtype=np.float32).reshape(4, 4),
+        )
+        print("OK", flush=True)
+        return
+
     zero.step({"w": xp.full((4, 4), float(rank + 1), dtype=xp.float32)})
     want = np.arange(16, dtype=np.float32).reshape(4, 4) - 0.1 * np.full(
         (4, 4), (world + 1) / 2, dtype=np.float32

@@ -5665,6 +5665,26 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：`replica_size > 1` 的组间同步代码已写，但双卡（shard=2 / replica=1）
 无法真机验证；4+ rank 的 2+2 分组未验证。
 
+## Zero3 设备存档 / 续训闭环（2026-12-12）
+
+**动机**：设备常驻模式之前 `load_state` 显式拒绝，存档与续训只能回主机。
+
+**做法**：
+- `_apply_state` 去掉设备拒绝，参数分片用 `self._xp.asarray` 装载；槽位由
+  `Optimizer._prepare_state_dict` 按 `array_module` 转成设备数组（本来就支持）。
+- 顺手修一个配套缺口：`shard_state()` 输出补 `layout: "elements"` 与 `plan`，
+  否则 `load_state()` 认不出它是分片状态（`save_shard` 写的 npz 元数据一直有
+  这两项，直接拿 `shard_state()` 的 dict 却没有）。
+
+**验证**：
+- `tests.test_zero3` + `tests.test_hybrid_shard` 29 tests OK。
+- `tests.test_nccl_zero3` 4 tests OK：新增 `test_device_save_load`
+  （`AF_ZERO3_DEVICE=1` + `AF_ZERO3_RESUME=1`），双 A800 上"存 → 走一步 →
+  装回"后参数与存档前逐位一致。
+
+**边界**：存档仍是 D2H 落盘（npz），没有设备直写；跨 world_size 续训仍走
+`shard_io.resume_shard`。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，
