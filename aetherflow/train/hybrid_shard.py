@@ -74,10 +74,20 @@ class HybridShardRank:
         self._replica_size = world_size // shard_size
         self._shard_id = rank % shard_size
         self._replica_id = rank // shard_size
-        members = [
-            self._replica_id * shard_size + index for index in range(shard_size)
-        ]
-        self._group = GroupCollective(collective, members, rank)
+        self._global = collective
+        # 支持 split 的传输层（NcclDeviceCollective）直接拆出组内子通信子，
+        # 带宽按组大小；否则退回"全局集合 + 取段"的参考实现（带宽按全局）。
+        self._uses_split = callable(getattr(collective, "split", None))
+        if self._uses_split:
+            self._group = collective.split(
+                color=self._replica_id, key=self._shard_id
+            )
+        else:
+            members = [
+                self._replica_id * shard_size + index
+                for index in range(shard_size)
+            ]
+            self._group = GroupCollective(collective, members, rank)
         self._zero = Zero3Rank(
             params,
             factory,
@@ -134,8 +144,17 @@ class HybridShardRank:
     def step(
         self, grads: Mapping[str, np.ndarray], *, reduction: str = "mean"
     ) -> None:
-        """按全局平均梯度更新本组本分片。"""
-        self._zero.step(grads, reduction=reduction)
+        """组内 reduce_scatter 出分片梯度，组间 all_reduce 后按全局平均更新。"""
+        hook = self._sync_replicas if self._uses_split else None
+        self._zero.step(grads, reduction=reduction, before_update=hook)
+
+    def _sync_replicas(self, local: Mapping[str, Any]) -> None:
+        """跨复制组把各分片梯度求和再取平均；``replica_size == 1`` 时是空操作。"""
+        if self._replica_size <= 1:
+            return
+        for piece in local.values():
+            self._global.all_reduce(piece, op="sum")
+            piece /= float(self._replica_size)
 
     # -- 存档 ---------------------------------------------------------
 

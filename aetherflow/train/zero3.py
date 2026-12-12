@@ -336,8 +336,19 @@ class Zero3Rank:
             checked[name] = array
         return checked
 
-    def step(self, grads: Mapping[str, np.ndarray], *, reduction: str = "mean") -> None:
-        """每个参数 ReduceScatter 出本块的梯度，只更新本块分片。"""
+    def step(
+        self,
+        grads: Mapping[str, np.ndarray],
+        *,
+        reduction: str = "mean",
+        before_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        """每个参数 ReduceScatter 出本块的梯度，只更新本块分片。
+
+        ``before_update`` 在 ReduceScatter 之后、优化器更新之前收到
+        ``{name: 本块梯度}``——HSDP 用它做组间副本同步（跨组 all_reduce），
+        这样更新公式看到的是全局平均梯度。
+        """
         if reduction not in ("mean", "sum"):
             raise ValueError(f"reduction 必须是 mean / sum，收到 {reduction!r}")
         if self._collective is None:
@@ -362,6 +373,8 @@ class Zero3Rank:
             if reduction == "mean":
                 reduced = reduced / float(self._world_size)
             local[name] = reduced
+        if before_update is not None:
+            before_update(local)
         self._optimizer.step(local)
         # 参数变了，之前拼回来的副本立刻过期：留着就是两份真相。
         self._cache.clear()

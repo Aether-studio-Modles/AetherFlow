@@ -5644,6 +5644,27 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：HSDP 的带宽仍按全局（`GroupCollective` 是正确性优先的参考实现，
 要省带宽得用 `ncclCommSplit` 的子组 comm）；4+ rank 的 2+2 分组未真机验证。
 
+## HSDP 省带宽：split 子组 + 组间同步（2026-12-12）
+
+**动机**：`GroupCollective` 的全局带宽是参考实现；HSDP 的目标是组内分片只走
+组内带宽，组间复制再单独同步。
+
+**做法**：
+- `HybridShardRank` 检测 base 是否有 `split`：有就
+  `collective.split(color=replica_id, key=shard_id)` 拆出组内子通信子喂
+  `Zero3Rank`（带宽按组），没有就退回 `GroupCollective`。
+- `Zero3Rank.step` 加 `before_update(local)` 回调（reduce_scatter 之后、优化器
+  更新之前）；`HybridShardRank._sync_replicas` 用它跨复制组 `all_reduce` 每个
+  分片并除以 `replica_size`，让优化器看到全局平均梯度。
+
+**验证**：
+- `tests.test_zero3` + `tests.test_hybrid_shard` 29 tests OK（主机路径不变）。
+- `tests.test_nccl_zero3` 3 tests OK：`test_hsdp_device` 在双 A800 上走 split
+  子组（此时 `replica_size=1`，组间同步是空操作），一步结果与主机期望一致。
+
+**边界**：`replica_size > 1` 的组间同步代码已写，但双卡（shard=2 / replica=1）
+无法真机验证；4+ rank 的 2+2 分组未验证。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，
