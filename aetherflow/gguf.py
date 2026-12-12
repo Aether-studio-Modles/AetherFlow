@@ -820,6 +820,8 @@ _WRITABLE_TYPES = (
     "Q5_K",
     "Q2_K",
     "Q3_K",
+    "TQ1_0",
+    "TQ2_0",
 )
 
 
@@ -1222,6 +1224,81 @@ def _quantize_q3_k(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _quantize_tq2_0(value: np.ndarray) -> bytes:
+    """TQ2_0 编码：256 个三值/块，``w = d*(code-1)``，``d = max|x|``。
+
+    码点是 digit-major：``qs`` 的字节 ``m`` 的 digit ``l`` 对应元素
+    ``128·g + 32·l + m``（``g = m//32``）。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"TQ2_0 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1)
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    codes = np.clip(np.round(blocks / safe[:, None]) + 1, 0, 2).astype(np.uint8)
+    grid = codes.reshape(count, 2, 4, 32)
+    qs = np.zeros((count, 64), dtype=np.uint8)
+    for digit in range(4):
+        qs[:, :32] |= grid[:, 0, digit, :] << (2 * digit)
+        qs[:, 32:] |= grid[:, 1, digit, :] << (2 * digit)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["TQ2_0"])
+    out["qs"] = qs
+    out["d"] = d16
+    return out.tobytes()
+
+
+def _encode_tq1_byte(vals: np.ndarray, digits: int) -> np.ndarray:
+    """把 ``digits`` 个 trit 打包成一个 TQ1_0 字节（定点 base-3 的正向）。"""
+    q = np.zeros(vals[0].shape, dtype=np.int64)
+    for value in vals:
+        q = q * 3 + (value + 1)
+    if digits == 4:
+        q = q * 3  # qh 的 4 个 digit 整体左移一位
+    return ((q * 256 + 242) // 243).astype(np.uint8)
+
+
+def _quantize_tq1_0(value: np.ndarray) -> bytes:
+    """TQ1_0 编码：256 个三值/块，``qs[48] + qh[4] + f16 d``。
+
+    布局与 :func:`_dq_tq1_0` 的 digit-major 对应：``qs`` 前 32 字节每字节 5 个
+    trit（元素 ``digit·32 + m``），后 16 字节每字节 5 个（``160 + digit·16 + m``），
+    ``qh`` 每字节 4 个（``240 + digit·4 + m``）。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"TQ1_0 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1)
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    trits = np.clip(np.round(blocks / safe[:, None]), -1, 1).astype(np.int64)
+    qs = np.zeros((count, 48), dtype=np.uint8)
+    for m in range(32):
+        qs[:, m] = _encode_tq1_byte(
+            [trits[:, digit * 32 + m] for digit in range(5)], 5
+        )
+    for m in range(16):
+        qs[:, 32 + m] = _encode_tq1_byte(
+            [trits[:, 160 + digit * 16 + m] for digit in range(5)], 5
+        )
+    qh = np.zeros((count, 4), dtype=np.uint8)
+    for m in range(4):
+        qh[:, m] = _encode_tq1_byte(
+            [trits[:, 240 + digit * 4 + m] for digit in range(4)], 4
+        )
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["TQ1_0"])
+    out["qs"] = qs
+    out["qh"] = qh
+    out["d"] = d16
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1305,6 +1382,10 @@ class GGUFWriter:
             return _quantize_q2_k(value)
         if type_name == "Q3_K":
             return _quantize_q3_k(value)
+        if type_name == "TQ1_0":
+            return _quantize_tq1_0(value)
+        if type_name == "TQ2_0":
+            return _quantize_tq2_0(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:

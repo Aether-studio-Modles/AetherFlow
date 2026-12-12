@@ -5538,21 +5538,23 @@ test_zero3_train` 159 tests OK，ruff 通过。
   `_k4_scale_min` 的逆）；Q5_K（Q4_K 的块结构 + 一位 `qh`，码点 0..31，组内
   low/high 是**交错**排版，与 Q4_K 的前后分段不同）；Q2_K（16 个 16 元素子块，
   4 bit 缩放 + 4 bit 最小值，2 bit 码）；Q3_K（3 bit 有符号码 -4..3 + `hmask`，
-  6 bit 缩放按"正侧 /3、负侧 /4"取步长，12 字节 scales 是 `_q3_scales` 的逆）。
+  6 bit 缩放按"正侧 /3、负侧 /4"取步长，12 字节 scales 是 `_q3_scales` 的逆）；
+  TQ1_0 / TQ2_0（三值，`d = max|x|`，digit-major 编码；TQ1_0 的 qs/qh 用定点
+  base-3 打包，与解码器的 `ceil(q·256/243)` 互逆）。
 - 元数据：bool / u32 / i32 / f32 / string / string 数组 / int 数组；dims 按
   ggml 的 `ne[0]` 序（numpy shape 反转）；数据区与每个张量 offset 按
   alignment 对齐。
 
 **边界**：
-- TQ / IQ 的**编码器**没写：它们要码本与定点编码，没有可靠实现前不写。
+- IQ 的**编码器**没写：它们要成体系的码本表，没有可靠来源不做。
 - 只写 v2 / v3，不写 v1。
 - 没有和 llama.cpp 的 `gguf` 工具对拍，只有自己读回。
 
-**验证**：`tests.test_gguf_write` 17 tests OK：F32/F16 逐位往返、元数据类型
-往返、Q8_0/Q4_0/Q6_K/Q4_K/Q5_K/Q2_K/Q3_K 误差上界、各量化类型的全零块、
-多维形状、alignment=64、非法类型 / 维度 / 块大小 / 重复名 / 坏 alignment 的
-拒绝面。回归 `test_gguf_write + test_gguf + test_weights` 143 tests OK，ruff
-通过。
+**验证**：`tests.test_gguf_write` 20 tests OK：F32/F16 逐位往返、元数据类型
+往返、Q8_0/Q4_0/Q6_K/Q4_K/Q5_K/Q2_K/Q3_K/TQ1_0/TQ2_0 的误差上界、各量化类型
+的全零块、多维形状、alignment=64、非法类型 / 维度 / 块大小 / 重复名 / 坏
+alignment 的拒绝面。回归 `test_gguf_write + test_gguf + test_weights` 146
+tests OK，ruff 通过。
 
 ## 专家权重迁移：`migrate_experts`（2026-12-11）
 
