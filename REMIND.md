@@ -5757,6 +5757,15 @@ device 1 上跑，arena 的中间缓冲会落在 device 0，预热 kernel 在 de
 就会 illegal）。查法：在 `capture` 前打印 `cp.cuda.Device().id` 与 Arena 的
 分配设备，或在 rank1 上单独 capture 一张图（不建 NCCL）确认是否仍崩。
 
+**2026-12-12 追加（关键）**：
+- 单进程 `cp.cuda.Device(1).use()` + `CudaBackend.capture` 崩，确认与 NCCL 无关；
+- **纯 cupy 在 device 1 上 `begin_capture/end_capture` 正常**（`[0,0,0,0]`），
+  所以是项目代码的 device 绑定问题，不是 cupy/驱动。
+- 下一步：查 `CudaBackend` 的 `Arena`（`memory.py` 的 `_alloc` 用哪个设备分配）、
+  `_resident` 与 `_op_constant` 缓存是否在 device 0 上创建后被 device 1 的
+  capture 复用。修法大概率是"capture 前把与设备相关的缓存清掉，或按设备键"。**设备态在非 0 设备上不可用，是"设备态多卡"的真正根因；修好它之前，
+设备态 overlap 的真机验证没有意义。**
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
