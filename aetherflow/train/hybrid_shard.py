@@ -148,13 +148,20 @@ class HybridShardRank:
         hook = self._sync_replicas if self._uses_split else None
         self._zero.step(grads, reduction=reduction, before_update=hook)
 
-    def _sync_replicas(self, local: Mapping[str, Any]) -> None:
-        """跨复制组把各分片梯度求和再取平均；``replica_size == 1`` 时是空操作。"""
+    def _sync_replicas(self, local: Mapping[str, Any]) -> Mapping[str, Any]:
+        """跨复制组把各分片梯度求和再取全局平均；``replica_size == 1`` 时原样返回。
+
+        全局 ``all_reduce`` 会把**每个复制组里的每一份**都加起来：组内
+        ReduceScatter 已经得到组内平均，全局和等于 ``replica_size × Σ组``，
+        再除以全局 world（``replica_size × shard_size``）才是全局平均。
+        """
         if self._replica_size <= 1:
-            return
-        for piece in local.values():
+            return local
+        scaled: dict = {}
+        for name, piece in local.items():
             self._global.all_reduce(piece, op="sum")
-            piece /= float(self._replica_size)
+            scaled[name] = piece / float(self._world_size)
+        return scaled
 
     # -- 存档 ---------------------------------------------------------
 

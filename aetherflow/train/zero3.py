@@ -374,7 +374,9 @@ class Zero3Rank:
                 reduced = reduced / float(self._world_size)
             local[name] = reduced
         if before_update is not None:
-            before_update(local)
+            replaced = before_update(local)
+            if replaced is not None:
+                local = replaced
         self._optimizer.step(local)
         # 参数变了，之前拼回来的副本立刻过期：留着就是两份真相。
         self._cache.clear()

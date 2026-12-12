@@ -72,7 +72,7 @@ class TestZero3OverNccl(unittest.TestCase):
                 for pipe in (proc.stdout, proc.stderr):
                     if pipe is not None:
                         pipe.close()
-        self.assertEqual(codes, [0, 0], outputs)
+        self.assertEqual(codes, [0] * world_size, outputs)
         for out in outputs:
             self.assertIn("OK", out)
         return outputs
@@ -90,9 +90,18 @@ class TestZero3OverNccl(unittest.TestCase):
         self._run_workers({"AF_ZERO3_DEVICE": "1", "AF_ZERO3_RESUME": "1"})
 
     def test_hsdp_four_ranks(self):
-        """world=4、每卡 2 进程：两个 2-rank 分片组 + 组间梯度同步。"""
+        """world=4、每卡 2 进程：两个 2-rank 分片组 + 组间梯度同步。
+
+        NCCL 2.32 默认禁止多个 rank 共用同一张卡，必须显式打开
+        ``NCCL_MULTI_RANK_GPU_ENABLE``。
+        """
         self._run_workers(
-            {"AF_ZERO3_DEVICE": "1", "AF_ZERO3_RANKS4": "1"}, world_size=4
+            {
+                "AF_ZERO3_DEVICE": "1",
+                "AF_ZERO3_RANKS4": "1",
+                "NCCL_MULTI_RANK_GPU_ENABLE": "1",
+            },
+            world_size=4,
         )
 
 

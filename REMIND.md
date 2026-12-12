@@ -5690,6 +5690,28 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：存档仍是 D2H 落盘（npz），没有设备直写；跨 world_size 续训仍走
 `shard_io.resume_shard`。
 
+## 4-rank 2+2 分组：真机验证（2026-12-12）
+
+**做法**：
+- `tests._nccl_zero3_worker` 加 `AF_ZERO3_RANKS4=1`：每卡 2 进程
+  （`device=rank % 2`），`HybridShardRank(shard_size=2, world_size=4)`。
+- 修正 `_sync_replicas` 的系数：全局 `all_reduce` 会把**每个复制组里的每一份**
+  都加起来，而组内 ReduceScatter 已经得到组内平均，所以最后除以的是**全局
+  world**（`replica_size × shard_size`），不是 `replica_size`；第一版按
+  replica 除，结果整体大 2 倍（梯度 5 而不是 2.5）。
+- `Zero3Rank.step` 的 `before_update` 回调现在可以返回新 dict 替换 `local`，
+  不依赖数组的原地 `/=语义（诊断时发现切片赋值对 `local` 里的引用不生效）。
+
+**验证**：
+- `tests.test_nccl_zero3` 5 tests OK：`test_hsdp_four_ranks` 在双 A800 上
+  4 进程、2+2 分组，一步 SGD 与全局平均梯度 `(1+2+3+4)/4` 一致。
+- NCCL 2.32 默认禁止多 rank 共用同一 GPU，跑 4 进程必须
+  `NCCL_MULTI_RANK_GPU_ENABLE=1`；否则 `ncclCommInitRank` 报 invalid usage。
+- 主机回归 `test_zero3 + test_hybrid_shard` 29 OK。
+
+**边界**：每卡 2 进程是共享 GPU 的验证形态（没有 MPS，性能不具参考性）；
+真实部署仍是每卡 1 进程。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，
