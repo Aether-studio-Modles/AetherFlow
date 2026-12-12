@@ -5732,6 +5732,24 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 优先）；设备态 DDP 的 CUDA graph 缓冲 + NCCL 问题仍未修，所以"设备态 + 多卡"
 目前不可用。
 
+## 设备态 DDP + NCCL 的调研记录（2026-12-12）
+
+网上调研到的同类问题：
+- vLLM issue #46253：跨节点 CUDA graph capture 在 `capture_end` 报 illegal
+  memory access，根因是 **NCCL 的 host-staged all-reduce 被捕获进 graph 分段**。
+- PyTorch 论坛 199366：PyTorch cudagraph + NCCL all_reduce 直接失败。
+- 结论：CUDA graph 与 NCCL 有已知兼容性坑——NCCL 集合调用不是"捕获安全"的
+  kernel，被 capture 或与 capture 状态交错时会以 illegal address 暴露。
+
+本项目的失败形态：capture **之后**的 `ncclAllReduce` 在 `synchronize` 处崩，
+与上述"捕获期间"的形态不完全一样。已试的规避都无效：
+- 复制到普通缓冲（避开 graph mempool）；
+- capture 后 `cp.cuda.get_current_stream().synchronize()`。
+
+下一步的最小复现：world=2、先 `backend.capture` 一张无关小图并 replay，再对
+两个 cupy 数组做裸 `NcclDeviceCollective.all_reduce`；若也崩，就能把问题从
+Trainer 缩小到"CudaBackend 的 capture 改变了 NCCL 可用的流/状态"。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
