@@ -5741,14 +5741,21 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 - 结论：CUDA graph 与 NCCL 有已知兼容性坑——NCCL 集合调用不是"捕获安全"的
   kernel，被 capture 或与 capture 状态交错时会以 illegal address 暴露。
 
-本项目的失败形态：capture **之后**的 `ncclAllReduce` 在 `synchronize` 处崩，
-与上述"捕获期间"的形态不完全一样。已试的规避都无效：
-- 复制到普通缓冲（避开 graph mempool）；
-- capture 后 `cp.cuda.get_current_stream().synchronize()`。
+本项目的失败形态（2026-12-12 新证据）：**最小复现把问题从"NCCL 调用"挪到了
+`CudaBackend.capture` 本身**。world=2、先 `NcclDeviceCollective.from_env()` 再
+capture 一张无关小图（`add(x, x)`）：
 
-下一步的最小复现：world=2、先 `backend.capture` 一张无关小图并 replay，再对
-两个 cupy 数组做裸 `NcclDeviceCollective.all_reduce`；若也崩，就能把问题从
-Trainer 缩小到"CudaBackend 的 capture 改变了 NCCL 可用的流/状态"。
+- rank0（device 0）：capture 成功，replay 得到 `[2,2,2,2]`；
+- rank1（device 1）：在 `backend.py:788 stream.synchronize()`（预热后）报
+  `cudaErrorIllegalAddress`，连 `captured` 都没打印。
+
+所以不是 NCCL allreduce 的问题，而是"**device 1 上的 CUDA graph capture**"
+本身失败（rank0 成功）。此前所有针对 NCCL 的规避（复制缓冲、capture 后同步）
+无效，原因就是它们打错了目标。下一步要查 `CudaBackend.capture` 里 Arena 分配器
+是否绑定在"创建时的设备"（如果 `CudaBackend` 在 device 0 上构造、capture 在
+device 1 上跑，arena 的中间缓冲会落在 device 0，预热 kernel 在 device 1 上读
+就会 illegal）。查法：在 `capture` 前打印 `cp.cuda.Device().id` 与 Arena 的
+分配设备，或在 rank1 上单独 capture 一张图（不建 NCCL）确认是否仍崩。
 
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
