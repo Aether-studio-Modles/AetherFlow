@@ -5809,6 +5809,28 @@ kernel 执行**"：kernel 编译加载、cuBLAS workspace、常量 H2D 这些冷
 事件；或者给 `NcclComm.all_reduce` 显式传 replay 的流（`stream=plan.stream.ptr`）。
 两条都未实施/未验证——设备态多卡目前仍不可用，主机态多卡可用且有测试。
 
+**2026-12-12 compute-sanitizer 证据（关键）**：单进程 device 1 直接 capture，
+`compute-sanitizer --tool memcheck` 报：
+
+```
+Invalid __global__ read of size 4 bytes
+    at ew_bin+0x480
+    Address 0x7fcc28a00000 is out of bounds
+    and is 6,488,064 bytes before the nearest allocation
+```
+
+`ew_bin` 是逐元素二元 kernel（`add`）。**输入指针指向了比最近分配低 6.4 MB 的
+地址**——不是竞争、不是 NCCL，是 **kernel 的输入/输出指针算错了**。`execute`
+（默认分配器）在同设备上正常，只有 `capture`（`set_allocator(Arena)` + 捕获流）
+出错，所以嫌疑集中在：
+1. `_prepare_plan` / `_shared_view` 的指针偏移计算；
+2. `Arena._take` 返回的地址与 `cupy.cuda.MemoryPointer` 的视图；
+3. `_functions` 缓存的 module 按设备键问题（若 module 在 device 0 编译、device 1
+   launch，参数列表可能错位——但 sanitizer 显示的是越界读而非非法指令）。
+
+下一步就在 `ew_bin` 的 launch 处打印输入指针与 `buffers` 里对应数组的 `.data.ptr`，
+看两者是否一致；若不一致，就能直接定位到 `_shared_view`/`Arena` 的地址计算。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
