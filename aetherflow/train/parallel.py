@@ -865,10 +865,11 @@ class DistributedDataParallel:
                 f"{type(collective).__name__} 没有这个声明。要么换成主机态 "
                 "Trainer，要么接入 NCCL / RCCL"
             )
-        if trainer.device_state and bucket_bytes:
+        if trainer.device_state and bucket_bytes and not overlap:
             raise ValueError(
                 "设备态下不支持主机侧拼桶（没有通用的设备拼接），"
-                f"请传 bucket_bytes=0，收到 {bucket_bytes}"
+                f"请传 bucket_bytes=0，收到 {bucket_bytes}；"
+                "开 overlap 时 bucket_bytes 只用于分桶计划，不拼缓冲"
             )
         if trainer.device_state and threads != 1:
             raise ValueError(
@@ -887,17 +888,12 @@ class DistributedDataParallel:
                 "ReduceScatter，再经过本层会把梯度归约两次"
             )
         if overlap:
-            if trainer.device_state:
-                raise ValueError(
-                    "overlap 只支持主机态：设备态的反向是整图 capture / replay，"
-                    "没有「桶就绪」的时刻"
-                )
             if threads != 1:
                 raise ValueError(
                     "overlap 用单线程按桶序提交（集合调用必须各 rank 同序），"
                     f"请传 threads=1，收到 {threads}"
                 )
-            if not bucket_bytes:
+            if not bucket_bytes and not trainer.device_state:
                 raise ValueError(
                     "overlap 需要合并成少量大桶才有收益：分桶反向会按桶数"
                     "重算共同前缀，bucket_bytes=0（逐参数一桶）会把计算量放大"
@@ -1021,6 +1017,16 @@ class DistributedDataParallel:
         collective 原地归约。
         """
         if self._device_state:
+            if self.overlap:
+                # 桶回调里已经对设备数组原地归约过（sum）；这里只补平均，
+                # 不再走第二遍集合调用。
+                if self.reduction == "mean":
+                    world = float(self.world_size)
+                    for name in grads:
+                        grads[name][...] = grads[name] / world
+                return (
+                    self._user_hook(grads) if self._user_hook is not None else grads
+                )
             return self._reduce_device_grads(grads)
         if self._pipeline is not None:
             return self._finish_overlap(grads)
@@ -1064,6 +1070,12 @@ class DistributedDataParallel:
         self, names: Sequence[str], arrays: Mapping[str, Any]
     ) -> None:
         """Trainer 的桶完成回调：把这一桶立刻交给后台归约。"""
+        if self._device_state:
+            # 设备态：NCCL 原地归约（异步提交在通信流上），下一桶的 replay
+            # 与这次传输重叠；结果由 ``_reduce_grads`` 统一取平均。
+            for value in arrays.values():
+                self.collective.all_reduce(value)
+            return
         if self._pipeline is None:
             raise RuntimeError(
                 "桶回调发生在 step 之外：pipeline 已关闭（是不是直接调用了 "

@@ -5690,6 +5690,29 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：存档仍是 D2H 落盘（npz），没有设备直写；跨 world_size 续训仍走
 `shard_io.resume_shard`。
 
+## 设备态反向重叠（2026-12-12，真机未通）
+
+**做法**：
+- `Trainer.enable_bucket_overlap` 去掉设备态拒绝：`_prepare_device` 里对每桶
+  反向图 capture（共享 bwd 输入缓冲），`_step_device_whole` 逐桶 replay，桶一
+  算完就回调。
+- `DistributedDataParallel(overlap=True)` 放开设备态：`_on_bucket_ready` 在
+  设备态直接 `collective.all_reduce(value)`（NCCL 原地、异步提交），
+  `_reduce_grads` 只补平均、不再重复归约；`bucket_bytes` 在设备态只用于分桶
+  计划，不拼缓冲。
+
+**验证**：
+- 主机模拟（`_SimDeviceBackend` + 注册的 `_SimArray`）：设备态分桶与整图参数
+  逐位一致、DDP 设备态 overlap 与整图一致。`tests.test_ddp` 44 tests OK。
+- **真机（双 A800 + CUDA capture + NCCL）未通**：两进程脚本在 rank1 报
+  `CUDA_ERROR_ILLEGAL_ADDRESS`、rank0 无输出。已排除"没切设备"（脚本里已
+  `cp.cuda.Device(coll.device).use()`）；怀疑桶图 replay 的流与 NCCL 的默认流
+  不一致，或桶图共享缓冲的指针在 capture 后被重排。下一轮用单桶 + 单进程
+  先定位最小失败面。
+
+**边界**：设备态 overlap 的主机模拟正确，**真机 CUDA 路径未验证**，不能据此
+宣称"设备态重叠已可用"。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：

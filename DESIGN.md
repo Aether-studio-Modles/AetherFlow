@@ -21645,10 +21645,11 @@ mma 片段形状不同（天数 16×16×32、C500 16×16×16），这部分各�
 **事实三：`overlap` 恒为 False 是准确声明，但要读对它的主语。**
 
 - `CollectiveSupport.overlap` 声明的是"**设备态**集合调用能否与反向计算
-  交错"。设备态反向是整图 capture / replay，执行器没有"某个参数（桶）梯度
-  就绪"的时刻，`Trainer.enable_bucket_overlap` 在设备态显式抛
-  `ValueError("设备态不支持分桶反向：capture / replay 是整图")`。既然没有可
-  提交的窗口，声明 False 是对的。
+  交错"。2026-12-12 起设备态**支持**分桶反向：`Trainer.enable_bucket_overlap`
+  在设备态不再抛错，每桶一张 capture 图、桶算完即回调；
+  `DistributedDataParallel(overlap=True)` 在设备态把桶直接交给设备侧
+  collective 原地归约，`bucket_bytes` 只用于分桶计划、不拼缓冲。声明仍为
+  False 的原因变成了"这是 DDP 的开关（5.302），不是传输层的能力声明"。
 - 早先的 docstring / reason 写成"执行器同步、切卡串行，进程内没有重叠窗口"
   "计算/通信重叠仍未实现"，把"设备态没有"说成了"完全没有"，与 5.302 的事实
   矛盾。本次改为点名主语：设备态没有；主机态桶间并发在

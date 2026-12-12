@@ -580,6 +580,7 @@ class Trainer:
         # 分桶反向：设置后每桶一张独立反向图，桶算完就回调（数据并行据此
         # "桶就绪即发"地提交归约）。默认 None，单步行为逐位不变。
         self._bucket_bwd: Optional[List[Any]] = None
+        self._bucket_plans: Optional[List[Any]] = None
         self._on_bucket_ready: Optional[Callable[..., None]] = None
         if segments is None:
             # 只有 chosen 参与反向：其余输出在构图期就被剪掉，而不是喂零种子。
@@ -653,8 +654,6 @@ class Trainer:
         """
         if self.host_module is not None:
             raise RuntimeError("主机模块模式不支持分桶反向：反向由模块自己完成")
-        if self.device_state:
-            raise ValueError("设备态不支持分桶反向：capture / replay 是整图")
         if self._trainable_names != self._param_names:
             raise ValueError(
                 "分桶反向要求全部参数可训练：冻结参数没有梯度，桶覆盖检查"
@@ -763,6 +762,7 @@ class Trainer:
         self._plan = None
         self._bwd = None
         self._bucket_bwd = None
+        self._bucket_plans = None
         self._on_bucket_ready = None
         self._host_stale = False
         self._trainable_names = store.names
@@ -1218,11 +1218,25 @@ class Trainer:
 
         # 反向图读的是前向刚写好的那批数据缓冲，不必再拷一遍。
         seeds = {**self._dev_data, **self._dev_params, **self._dev_seeds}
-        result = self._bwd_plan.run_device(seeds)
-        if self._update(
-            {name: result["d" + name] for name in self._trainable}, weight=weight
-        ):
-            self._copy_master_to_resident()
+        if self._bucket_plans is not None:
+            # 分桶：逐桶 replay，桶一算完就回调（数据并行归约在回调里发起，
+            # 与下一桶的 replay 重叠——归约在通信线程/独立流上推进）。
+            grads: Dict[str, Any] = {}
+            for group, plan in self._bucket_plans:
+                result = plan.run_device(seeds)
+                part = {name: result["d" + name] for name in group}
+                grads.update(part)
+                if self._on_bucket_ready is not None:
+                    self._on_bucket_ready(group, part)
+            if self._update(grads, weight=weight):
+                self._copy_master_to_resident()
+        else:
+            result = self._bwd_plan.run_device(seeds)
+            if self._update(
+                {name: result["d" + name] for name in self._trainable},
+                weight=weight,
+            ):
+                self._copy_master_to_resident()
         self.steps += 1
         self._host_stale = True
         return loss
@@ -1266,6 +1280,24 @@ class Trainer:
             if name in bwd_declared
         }
         bwd = backend.capture(self._bwd, bwd_inputs, shared_buffers=bwd_inputs)
+
+        # 设备态的分桶反向：每桶一张 capture 图，共享同一组参数/数据缓冲。
+        # 与整图反向数值相同（同样的 vjp 与顺序），桶越多共同的链式路径重算越多。
+        self._bucket_plans = None
+        if self._bucket_bwd is not None:
+            plans = []
+            for group, graph in self._bucket_bwd:
+                declared = {value.name for value in graph.inputs}
+                part_inputs = {
+                    name: buf
+                    for name, buf in bwd_inputs.items()
+                    if name in declared
+                }
+                plan = backend.capture(
+                    graph, part_inputs, shared_buffers=part_inputs
+                )
+                plans.append((list(group), plan))
+            self._bucket_plans = plans
 
         self.optimizer.rebind({name: master[name] for name in self._trainable})
         self._dev_params = dev_params

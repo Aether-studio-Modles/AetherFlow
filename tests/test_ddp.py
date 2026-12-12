@@ -41,6 +41,8 @@ from aetherflow.train import (
     mse,
 )
 
+from aetherflow.train._arrays import register_array_module
+
 
 def _parallel(funcs):
     """让若干 rank 并发执行各自的闭包（集合调用会互相等待）。"""
@@ -986,6 +988,131 @@ class TestBucketOverlap(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             trainer.enable_bucket_overlap([list(store.names)], lambda *_: None)
+
+
+class _SimArray(np.ndarray):
+    """测试用的"设备数组"：numpy 子类，靠注册让 ``array_module`` 认出来。"""
+
+
+class _SimOps:
+    ndarray = np.ndarray
+    asarray = staticmethod(np.asarray)
+    asnumpy = staticmethod(np.asarray)
+    zeros_like = staticmethod(np.zeros_like)
+    sqrt = staticmethod(np.sqrt)
+    array = staticmethod(np.array)
+
+
+register_array_module(lambda arr: isinstance(arr, _SimArray), _SimOps)
+
+
+class _SimCapturePlan:
+    def __init__(self, graph):
+        self.graph = graph
+
+    def run_device(self, feed):
+        return ReferenceBackend().execute(self.graph, feed)
+
+
+class _SimDeviceBackend:
+    """主机模拟的 capture 后端：plan 用参考后端执行，验证设备态分桶的数值。"""
+
+    def capture(self, graph, inputs, shared_buffers=None):
+        return _SimCapturePlan(graph)
+
+    def to_array(self, value):
+        return np.asarray(value).view(_SimArray)
+
+    def to_host(self, value):
+        return np.asarray(value)
+
+    def execute(self, graph, inputs):
+        return ReferenceBackend().execute(graph, inputs)
+
+
+class TestDeviceBucketOverlap(unittest.TestCase):
+    """设备态分桶：每桶一张 capture 图，数值与整图设备态逐位相同。"""
+
+    def _store(self):
+        return ParameterStore(
+            {
+                f"p{i}": np.full((4, 4), 0.1 * (i + 1), np.float32)
+                for i in range(6)
+            }
+        )
+
+    def _batch(self):
+        rng = np.random.default_rng(7)
+        return {
+            "x": rng.standard_normal((4, 4)).astype(np.float32),
+            "target": rng.standard_normal((4, 4)).astype(np.float32),
+        }
+
+    def test_device_buckets_match_whole_graph(self):
+        graph = _many_param_graph(6)
+        batch = self._batch()
+
+        whole_store = self._store()
+        whole = Trainer(
+            graph,
+            whole_store,
+            SGD(whole_store.arrays(), lr=0.1),
+            backend=_SimDeviceBackend(),
+            device_state=True,
+        )
+        whole.step(batch)
+
+        part_store = self._store()
+        part = Trainer(
+            graph,
+            part_store,
+            SGD(part_store.arrays(), lr=0.1),
+            backend=_SimDeviceBackend(),
+            device_state=True,
+        )
+        seen = []
+        part.enable_bucket_overlap(
+            [[f"p{i}"] for i in range(6)],
+            lambda group, _grads: seen.append(list(group)),
+        )
+        part.step(batch)
+
+        for name in whole_store.names:
+            np.testing.assert_array_equal(part.store[name], whole_store[name])
+        self.assertEqual(len(seen), 6)
+
+    def test_ddp_device_overlap_matches_whole_graph(self):
+        graph = _many_param_graph(6)
+        batch = self._batch()
+
+        want_store = self._store()
+        want = Trainer(
+            graph,
+            want_store,
+            SGD(want_store.arrays(), lr=0.1),
+            backend=_SimDeviceBackend(),
+            device_state=True,
+        )
+        want.step(batch)
+
+        store = self._store()
+        trainer = Trainer(
+            graph,
+            store,
+            SGD(store.arrays(), lr=0.1),
+            backend=_SimDeviceBackend(),
+            device_state=True,
+        )
+        ddp = DistributedDataParallel(
+            trainer,
+            _DeviceCollective(rank=0, world_size=1, inplace=True),
+            bucket_bytes=0,
+            threads=1,
+            overlap=True,
+        )
+        ddp.step(batch)
+        for name in want_store.names:
+            np.testing.assert_array_equal(store[name], want_store[name])
 
 
 class TestLaunch(unittest.TestCase):
