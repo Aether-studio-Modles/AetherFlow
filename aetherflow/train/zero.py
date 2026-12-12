@@ -946,3 +946,10 @@ class NcclDeviceCollective:
         if self.world_size == 1:
             return
         self.comm.synchronize()
+
+    def split(self, *, color: int, key: int) -> "NcclDeviceCollective":
+        """按 ``color`` 拆出子组 collective（同色 rank 一组，``key`` 组内序号）。"""
+        if self.world_size == 1:
+            raise ValueError("world_size=1 没有可拆的组")
+        child = self.comm.split(color=color, key=key)
+        return NcclDeviceCollective(child, device=self.device)

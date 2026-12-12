@@ -690,6 +690,11 @@ class TestDeviceCollectivePassthrough(unittest.TestCase):
         with self.assertRaises(ValueError):
             coll.recv(np.zeros(2, np.float32), src=0)
 
+    def test_split_needs_world(self):
+        coll = self._collective()
+        with self.assertRaises(ValueError):
+            coll.split(color=0, key=0)
+
 
 if __name__ == "__main__":
     unittest.main()

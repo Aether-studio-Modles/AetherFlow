@@ -5567,6 +5567,27 @@ HSDP 缺 `all_gather` / `reduce_scatter` / `broadcast`。
 `nvidia-smi topo -m` 显示两卡连接是 `PHB`（PCIe host bridge，Gen4 x16），所以
 P2P 走的是 PCIe P2P，不是 NVLink。
 
+## 子组通信：ncclCommSplit（2026-12-12）
+
+**动机**：HSDP 的组视图在主机侧是"全局 all_gather 再取段"，带宽按全局；设备侧
+需要真正的组内通信子。
+
+**做法**：
+- `nccl._bind` 注册 `ncclCommSplit`（`hasattr` 检查），`NcclComm.split(color, key)`
+  用 `_from_handle` 造子 comm，rank / world_size 用 `ncclCommUserRank` /
+  `ncclCommCount` 查回。
+- `NcclDeviceCollective.split(color, key)` 返回子 collective；world=1 拒绝。
+
+**验证**：
+- `tests.test_nccl` 46 tests OK（+1 条 world=1 的 split 拒绝面）。
+- 双 A800 真机：两 rank 各以 `color=rank` split，得到 1-rank 子组
+  （`child.rank=0 / child.world_size=1`），子组 `all_reduce` 与本地值一致。
+  **注意**：真正的分组数学（2+2 两组）需要 4 rank，双卡只能验证接口与
+  1-rank 组；主机侧 `GroupCollective` 的 4 rank 分组语义已有测试覆盖。
+
+**边界**：设备侧 HSDP（`Zero3Rank` + 子组 comm）还没有端到端接线；4+ rank 的
+split 分组未真机验证。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

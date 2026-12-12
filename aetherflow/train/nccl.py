@@ -280,6 +280,12 @@ def _bind(lib: Any) -> None:
             vp, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, vp, vp,
         ]
         getattr(lib, name).restype = ctypes.c_int
+    if hasattr(lib, "ncclCommSplit"):
+        # NCCL 2.18+：color 相同的 rank 组成子组，key 是组内序号；config 传 NULL。
+        lib.ncclCommSplit.argtypes = [
+            vp, ctypes.c_int, ctypes.c_int, ctypes.POINTER(vp), vp,
+        ]
+        lib.ncclCommSplit.restype = ctypes.c_int
     lib.ncclGroupStart.argtypes = []
     lib.ncclGroupStart.restype = ctypes.c_int
     lib.ncclGroupEnd.argtypes = []
@@ -859,6 +865,50 @@ class NcclComm:
         """``with comm.group():`` 把多个集合调用合成一次提交。"""
         self._check_comm()
         return NcclGroup(self)
+
+    def split(self, *, color: int, key: int) -> "NcclComm":
+        """按 ``color`` 拆分 communicator：同色的 rank 组成新组，``key`` 是组内序号。
+
+        需要 NCCL 2.18+（``ncclCommSplit``）；拆出的子组 rank / world_size 用
+        ``ncclCommUserRank`` / ``ncclCommCount`` 查回来。子组是一个独立
+        通信子，之后对它的集合调用只发生在组内——HSDP 的"组内分片"就靠它把
+        带宽从全局降到组大小。
+        """
+        self._check_comm()
+        if not hasattr(self.lib, "ncclCommSplit"):
+            raise NcclUnavailable(
+                f"{self.name} 没有 ncclCommSplit：子组拆分需要 NCCL 2.18+"
+            )
+        for label, value in (("color", color), ("key", key)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{label} 必须是 int，收到 {value!r}")
+        if key < 0:
+            raise ValueError(f"key 必须 >= 0，得到 {key}")
+        if not hasattr(self.lib, "ncclCommCount") or not hasattr(
+            self.lib, "ncclCommUserRank"
+        ):
+            raise NcclUnavailable(
+                f"{self.name} 缺 ncclCommCount / ncclCommUserRank，拆完查不到组信息"
+            )
+        handle = ctypes.c_void_p()
+        _check(
+            self.lib.ncclCommSplit(
+                self.handle, int(color), int(key), ctypes.byref(handle),
+                ctypes.c_void_p(0),
+            ),
+            "ncclCommSplit",
+        )
+        count = ctypes.c_int()
+        rank = ctypes.c_int()
+        _check(self.lib.ncclCommCount(handle, ctypes.byref(count)), "ncclCommCount")
+        _check(
+            self.lib.ncclCommUserRank(handle, ctypes.byref(rank)),
+            "ncclCommUserRank",
+        )
+        return self._from_handle(
+            self.lib, self.name, self.vendor, handle,
+            int(rank.value), int(count.value),
+        )
 
     def synchronize(self) -> None:
         """等当前流上的集合调用完成。
