@@ -822,6 +822,7 @@ _WRITABLE_TYPES = (
     "Q3_K",
     "TQ1_0",
     "TQ2_0",
+    "IQ4_NL",
 )
 
 
@@ -1299,6 +1300,31 @@ def _quantize_tq1_0(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _quantize_iq4_nl(value: np.ndarray) -> bytes:
+    """IQ4_NL 编码：32 个元素/块，``w = d * kvalues[code]``。
+
+    ``d = max|x| / 127``（码本最大绝对值），每个元素取码本里最近的项；字节
+    ``j`` 的低半字节放元素 ``j``、高半字节放 ``j+16``，与 ``_dq_iq4_nl`` 同序。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"IQ4_NL 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1) / float(np.max(np.abs(_IQ4NL)))
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    scaled = blocks / safe[:, None]
+    diff = np.abs(scaled[:, :, None] - _IQ4NL[None, None, :])
+    codes = np.argmin(diff, axis=2).astype(np.uint8)
+    qs = codes[:, :16] | (codes[:, 16:] << 4)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["IQ4_NL"])
+    out["d"] = d16
+    out["qs"] = qs
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1386,6 +1412,8 @@ class GGUFWriter:
             return _quantize_tq1_0(value)
         if type_name == "TQ2_0":
             return _quantize_tq2_0(value)
+        if type_name == "IQ4_NL":
+            return _quantize_iq4_nl(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:
