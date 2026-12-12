@@ -5588,6 +5588,22 @@ P2P 走的是 PCIe P2P，不是 NVLink。
 **边界**：设备侧 HSDP（`Zero3Rank` + 子组 comm）还没有端到端接线；4+ rank 的
 split 分组未真机验证。
 
+## 设备侧 Zero3 端到端：`Zero3Rank` 接 NCCL（2026-12-12）
+
+**动机**：`Zero3Rank` 之前只在 `LoopbackWorld` 上验证；设备侧 collective 补齐
+后，要在真机 NCCL 上验证"分片 → all_gather → 反向 reduce_scatter → 更新"这条链。
+
+**做法**：不改 `Zero3Rank`——`NcclDeviceCollective` 接受主机数组（内部一次
+H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑；设备常驻
+（零往返）优化留给后续。
+
+**验证**：新增 `tests/test_nccl_zero3.py`（`skipUnless` NCCL + ≥2 卡）：两个
+子进程各占一卡，`Zero3Rank` 的一步与"全局平均梯度"下的全参数 SGD 对拍一致，
+`materialize` 拼回完整参数。**双 A800 真机通过**。
+
+**边界**：通信走主机往返（H2D/D2H），不是设备常驻；HSDP 的 replica 组拆分
+（`split`）还没接进 `Zero3Rank`。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，
