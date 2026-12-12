@@ -5766,6 +5766,24 @@ device 1 上跑，arena 的中间缓冲会落在 device 0，预热 kernel 在 de
   capture 复用。修法大概率是"capture 前把与设备相关的缓存清掉，或按设备键"。**设备态在非 0 设备上不可用，是"设备态多卡"的真正根因；修好它之前，
 设备态 overlap 的真机验证没有意义。**
 
+**2026-12-12 最终定位（关键差异）**：
+同一进程、device 1 上，**先 `backend.execute(graph, ...)` 跑一次逐节点执行，
+再 `backend.capture(...)` → capture 成功**（`[2,2,2,2]`）。而直接 capture 会在
+`backend.py:788 stream.synchronize()` 崩。
+
+所以不是设备绑定/缓存键，而是"**capture 的预热是这条非阻塞流上的首次
+kernel 执行**"：kernel 编译加载、cuBLAS workspace、常量 H2D 这些冷启动动作
+在捕获流上第一次跑时非法；先在默认流上跑一次（`execute`）就没事。
+
+修法候选（都未实施/未验证）：
+1. 把 `capture` 里的预热 `run_device` 从 `with stream:` 挪到默认流，再让捕获流
+   等一个事件；
+2. 或在 `capture` 开头先做一次"默认流冷启动"（与 `execute` 等价的一轮）；
+3. 或按设备键缓存已完成的冷启动状态，多卡时每个设备各自冷启动一次。
+
+**设备态在非 0 设备上依然不可用**；主机态多卡已由 `test_ddp_nccl` /
+`test_nccl_zero3` 覆盖。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
