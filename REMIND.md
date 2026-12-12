@@ -5704,14 +5704,18 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **验证**：
 - 主机模拟（`_SimDeviceBackend` + 注册的 `_SimArray`）：设备态分桶与整图参数
   逐位一致、DDP 设备态 overlap 与整图一致。`tests.test_ddp` 44 tests OK。
-- **真机（双 A800 + CUDA capture + NCCL）未通**：两进程脚本在 rank1 报
-  `CUDA_ERROR_ILLEGAL_ADDRESS`、rank0 无输出。已排除"没切设备"（脚本里已
-  `cp.cuda.Device(coll.device).use()`）；怀疑桶图 replay 的流与 NCCL 的默认流
-  不一致，或桶图共享缓冲的指针在 capture 后被重排。下一轮用单桶 + 单进程
-  先定位最小失败面。
+- **真机（双 A800 + CUDA capture + NCCL）未通**：先试 `overlap=False` 的设备态
+  DDP（既有的整图路径），在 `_reduce_device_grads` 的
+  `collective.all_reduce(value, op="mean")` → `nccl.synchronize()` 处报
+  `cudaErrorIllegalAddress`；rank0 同样无输出。这说明问题**不在本次的分桶改动**，
+  而在"设备态 capture 的梯度缓冲 + NCCL 默认流"这条既有路径上（此前从未真机
+  验证过）。已排除"没切设备"（脚本里已 `cp.cuda.Device(coll.device).use()`）。
+  下一步：单进程 world=1 走 `_LocalComm` 复现不了；需要 world=2 且先确认
+  `CudaBackend` 的梯度缓冲是 cupy 数组、其流与 `NcclComm._stream_ptr(None)` 的
+  关系，再决定是显式传流还是把 capture/replay 固定到默认流。
 
 **边界**：设备态 overlap 的主机模拟正确，**真机 CUDA 路径未验证**，不能据此
-宣称"设备态重叠已可用"。
+宣称"设备态重叠已可用"；而且真机失败点在既有设备态 DDP 路径上，先修那条。
 
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
