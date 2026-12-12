@@ -209,7 +209,10 @@ def _q5_codes(blocks: np.ndarray) -> np.ndarray:
 
 def _dq_q5_0(raw: bytes, count: int) -> np.ndarray:
     b = np.frombuffer(raw, dtype=_BLOCK_DTYPE["Q5_0"], count=count)
-    return (_q5_codes(b).astype(np.float32) * _f16(b, "d")).reshape(-1)
+    # Q5_0 的 5 bit 码是有符号偏移码：ggml 解成 (q-16)*d；Q5_1 才是 q*d+m。
+    return (
+        (_q5_codes(b).astype(np.float32) - 16.0) * _f16(b, "d")
+    ).reshape(-1)
 
 
 def _dq_q5_1(raw: bytes, count: int) -> np.ndarray:
@@ -823,6 +826,9 @@ _WRITABLE_TYPES = (
     "TQ1_0",
     "TQ2_0",
     "IQ4_NL",
+    "Q5_0",
+    "Q5_1",
+    "Q8_1",
 )
 
 
@@ -1325,6 +1331,89 @@ def _quantize_iq4_nl(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _pack_q5_bits(codes: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
+    """Q5_0 / Q5_1 的 5 bit 码 → ``(qs[16], qh[4])``。
+
+    ``qs`` 低半字节放元素 0..15 的低 4 位、高半字节放 16..31；``qh`` 的
+    uint32 bit ``j`` 是元素 ``j`` 的第 5 位（j=0..31）。
+    """
+    count = codes.shape[0]
+    qs = ((codes[:, :16] & 0xF) | ((codes[:, 16:] & 0xF) << 4)).astype(np.uint8)
+    word = np.zeros(count, dtype=np.uint32)
+    for j in range(32):
+        word |= ((codes[:, j] >> 4) & 1).astype(np.uint32) << j
+    qh = np.stack(
+        [((word >> (8 * k)) & 0xFF) for k in range(4)], axis=1
+    ).astype(np.uint8)
+    return qs, qh
+
+
+def _quantize_q5_0(value: np.ndarray) -> bytes:
+    """Q5_0 编码：32 元素/块，``w = (q-16)*d``，``d = max|x|/16``。"""
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"Q5_0 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1) / 16.0
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    codes = np.clip(np.round(blocks / safe[:, None]) + 16, 0, 31).astype(np.int32)
+    qs, qh = _pack_q5_bits(codes)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q5_0"])
+    out["d"] = d16
+    out["qh"] = qh
+    out["qs"] = qs
+    return out.tobytes()
+
+
+def _quantize_q5_1(value: np.ndarray) -> bytes:
+    """Q5_1 编码：32 元素/块，``w = q*d + m``，``d = (max-min)/31``、``m = min``。"""
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"Q5_1 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    count = blocks.shape[0]
+    lo = np.min(blocks, axis=1)
+    hi = np.max(blocks, axis=1)
+    d = (hi - lo) / 31.0
+    d16 = d.astype(np.float16)
+    m16 = lo.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    m32 = m16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    codes = np.clip(
+        np.round((blocks - m32[:, None]) / safe[:, None]), 0, 31
+    ).astype(np.int32)
+    qs, qh = _pack_q5_bits(codes)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q5_1"])
+    out["d"] = d16
+    out["m"] = m16
+    out["qh"] = qh
+    out["qs"] = qs
+    return out.tobytes()
+
+
+def _quantize_q8_1(value: np.ndarray) -> bytes:
+    """Q8_1 编码：与 Q8_0 同一套码点，``s`` 字段写 0（解码侧不参与）。"""
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 32 != 0:
+        raise ValueError(f"Q8_1 需要 32 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 32)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1) / 127.0
+    d16 = d.astype(np.float16)
+    d32 = d16.astype(np.float32)
+    safe = np.where(d32 > 0.0, d32, 1.0)
+    codes = np.clip(np.round(blocks / safe[:, None]), -127, 127).astype(np.int8)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q8_1"])
+    out["d"] = d16
+    out["s"] = np.float16(0.0)
+    out["qs"] = codes
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1414,6 +1503,12 @@ class GGUFWriter:
             return _quantize_tq2_0(value)
         if type_name == "IQ4_NL":
             return _quantize_iq4_nl(value)
+        if type_name == "Q5_0":
+            return _quantize_q5_0(value)
+        if type_name == "Q5_1":
+            return _quantize_q5_1(value)
+        if type_name == "Q8_1":
+            return _quantize_q8_1(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:

@@ -197,6 +197,33 @@ class TestWrite(unittest.TestCase):
         got = self._roundtrip({"w": (x, "IQ4_NL")})["tensors"]["w"]
         np.testing.assert_array_equal(got, np.zeros(32, dtype=np.float32))
 
+    def test_q5_0_error_bound(self):
+        rng = np.random.default_rng(10)
+        x = rng.standard_normal(64).astype(np.float32) * 2.0
+        got = self._roundtrip({"w": (x, "Q5_0")})["tensors"]["w"]
+        d = float(np.max(np.abs(x))) / 16.0
+        self.assertLessEqual(float(np.max(np.abs(got - x))), d * 0.55 + 1e-6)
+
+    def test_q5_1_error_bound(self):
+        rng = np.random.default_rng(11)
+        x = rng.standard_normal(64).astype(np.float32) * 2.0 + 5.0
+        got = self._roundtrip({"w": (x, "Q5_1")})["tensors"]["w"]
+        d = float(np.max(x) - np.min(x)) / 31.0
+        self.assertLessEqual(float(np.max(np.abs(got - x))), d * 0.55 + 1e-6)
+
+    def test_q8_1_error_bound(self):
+        rng = np.random.default_rng(12)
+        x = rng.standard_normal(64).astype(np.float32) * 2.0
+        got = self._roundtrip({"w": (x, "Q8_1")})["tensors"]["w"]
+        d = float(np.max(np.abs(x))) / 127.0
+        self.assertLessEqual(float(np.max(np.abs(got - x))), d * 0.55 + 1e-6)
+
+    def test_q5_q8_zero_block(self):
+        for name in ("Q5_0", "Q5_1", "Q8_1"):
+            x = np.zeros(32, dtype=np.float32)
+            got = self._roundtrip({"w": (x, name)})["tensors"]["w"]
+            np.testing.assert_array_equal(got, np.zeros(32, dtype=np.float32))
+
     def test_quantized_tensor_shape(self):
         x = np.arange(96, dtype=np.float32).reshape(4, 24)
         # 4x24 = 96 个元素，是 32 的整数倍，但 24 不是：量化按整体元素数切块

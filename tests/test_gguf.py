@@ -361,8 +361,9 @@ class TestQuantBlocks(unittest.TestCase):
     def test_q5_0_high_bits(self):
         block = struct.pack("<e4s16s", 1.0, bytes([0xFF, 0, 0, 0]), bytes(16))
         values = self._dequant("Q5_0", (32,), block)
-        np.testing.assert_array_equal(values[:8], [16.0] * 8)
-        np.testing.assert_array_equal(values[8:], [0.0] * 24)
+        # 5 bit 码 q=16 表示 0、q=0 表示 -16（ggml 的 (q-16)*d）
+        np.testing.assert_array_equal(values[:8], [0.0] * 8)
+        np.testing.assert_array_equal(values[8:], [-16.0] * 24)
 
     def test_q5_1(self):
         block = struct.pack("<ee4s16s", 1.0, 0.5, bytes([0xFF, 0, 0, 0]), bytes(16))
