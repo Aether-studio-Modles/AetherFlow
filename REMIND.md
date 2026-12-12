@@ -5717,6 +5717,21 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：设备态 overlap 的主机模拟正确，**真机 CUDA 路径未验证**，不能据此
 宣称"设备态重叠已可用"；而且真机失败点在既有设备态 DDP 路径上，先修那条。
 
+## 主机态 DDP + NCCL 端到端（2026-12-12）
+
+**动机**：设备态 DDP 的真机路径卡在既有 bug（见上节），先把"主机态 DDP +
+真实 NCCL + 反向分桶重叠"这条基线钉住，保证多卡至少有一条真机可用的训练路径。
+
+**验证**：新增 `tests/test_ddp_nccl.py`（`skipUnless` NCCL + 2 卡）与
+`tests/_ddp_nccl_worker.py`：两子进程各占一卡，`NcclHostCollective` +
+`DistributedDataParallel(overlap=True, bucket_bytes=128)` 跑两步，两 rank 的
+参数逐位一致。**双 A800 真机通过**（两 rank 输出 `[-0.27078795, -0.00565807,
+0.6387182]`）。
+
+**边界**：主机态每次归约一次 H2D/D2H（`NcclHostCollective` 的语义，正确性
+优先）；设备态 DDP 的 CUDA graph 缓冲 + NCCL 问题仍未修，所以"设备态 + 多卡"
+目前不可用。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
