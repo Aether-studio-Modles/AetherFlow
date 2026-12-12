@@ -909,3 +909,40 @@ class NcclDeviceCollective:
             if not on_device:
                 np.asarray(array)[...] = cp.asnumpy(buffer)
         return array
+
+    # -- 点对点 ---------------------------------------------------------
+
+    def send(self, array: Any, *, dst: int) -> None:
+        """把 ``array`` 发给 ``dst``；异步提交，不等待对端。"""
+        if self.world_size == 1:
+            raise ValueError("world_size=1 没有对端可发")
+        import cupy as cp
+
+        with cp.cuda.Device(self.device):
+            buffer, _ = self._as_device(array)
+            self.comm.send(buffer, dst=int(dst))
+
+    def recv(self, array: Any, *, src: int, sync: bool = True) -> Any:
+        """从 ``src`` 收进 ``array``。
+
+        ``sync=False`` 只发起、不等待（``with comm.group():`` 里用），调用方
+        之后自己 ``synchronize()``；主机数组在 ``sync=False`` 时不会拷回。
+        """
+        if self.world_size == 1:
+            raise ValueError("world_size=1 没有对端可收")
+        import cupy as cp
+
+        with cp.cuda.Device(self.device):
+            buffer, on_device = self._as_device(array, allocate=True)
+            self.comm.recv(buffer, src=int(src))
+            if sync:
+                self.comm.synchronize()
+                if not on_device:
+                    np.asarray(array)[...] = cp.asnumpy(buffer)
+        return array
+
+    def synchronize(self) -> None:
+        """等当前流上的集合 / P2P 调用完成。"""
+        if self.world_size == 1:
+            return
+        self.comm.synchronize()

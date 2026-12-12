@@ -5544,6 +5544,29 @@ HSDP 缺 `all_gather` / `reduce_scatter` / `broadcast`。
 
 **边界**：P2P（`ncclSend/Recv`）、子组 `ncclCommSplit`、设备态反向重叠仍未做。
 
+## 设备侧 P2P：ncclSend / ncclRecv（2026-12-12）
+
+**动机**：专家并行的 dispatch 需要设备侧点对点；此前只有主机中转的 send/recv
+模拟层，设备侧没有。
+
+**做法**：
+- `nccl._bind` 注册 `ncclSend/ncclRecv`，`NcclComm` 的 required 列表补上；
+  `NcclComm.send/recv(buf, peer)`，peer 越界或等于自己都显式拒绝。
+- `NcclDeviceCollective.send(array, dst=)` / `recv(array, src=, sync=True)`：
+  设备数组原地、主机数组一次 H2D/D2H；`sync=False` 只登记不等待，供
+  `with comm.group():` 内成对调用，组外再 `synchronize()`。
+- 语义：P2P 调用必须成对（对端在同一组里发起 recv），否则 NCCL 挂起；文档写清。
+
+**验证**：
+- `tests.test_nccl` 45 tests OK（+1 条 world=1 的 send/recv 拒绝面；假库补
+  `ncclSend/ncclRecv`，否则 `required` 检查会失败）。
+- **双 A800 真机**：两进程各占一卡，`group()` 内 send+recv 交换——rank0 收到
+  `[2,2,2,2]`、rank1 收到 `[1,1,1,1]`，与对端发送值一致。
+
+**硬件备注**：这台 A800-SXM4 ×2 的 NVLink 全部 inActive（`nvidia-smi nvlink -s`），
+`nvidia-smi topo -m` 显示两卡连接是 `PHB`（PCIe host bridge，Gen4 x16），所以
+P2P 走的是 PCIe P2P，不是 NVLink。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

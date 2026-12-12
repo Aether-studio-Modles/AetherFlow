@@ -511,6 +511,12 @@ class _FakeNcclLib:
     def ncclBroadcast(self, pointer, out, count, dtype, root, comm, stream):
         return 0
 
+    def ncclSend(self, pointer, count, dtype, peer, comm, stream):
+        return 0
+
+    def ncclRecv(self, pointer, count, dtype, peer, comm, stream):
+        return 0
+
     def ncclGroupStart(self):
         return 0
 
@@ -676,6 +682,13 @@ class TestDeviceCollectivePassthrough(unittest.TestCase):
             coll.reduce_scatter(
                 np.zeros(2, np.float32), np.zeros(2, np.float32), op="max"
             )
+
+    def test_send_recv_need_peer(self):
+        coll = self._collective()
+        with self.assertRaises(ValueError):
+            coll.send(np.zeros(2, np.float32), dst=0)
+        with self.assertRaises(ValueError):
+            coll.recv(np.zeros(2, np.float32), src=0)
 
 
 if __name__ == "__main__":

@@ -274,6 +274,12 @@ def _bind(lib: Any) -> None:
         vp, vp, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, vp, vp,
     ]
     lib.ncclBroadcast.restype = ctypes.c_int
+    # P2P：send/recv 都只有一个缓冲指针，且**必须成对出现**（否则挂起）。
+    for name in ("ncclSend", "ncclRecv"):
+        getattr(lib, name).argtypes = [
+            vp, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, vp, vp,
+        ]
+        getattr(lib, name).restype = ctypes.c_int
     lib.ncclGroupStart.argtypes = []
     lib.ncclGroupStart.restype = ctypes.c_int
     lib.ncclGroupEnd.argtypes = []
@@ -479,6 +485,8 @@ class NcclComm:
             "ncclAllReduce",
             "ncclAllGather",
             "ncclBroadcast",
+            "ncclSend",
+            "ncclRecv",
             "ncclGroupStart",
             "ncclGroupEnd",
         )
@@ -782,6 +790,68 @@ class NcclComm:
                 "ncclBroadcast",
             ),
             self._snapshot(array, "broadcast 的缓冲"),
+        )
+        return array
+
+    # -- 点对点（P2P）--------------------------------------------------
+
+    def _check_peer(self, peer: Any, label: str) -> int:
+        if isinstance(peer, bool) or not isinstance(peer, int):
+            raise TypeError(f"{label} 必须是 int，收到 {peer!r}")
+        if not 0 <= peer < self.world_size:
+            raise ValueError(f"{label}={peer} 越界：world_size={self.world_size}")
+        if peer == self.rank:
+            raise ValueError(f"{label} 不能是 rank 自己（{self.rank}）")
+        return peer
+
+    def send(
+        self,
+        array: Any,
+        *,
+        dst: int,
+        stream: Optional[int] = None,
+    ) -> None:
+        """把 ``array`` 发给 ``dst``。
+
+        **成对调用**：对端的 ``recv`` 必须在同一组里同时发起（用
+        ``with comm.group():`` 包住 send + recv），否则 NCCL 会一直等。
+        """
+        self._check_comm()
+        peer = self._check_peer(dst, "dst")
+        ptr, count, dtype = self._sizes(array, "send 的缓冲")
+        self._attempt(
+            "ncclSend",
+            lambda: _check(
+                self.lib.ncclSend(
+                    ptr, count, dtype, peer, self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclSend",
+            ),
+            None,
+        )
+
+    def recv(
+        self,
+        array: Any,
+        *,
+        src: int,
+        stream: Optional[int] = None,
+    ) -> Any:
+        """从 ``src`` 收进 ``array``（形状必须与对端发送的一致）。"""
+        self._check_comm()
+        peer = self._check_peer(src, "src")
+        ptr, count, dtype = self._sizes(array, "recv 的缓冲")
+        self._attempt(
+            "ncclRecv",
+            lambda: _check(
+                self.lib.ncclRecv(
+                    ptr, count, dtype, peer, self.handle,
+                    self._stream_ptr(stream),
+                ),
+                "ncclRecv",
+            ),
+            self._snapshot(array, "recv 的缓冲"),
         )
         return array
 
