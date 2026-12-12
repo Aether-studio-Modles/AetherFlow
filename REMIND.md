@@ -5626,6 +5626,24 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：设备常驻的存档 / 续训未做；HSDP 的 replica 组（`split`）没接进
 `Zero3Rank`；设备态反向重叠仍缺。
 
+## HSDP 设备侧：GroupCollective 支持设备数组（2026-12-12）
+
+**动机**：`GroupCollective` 用 `np.asarray` 硬编码，设备参数过不去；HSDP 的组
+视图在设备态用不了。
+
+**做法**：`group_collective.py` 的 `all_gather` / `reduce_scatter` 改用
+`_arrays.array_module` 选 `xp`，发送与接收缓冲不在同一模块时显式拒绝；
+`all_reduce` 仍转发 `base`（组间平均本来就是全局的）。
+
+**验证**：
+- `tests.test_hybrid_shard` 6 tests OK（主机路径不变）。
+- `tests.test_nccl_zero3` 3 tests OK：新增 `test_hsdp_device`
+  （`AF_ZERO3_HSDP=1` + `AF_ZERO3_DEVICE=1`），双 A800 真机上
+  `HybridShardRank(shard_size=world)` 的 materialize / step 与主机期望一致。
+
+**边界**：HSDP 的带宽仍按全局（`GroupCollective` 是正确性优先的参考实现，
+要省带宽得用 `ncclCommSplit` 的子组 comm）；4+ rank 的 2+2 分组未真机验证。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

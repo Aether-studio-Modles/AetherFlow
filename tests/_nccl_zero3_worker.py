@@ -1,6 +1,7 @@
-"""子进程 worker：一个 rank 用真实 NCCL 跑 ``Zero3Rank`` 的一步。
+"""子进程 worker：一个 rank 用真实 NCCL 跑 ``Zero3Rank`` / ``HybridShardRank`` 的一步。
 
-``AF_ZERO3_DEVICE=1`` 时参数放显存（cupy），走设备常驻路径；否则主机 numpy。
+- ``AF_ZERO3_DEVICE=1``：参数放显存（cupy），走设备常驻路径；
+- ``AF_ZERO3_HSDP=1``：用 ``HybridShardRank``（shard_size = world，等价一组）。
 """
 
 import os
@@ -28,13 +29,27 @@ def main() -> None:
         xp = np
 
     base = xp.arange(16, dtype=xp.float32).reshape(4, 4)
-    zero = Zero3Rank(
-        {"w": base},
-        lambda table: SGD(table, lr=0.1),
-        rank=rank,
-        world_size=world,
-        collective=coll,
-    )
+    factory = lambda table: SGD(table, lr=0.1)  # noqa: E731
+    if os.environ.get("AF_ZERO3_HSDP") == "1":
+        from aetherflow.train.hybrid_shard import HybridShardRank
+
+        zero = HybridShardRank(
+            {"w": base},
+            factory,
+            rank=rank,
+            world_size=world,
+            shard_size=world,
+            collective=coll,
+        )
+    else:
+        zero = Zero3Rank(
+            {"w": base},
+            factory,
+            rank=rank,
+            world_size=world,
+            collective=coll,
+        )
+
     np.testing.assert_array_equal(
         to_host(zero.materialize()["w"]), np.arange(16, dtype=np.float32).reshape(4, 4)
     )

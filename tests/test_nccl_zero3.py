@@ -80,6 +80,9 @@ class TestZero3OverNccl(unittest.TestCase):
     def test_device_resident(self):
         self._run_workers({"AF_ZERO3_DEVICE": "1"})
 
+    def test_hsdp_device(self):
+        self._run_workers({"AF_ZERO3_DEVICE": "1", "AF_ZERO3_HSDP": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()

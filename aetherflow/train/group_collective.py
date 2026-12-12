@@ -26,6 +26,8 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from ._arrays import array_module
+
 __all__ = ["GroupCollective"]
 
 
@@ -65,16 +67,22 @@ class GroupCollective:
 
     def all_gather(self, send: Any, recv: Any) -> np.ndarray:
         """组内 all_gather：全局收齐后只取组成员的段，按成员顺序写入 ``recv``。"""
-        source = np.asarray(send)
+        xp = array_module(send)
+        if array_module(recv) is not xp:
+            raise TypeError(
+                "all_gather 的发送与接收缓冲必须在同一个数组模块上"
+                "（都主机或都设备）"
+            )
+        source = xp.asarray(send)
         chunk = int(source.size)
-        target = np.asarray(recv)
+        target = xp.asarray(recv)
         expected = chunk * self.world_size
         if int(target.size) != expected:
             raise ValueError(
                 f"all_gather 的接收缓冲需要 {expected} 个元素"
                 f"（{chunk} × 组内 {self.world_size}），得到 {int(target.size)}"
             )
-        full = np.empty(self.global_world * chunk, dtype=source.dtype)
+        full = xp.empty(self.global_world * chunk, dtype=source.dtype)
         self.base.all_gather(source, full)
         for index, member in enumerate(self.members):
             target[index * chunk : (index + 1) * chunk] = full[
@@ -88,8 +96,14 @@ class GroupCollective:
         """组内 reduce_scatter，口径是"全局平均梯度里本组本段"。"""
         if op not in ("sum", "mean"):
             raise ValueError(f"op 必须是 sum / mean，收到 {op!r}")
-        source = np.asarray(send)
-        target = np.asarray(recv)
+        xp = array_module(send)
+        if array_module(recv) is not xp:
+            raise TypeError(
+                "reduce_scatter 的发送与接收缓冲必须在同一个数组模块上"
+                "（都主机或都设备）"
+            )
+        source = xp.asarray(send)
+        target = xp.asarray(recv)
         segment = int(target.size)
         expected = segment * self.world_size
         if int(source.size) != expected:
@@ -97,7 +111,7 @@ class GroupCollective:
                 f"reduce_scatter 的发送缓冲需要 {expected} 个元素"
                 f"（每段 {segment} × 组内 {self.world_size}），得到 {int(source.size)}"
             )
-        total = np.asarray(self.base.all_reduce(source, op="sum"))
+        total = xp.asarray(self.base.all_reduce(source, op="sum"))
         if total.size != source.size:
             raise ValueError(
                 f"all_reduce 返回的长度 {total.size} 与发送的 {source.size} 不一致"
