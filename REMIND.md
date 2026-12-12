@@ -5784,6 +5784,19 @@ kernel 执行**"：kernel 编译加载、cuBLAS workspace、常量 H2D 这些冷
 **设备态在非 0 设备上依然不可用**；主机态多卡已由 `test_ddp_nccl` /
 `test_nccl_zero3` 覆盖。
 
+**修法尝试与失败（2026-12-12，均已回滚）**：
+1. 把 capture 的预热从捕获流挪到默认流 → 仍崩（不是"流"本身）；
+2. 在 `capture` 开头先调一次 `self.execute(graph, sample_inputs)` 做冷启动 →
+   崩点提前到 `execute` 里的 `to_host`（`device_backend.py:802` 的
+   `cupy.asnumpy`，D2H）。也就是说"外部先 execute 再 capture"能成功，但
+   "capture 内部先 execute"不等价——两者之间还差某个设备上下文状态（可能是
+   `to_host` 对设备 1 的绑定，或 `CudaBackend` 构造期在默认设备上的残留）。
+
+下一步建议：不从 capture 内部打补丁，而是**在 Trainer 设备态进入 capture 前，
+显式用同一 backend 在目标设备上跑一次 `execute`**（与用户实验等价），并把这个
+"冷启动一次"写成设备态训练的前置条件；同时查 `device_backend.to_host` 是否按
+`self.cp.cuda.Device()` 当前设备做 D2H。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
