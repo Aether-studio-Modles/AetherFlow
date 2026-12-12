@@ -5604,6 +5604,28 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：通信走主机往返（H2D/D2H），不是设备常驻；HSDP 的 replica 组拆分
 （`split`）还没接进 `Zero3Rank`。
 
+## Zero3 设备常驻（2026-12-12）
+
+**动机**：上一节的 `Zero3Rank + NcclDeviceCollective` 每次集合都要一次 H2D/D2H；
+参数放显存后，集合与优化器都留在设备上。
+
+**做法**（`train/zero3.py`）：
+- 用 `_arrays.array_module` 选 `xp`（numpy / cupy / HIP 运行时），`__init__`
+  校验全部参数在同一模块上；
+- `_shards`、`materialize` 的 AllGather、`step` 的 ReduceScatter、
+  `_checked_grads` 全部改用 `self._xp`；
+- 存档仍走主机：`shard_state` 用 `to_host`（槽位也转主机）；
+- 设备模式下 `load_state` 显式拒绝（槽位装载还没设备化），不静默混用。
+
+**验证**：
+- `tests.test_zero3` 23 tests OK（numpy 路径逐位不变）。
+- `tests.test_nccl_zero3` 2 tests OK：`test_device_resident` 用
+  `AF_ZERO3_DEVICE=1` 让子进程把参数放 cupy，双 A800 真机上一步 SGD 与主机
+  期望一致；`test_two_ranks_match_global_mean` 走主机路径仍通过。
+
+**边界**：设备常驻的存档 / 续训未做；HSDP 的 replica 组（`split`）没接进
+`Zero3Rank`；设备态反向重叠仍缺。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

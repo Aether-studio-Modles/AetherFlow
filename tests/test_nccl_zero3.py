@@ -2,6 +2,7 @@
 
 判据：两 rank 各自只持一半分片，``materialize`` 拼回完整参数；一步
 ``reduce_scatter`` 之后得到的完整参数等于"全局平均梯度"下的全参数 SGD 结果。
+``AF_ZERO3_DEVICE=1`` 的用例把参数放显存，验证设备常驻路径。
 没有 NCCL / 卡数不够时整组跳过。
 """
 
@@ -12,8 +13,6 @@ import socket
 import subprocess
 import sys
 import unittest
-
-import numpy as np
 
 from aetherflow.train import nccl
 
@@ -32,7 +31,7 @@ _GUARD = nccl.available() and _gpu_count() >= 2
 
 @unittest.skipUnless(_GUARD, "需要 NCCL 与至少两张卡")
 class TestZero3OverNccl(unittest.TestCase):
-    def test_two_ranks_match_global_mean(self):
+    def _run_workers(self, extra_env):
         worker = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "_nccl_zero3_worker.py"
         )
@@ -47,6 +46,7 @@ class TestZero3OverNccl(unittest.TestCase):
                 "AF_WORLD_SIZE": "2",
             }
         )
+        base_env.update(extra_env)
         procs = []
         try:
             for rank in range(2):
@@ -72,10 +72,13 @@ class TestZero3OverNccl(unittest.TestCase):
         self.assertEqual(codes, [0, 0], outputs)
         for out in outputs:
             self.assertIn("OK", out)
-        # 主进程侧再对一次期望值，防止 worker 与测试一起写错
-        base = np.arange(16, dtype=np.float32).reshape(4, 4)
-        want = base - 0.1 * np.full((4, 4), 1.5, dtype=np.float32)
-        self.assertEqual(want.shape, (4, 4))
+        return outputs
+
+    def test_two_ranks_match_global_mean(self):
+        self._run_workers({})
+
+    def test_device_resident(self):
+        self._run_workers({"AF_ZERO3_DEVICE": "1"})
 
 
 if __name__ == "__main__":

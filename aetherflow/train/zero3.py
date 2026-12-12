@@ -51,6 +51,7 @@ from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional,
 
 import numpy as np
 
+from ._arrays import array_module, to_host
 from .optim import Optimizer
 
 __all__ = ["Zero3Rank", "plan_chunks"]
@@ -122,7 +123,16 @@ class Zero3Rank:
         self._rank = rank
         self._world_size = world_size
 
-        dtypes = {np.asarray(params[name]).dtype for name in self._order}
+        self._xp = array_module(params[self._order[0]])
+        mixed = [
+            name for name in self._order if array_module(params[name]) is not self._xp
+        ]
+        if mixed:
+            raise TypeError(
+                "ZeRO-3 要求全部参数在同一个数组模块上（都主机或都设备），"
+                f"这些不一致：{mixed}"
+            )
+        dtypes = {params[name].dtype for name in self._order}
         if len(dtypes) != 1:
             raise TypeError(
                 f"ZeRO-3 要求全部参数同一 dtype（分片与通信缓冲都要同型），"
@@ -135,8 +145,10 @@ class Zero3Rank:
         self._shards: Dict[str, np.ndarray] = {}
         for name in self._order:
             shape, size, chunk = self._plan[name]
-            flat = np.ascontiguousarray(np.asarray(params[name])).ravel()
-            piece = np.zeros(chunk, dtype=self._dtype)
+            flat = self._xp.ascontiguousarray(
+                self._xp.asarray(params[name])
+            ).ravel()
+            piece = self._xp.zeros(chunk, dtype=self._dtype)
             start = rank * chunk
             stop = min(start + chunk, size)
             if start < stop:
@@ -153,7 +165,7 @@ class Zero3Rank:
                 f"少 {sorted(set(self._shards) - set(shard.params))}"
             )
         for name, array in shard.params.items():
-            if np.asarray(array) is not self._shards[name]:
+            if array is not self._shards[name]:
                 raise ValueError(
                     f"优化器里的 {name} 不是本块那个数组；"
                     "factory 复制了子表，原地更新不会落到分片上"
@@ -274,8 +286,10 @@ class Zero3Rank:
             if name in self._cache:
                 continue
             shape, size, chunk = self._plan[name]
-            received = np.empty(chunk * self._world_size, dtype=self._dtype)
-            merged = np.asarray(
+            received = self._xp.empty(
+                chunk * self._world_size, dtype=self._dtype
+            )
+            merged = self._xp.asarray(
                 self._collective.all_gather(self._shards[name], received)
             )
             if merged.shape != received.shape:
@@ -283,9 +297,9 @@ class Zero3Rank:
                     f"collective.all_gather 返回的形状 {merged.shape} "
                     f"与期望的 {received.shape} 不一致（参数 {name}）"
                 )
-            self._cache[name] = np.array(merged[:size], dtype=self._dtype).reshape(
-                shape
-            )
+            self._cache[name] = self._xp.array(
+                merged[:size], dtype=self._dtype
+            ).reshape(shape)
         return {name: self._cache[name] for name in chosen}
 
     def release(self, names: Optional[Sequence[str]] = None) -> None:
@@ -308,7 +322,7 @@ class Zero3Rank:
             raise KeyError(f"梯度里出现了不认识的参数: {unknown}")
         checked: Dict[str, np.ndarray] = {}
         for name in self._order:
-            array = np.asarray(grads[name])
+            array = self._xp.asarray(grads[name])
             shape = self._plan[name][0]
             if array.shape != shape:
                 raise ValueError(
@@ -334,10 +348,10 @@ class Zero3Rank:
         local: Dict[str, np.ndarray] = {}
         for name in self._order:
             shape, size, chunk = self._plan[name]
-            send = np.zeros(chunk * self._world_size, dtype=self._dtype)
+            send = self._xp.zeros(chunk * self._world_size, dtype=self._dtype)
             send[:size] = checked[name].ravel()
-            received = np.empty(chunk, dtype=self._dtype)
-            reduced = np.asarray(
+            received = self._xp.empty(chunk, dtype=self._dtype)
+            reduced = self._xp.asarray(
                 self._collective.reduce_scatter(send, received, op="sum")
             )
             if reduced.shape != (chunk,):
@@ -363,7 +377,8 @@ class Zero3Rank:
             "step": state["step"],
             "hyper": state["hyper"],
             "params": {
-                name: np.array(self._shards[name], copy=True) for name in self._order
+                name: np.array(to_host(self._shards[name]), copy=True)
+                for name in self._order
             },
             "slots": state["slots"],
         }
@@ -379,7 +394,7 @@ class Zero3Rank:
             arrays[f"param::{name}"] = array
         for slot, by_name in state["slots"].items():
             for name, array in by_name.items():
-                arrays[f"{slot}::{name}"] = np.asarray(array)
+                arrays[f"{slot}::{name}"] = np.asarray(to_host(array))
         arrays[_META_KEY] = np.array(
             json.dumps(
                 {
@@ -441,6 +456,11 @@ class Zero3Rank:
 
     def _apply_state(self, state: Mapping[str, Any], source: str) -> None:
         """校验并装载一份分片状态；先在副本上校验完再提交。"""
+        if self._xp is not np:
+            raise RuntimeError(
+                "设备常驻的 Zero3Rank 暂不支持 load_state：槽位装载还没设备化；"
+                "请先在主机模式装载，再迁到设备"
+            )
         layout = state.get("layout")
         if layout is None:
             # ``shard_state()`` 的输出不带 layout；按它的键反推，别让按名
