@@ -5712,6 +5712,18 @@ H2D/D2H），所以 `Zero3Rank(..., collective=coll)` 直接就能在真机跑�
 **边界**：每卡 2 进程是共享 GPU 的验证形态（没有 MPS，性能不具参考性）；
 真实部署仍是每卡 1 进程。
 
+## NCCL 带宽基准（2026-12-12）
+
+双 A800（PCIe Gen4 x16、无 NVLink）两进程各占一卡，`benchmarks/nccl_bench.py`：
+
+- all_reduce：4 MB/rank 18.1 GB/s → 64 MB 21.4 GB/s
+- all_gather：18.8 → 21.8 GB/s
+- reduce_scatter：15.3 → 20.2 GB/s
+- P2P send+recv：5.5 → 10.8 GB/s
+
+口径与复现命令写进 BENCHMARKS 第 11 节。P2P 低于集合是 PCIe host bridge
+（`topo -m` = `PHB`）的预期结果，不是实现问题。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

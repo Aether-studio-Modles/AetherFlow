@@ -282,3 +282,29 @@ ruff 的 E9 + F 门槛规则通过。V100 与 HIP 的数字是上一轮的，新
 4. 设备态数字必须注明"空闲卡"；共享卡上只写上界。
 5. 数字进 [DESIGN.md](DESIGN.md) 的对应小节，同时更新本表；结论与"为什么"
    写在 DESIGN，本表只放可复现的测量值。
+
+## 11. 集合通信（NCCL，双 A800-SXM4-40GB）
+
+两进程各占一卡，`benchmarks/nccl_bench.py`，cupy 14.2 + NCCL 2.32.7。拓扑：
+`nvidia-smi topo -m` 为 `PHB`（PCIe host bridge，Gen4 x16），NVLink 全部
+inActive——所以这些是 **PCIe** 数字，不是 NVLink。
+
+| 操作 | 4 MB/rank | 16 MB/rank | 64 MB/rank |
+|---|---|---|---|
+| all_reduce | 18.1 GB/s | 20.8 GB/s | 21.4 GB/s |
+| all_gather | 18.8 GB/s | 20.1 GB/s | 21.8 GB/s |
+| reduce_scatter | 15.3 GB/s | 18.3 GB/s | 20.2 GB/s |
+| P2P send+recv | 5.5 GB/s | 9.7 GB/s | 10.8 GB/s |
+
+口径：all_reduce 计 2 倍字节（发送 + 广播），all_gather / reduce_scatter 计
+总搬运字节，P2P 计发送字节；每项 3 次预热 + 20 次平均。P2P 明显低于集合，
+是因为两卡经 PCIe host bridge、没有 NVLink。
+
+复现：
+
+```bash
+AF_MASTER_ADDR=127.0.0.1 AF_MASTER_PORT=29500 AF_WORLD_SIZE=2 \
+  AF_RANK=0 python3 benchmarks/nccl_bench.py &
+AF_MASTER_ADDR=127.0.0.1 AF_MASTER_PORT=29500 AF_WORLD_SIZE=2 \
+  AF_RANK=1 python3 benchmarks/nccl_bench.py
+```
