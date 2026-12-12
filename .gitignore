@@ -21,3 +21,8 @@ venv/
 *.safetensors
 *.onnx
 *.engine
+
+# 论文与配图不进仓库
+PAPER.md
+PAPER_zhihu.txt
+figs/
