@@ -224,6 +224,18 @@ class TestWrite(unittest.TestCase):
             got = self._roundtrip({"w": (x, name)})["tensors"]["w"]
             np.testing.assert_array_equal(got, np.zeros(32, dtype=np.float32))
 
+    def test_q8_k_error_bound(self):
+        rng = np.random.default_rng(13)
+        x = rng.standard_normal(256).astype(np.float32) * 2.0
+        got = self._roundtrip({"w": (x, "Q8_K")})["tensors"]["w"]
+        d = float(np.max(np.abs(x))) / 127.0
+        self.assertLessEqual(float(np.max(np.abs(got - x))), d * 0.55 + 1e-6)
+
+    def test_q8_k_zero_block(self):
+        x = np.zeros(256, dtype=np.float32)
+        got = self._roundtrip({"w": (x, "Q8_K")})["tensors"]["w"]
+        np.testing.assert_array_equal(got, np.zeros(256, dtype=np.float32))
+
     def test_quantized_tensor_shape(self):
         x = np.arange(96, dtype=np.float32).reshape(4, 24)
         # 4x24 = 96 个元素，是 32 的整数倍，但 24 不是：量化按整体元素数切块

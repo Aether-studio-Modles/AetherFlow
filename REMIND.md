@@ -5543,7 +5543,8 @@ test_zero3_train` 159 tests OK，ruff 通过。
   base-3 打包，与解码器的 `ceil(q·256/243)` 互逆）；IQ4_NL（16 项非线性码本，
   `d = max|x|/127`，每个元素取最近码本项，字节低半字节放前 16 个元素）；
   Q5_0 / Q5_1 / Q8_1（Q5_0 是 `(q-16)*d`、Q5_1 是 `q*d+m`，`qh` 的 uint32
-  bit `j` 是元素 `j` 的第 5 位；Q8_1 与 Q8_0 同码点，`s` 写 0）。
+  bit `j` 是元素 `j` 的第 5 位；Q8_1 与 Q8_0 同码点，`s` 写 0）；Q8_K（f32
+  缩放 + int8 码点，`bsums` 填每 16 个码点的和）。
 - 元数据：bool / u32 / i32 / f32 / string / string 数组 / int 数组；dims 按
   ggml 的 `ne[0]` 序（numpy shape 反转）；数据区与每个张量 offset 按
   alignment 对齐。
@@ -5556,11 +5557,11 @@ test_zero3_train` 159 tests OK，ruff 通过。
 **顺带修正**：`_dq_q5_0` 之前少了 ggml 的 `-16` 偏移（解出的值整体大 `16·d`），
 已改为 `(q-16)·d`；`test_q5_0_high_bits` 的期望同步改成 `0 / -16`。
 
-**验证**：`tests.test_gguf_write` 26 tests OK：F32/F16 逐位往返、元数据类型
-往返、Q8_0/Q4_0/Q6_K/Q4_K/Q5_K/Q2_K/Q3_K/TQ1_0/TQ2_0/IQ4_NL/Q5_0/Q5_1/Q8_1
-的误差上界、各量化类型的全零块、多维形状、alignment=64、非法类型 / 维度 /
-块大小 / 重复名 / 坏 alignment 的拒绝面。回归 `test_gguf + test_gguf_write +
-test_weights` 152 tests OK，ruff 通过。
+**验证**：`tests.test_gguf_write` 28 tests OK：F32/F16 逐位往返、元数据类型
+往返、Q8_0/Q4_0/Q6_K/Q4_K/Q5_K/Q2_K/Q3_K/TQ1_0/TQ2_0/IQ4_NL/Q5_0/Q5_1/Q8_1/
+Q8_K 的误差上界、各量化类型的全零块、多维形状、alignment=64、非法类型 /
+维度 / 块大小 / 重复名 / 坏 alignment 的拒绝面。回归 `test_gguf +
+test_gguf_write + test_weights` 154 tests OK，ruff 通过。
 
 ## 专家权重迁移：`migrate_experts`（2026-12-11）
 

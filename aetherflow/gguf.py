@@ -829,6 +829,7 @@ _WRITABLE_TYPES = (
     "Q5_0",
     "Q5_1",
     "Q8_1",
+    "Q8_K",
 )
 
 
@@ -1414,6 +1415,28 @@ def _quantize_q8_1(value: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _quantize_q8_k(value: np.ndarray) -> bytes:
+    """Q8_K 编码：256 元素/块，f32 缩放 + int8 码点 + 16 个 int16 子块和。
+
+    ``d = max|x|/127``（f32，不像其它块是 f16）；``bsums`` 是每 16 个码点的和，
+    解码不用、但 llama.cpp 的量化器会填，这里照填以保持文件自洽。
+    """
+    flat = np.asarray(value, dtype=np.float32).ravel()
+    if flat.size % 256 != 0:
+        raise ValueError(f"Q8_K 需要 256 的整数倍元素，收到 {flat.size}")
+    blocks = flat.reshape(-1, 256)
+    count = blocks.shape[0]
+    d = np.max(np.abs(blocks), axis=1) / 127.0
+    safe = np.where(d > 0.0, d, 1.0)
+    codes = np.clip(np.round(blocks / safe[:, None]), -127, 127).astype(np.int8)
+    bsums = codes.reshape(count, 16, 16).sum(axis=2).astype(np.int16)
+    out = np.zeros(count, dtype=_BLOCK_DTYPE["Q8_K"])
+    out["d"] = d.astype(np.float32)
+    out["qs"] = codes
+    out["bsums"] = bsums
+    return out.tobytes()
+
+
 class GGUFWriter:
     """按 GGUF v2/v3 拼文件。
 
@@ -1509,6 +1532,8 @@ class GGUFWriter:
             return _quantize_q5_1(value)
         if type_name == "Q8_1":
             return _quantize_q8_1(value)
+        if type_name == "Q8_K":
+            return _quantize_q8_k(value)
         raise ValueError(f"张量 {name!r} 的类型 {type_name} 没有编码器")
 
     def tobytes(self) -> bytes:
