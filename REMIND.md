@@ -5521,6 +5521,29 @@ test_zero3_train` 159 tests OK，ruff 通过。
 失败——0 维 `float32 / float` 在 1.26 里返回 float64（1 维返回 float32），是
 `amp.py` 的预存在版本差异，与本轮改动无关，未修改产品代码。
 
+## 设备侧集合通信面补齐 + 双 A800 真机验证（2026-12-12）
+
+**动机**：`NcclDeviceCollective` 之前只有 `all_reduce`，设备态 ZeRO-3 / TP 反向 /
+HSDP 缺 `all_gather` / `reduce_scatter` / `broadcast`。
+
+**做法**（`train/zero.py`）：
+- `NcclDeviceCollective` 加 `all_gather` / `reduce_scatter` / `broadcast`，模式与
+  `all_reduce` 一致：设备数组原地进出、主机数组一次 H2D/D2H；`world_size == 1`
+  走直通（不碰 NCCL / 设备）。
+- `_as_device` 辅助：设备数组原样返回，主机数组上拷或按形状分配空缓冲。
+
+**验证**：
+- `tests.test_nccl` 44 tests OK（+4：world_size=1 的直通与 `op` 拒绝面）。
+- **双 A800-SXM4-40GB 真机**（sm_80，driver 550.127，CUDA 12.4 +
+  `nvidia-nccl-cu12` + cupy 14.2，两进程各占一卡）：
+  `NcclDeviceCollective.from_env` 下四个集合全部与手算期望一致
+  （all_reduce `[3,3,3,3]`、all_gather `[1,2]`、reduce_scatter `3`、broadcast `7`）。
+- 用法注意：`from_env` 之后要先 `cp.cuda.Device(coll.device).use()` 再建数组，
+  否则 rank1 的数组会分配在 device 0 上，NCCL 报 `cudaErrorIllegalAddress`——
+  这是调用姿势，不是库的问题（最小实验已单独复现并排除）。
+
+**边界**：P2P（`ncclSend/Recv`）、子组 `ncclCommSplit`、设备态反向重叠仍未做。
+
 ## GGUF 写入：`GGUFWriter` / `write_gguf`（2026-12-11）
 
 **动机**：GGUF 入口此前只读不写，导出侧只能存 HF 目录。补上写入后，

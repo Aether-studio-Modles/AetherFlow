@@ -643,5 +643,40 @@ class TestCollectiveRetry(unittest.TestCase):
                 )
 
 
+class TestDeviceCollectivePassthrough(unittest.TestCase):
+    """``NcclDeviceCollective`` 在 world_size = 1 时的直通路径（不碰 NCCL / 设备）。"""
+
+    def _collective(self):
+        from aetherflow.train.zero import NcclDeviceCollective, _LocalComm
+
+        return NcclDeviceCollective(_LocalComm(), device=0)
+
+    def test_all_gather(self):
+        coll = self._collective()
+        send = np.arange(4, dtype=np.float32)
+        recv = np.zeros(4, dtype=np.float32)
+        out = coll.all_gather(send, recv)
+        np.testing.assert_array_equal(out, send)
+
+    def test_reduce_scatter(self):
+        coll = self._collective()
+        send = np.arange(4, dtype=np.float32)
+        recv = np.zeros(4, dtype=np.float32)
+        out = coll.reduce_scatter(send, recv)
+        np.testing.assert_array_equal(out, send)
+
+    def test_broadcast(self):
+        coll = self._collective()
+        arr = np.arange(3, dtype=np.float32)
+        self.assertIs(coll.broadcast(arr, root=0), arr)
+
+    def test_bad_op(self):
+        coll = self._collective()
+        with self.assertRaises(ValueError):
+            coll.reduce_scatter(
+                np.zeros(2, np.float32), np.zeros(2, np.float32), op="max"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -845,3 +845,67 @@ class NcclDeviceCollective:
             if op == "mean" and self.world_size > 1:
                 buf /= self.world_size
             return buf if on_device else cp.asnumpy(buf)
+
+    # -- 集合面：与 NcclHostCollective 对齐 ----------------------------
+
+    def _as_device(self, array: Any, *, allocate: bool = False):
+        """设备数组原样、主机数组上拷；``allocate`` 时按主机形状分配空缓冲。"""
+        import cupy as cp
+
+        if hasattr(array, "__cuda_array_interface__"):
+            return array, True
+        if allocate:
+            return cp.empty(tuple(np.shape(array)), dtype=np.dtype(array.dtype).name), False
+        return cp.asarray(array), False
+
+    def all_gather(self, send: Any, recv: Any) -> Any:
+        """每 rank 贡献 ``send``，``recv`` 按 rank 顺序拼接全部贡献。"""
+        if self.world_size == 1:
+            np.asarray(recv)[...] = np.asarray(send)
+            return recv
+        import cupy as cp
+
+        with cp.cuda.Device(self.device):
+            source, _ = self._as_device(send)
+            target, on_device = self._as_device(recv, allocate=True)
+            self.comm.all_gather(source, target)
+            self.comm.synchronize()
+            if not on_device:
+                np.asarray(recv)[...] = cp.asnumpy(target)
+        return recv
+
+    def reduce_scatter(
+        self, send: Any, recv: Any, *, op: str = "sum"
+    ) -> Any:
+        """把 ``send`` 切成 world_size 段归约，本 rank 只收第 ``rank`` 段。"""
+        if op not in ("sum", "mean"):
+            raise ValueError(f"op 必须是 sum / mean，收到 {op!r}")
+        if self.world_size == 1:
+            np.asarray(recv)[...] = np.asarray(send)
+            return recv
+        import cupy as cp
+
+        with cp.cuda.Device(self.device):
+            source, _ = self._as_device(send)
+            target, on_device = self._as_device(recv, allocate=True)
+            self.comm.reduce_scatter(source, target)
+            self.comm.synchronize()
+            if op == "mean":
+                target /= self.world_size
+            if not on_device:
+                np.asarray(recv)[...] = cp.asnumpy(target)
+        return recv
+
+    def broadcast(self, array: Any, *, root: int) -> Any:
+        """把 ``root`` 的数组原地广播给所有 rank。"""
+        if self.world_size == 1:
+            return array
+        import cupy as cp
+
+        with cp.cuda.Device(self.device):
+            buffer, on_device = self._as_device(array)
+            self.comm.broadcast(buffer, root=int(root))
+            self.comm.synchronize()
+            if not on_device:
+                np.asarray(array)[...] = cp.asnumpy(buffer)
+        return array
