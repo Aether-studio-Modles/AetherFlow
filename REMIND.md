@@ -5797,6 +5797,18 @@ kernel 执行**"：kernel 编译加载、cuBLAS workspace、常量 H2D 这些冷
 "冷启动一次"写成设备态训练的前置条件；同时查 `device_backend.to_host` 是否按
 `self.cp.cuda.Device()` 当前设备做 D2H。
 
+**2026-12-12 第二层问题**：按上面建议在 `_prepare_device` 的 capture 前加了一轮
+`backend.execute` 冷启动（改动已回滚），capture 确实过了，但崩点前移到
+`_reduce_device_grads` 的 `collective.all_reduce`——即 **capture 之后的 NCCL
+设备数组 allreduce** 仍然 illegal。两条独立的坑：
+1. 非 0 设备的 capture 冷启动（先 execute 一次可绕过）；
+2. capture/replay 的**非阻塞流**与 NCCL 的默认流之间没有事件同步：replay 在
+   `CudaGraphPlan.stream` 上启动，NCCL 在 stream 0 上读写同一批梯度缓冲。
+
+第 2 条的修法：在 `_bwd_plan.run_device` 之后、归约之前，让默认流等捕获流的
+事件；或者给 `NcclComm.all_reduce` 显式传 replay 的流（`stream=plan.stream.ptr`）。
+两条都未实施/未验证——设备态多卡目前仍不可用，主机态多卡可用且有测试。
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
