@@ -5841,6 +5841,29 @@ sanitizer 显示**读**越界（不是写），所以嫌疑在 `lhs/rhs` 的指�
 `self._arena` 的 chunk 地址，跑 device 1 的 capture 对比。这需要临时改
 `device_elementwise.py`（跑完回滚）。
 
+**2026-12-12 指针实测（结论）**：device 1 上打印出
+`lhs=rhs=<shared ptr>`、`out=<arena 区的 ptr>`、`n=4`，**三个指针都有效且
+符合预期**，但 kernel 仍 illegal。结合"纯 cupy capture 正常、execute 正常、
+只有 capture 的预热崩"，剩余嫌疑收敛到 **kernel module 的设备绑定**：
+`CudaBackend._functions` / `_modules` 的缓存键（`backend.py:639-645`）不含
+设备 id，而 `cupy.cuda.function.Module` 绑定的是**加载时的设备**。一旦同一
+进程先在任何 device 用过同一 kernel（例如 import 期或另一个 rank 的构造），
+device 1 上就会拿到 device 0 的 module——参数布局按 device 0 的 module 走，
+表现正是"指针有效却读越界"。
+
+**下一步修法**：把 kernel 缓存键加上 `cp.cuda.Device().id`，或给 `_load_module`
+显式绑定当前设备（`with cp.cuda.Device():`）。这是低风险改动，做完用
+device 1 的 capture 最小脚本验证，再跑双 A800 的设备态 DDP。
+
+**2026-12-12 再试（默认分配器预热，已回滚）**：把预热改成"默认分配器 + 默认流"
+（与 `execute` 完全一致）、捕获轮才换 arena。结果**仍崩在预热的
+`stream.synchronize`（backend.py:783）**。也就是说 `CudaBackend.capture` 里的
+预热 `run_device` 与外部 `execute` 并不等价：外部 execute 正常、capture 里的
+run_device 崩，而两者的分配器与流已相同。剩余差异只有 `run_device` 自己的
+`_prepare_plan` / `_tiered` / `_resident` 状态。下一步应直接对 `run_device` 的
+`_prepare_plan` 输出（计划里的指针/绑定）在 device 1 上做打印对照，而不是再改
+预热位置。**设备态多卡仍不可用；所有尝试均已回滚，仓库保持干净。**
+
 ## 4-rank 2+2 分组：真机验证（2026-12-12）
 
 **做法**：
